@@ -1,159 +1,141 @@
 package jsonlite
 
 /**
- * Internal path-parsing utilities shared by querying, mutation, and diffing.
+ * Internal path lexer, formatter, and index utilities shared by querying, mutation, and diffing.
  *
- * Supports dot-separated map keys and bracketed list expressions:
- * - Read paths: `org.users[0].name`, `users[*].name`, `users[0..2]`, `users[0,2]`, `[0].id`
- * - Write paths: `org.users[0].name`, `matrix[0][1]`, `items[-1]`
+ * Supported key & index syntaxes:
+ * - Unquoted keys: `org.users[0].name`
+ * - Backslash-escaped keys: `hosts.192\.168\.1\.1.port`, `meta.a\[0\]`
+ * - Dot-quoted keys: `hosts."192.168.1.1".port`, `a.'user.name'.b`, `a."".b`
+ * - Bracket-quoted keys: `hosts["192.168.1.1"].port`, `a['user.name'][0]`
+ * - List expressions (read): `[0]`, `[-1]`, `[*]`, `[0..2]`, `[-2..-1]`, `[0, 2]`
+ * - List indices (write/remove): `[0]`, `[-1]`, `matrix[1][2]`
  */
 
-internal sealed interface BracketOp {
-    /** Single element lookup, supporting negative indices (e.g., `[-1]`). */
-    data class Index(val index: Int) : BracketOp
+internal sealed interface ReadStep {
+    /** Map key lookup (from unquoted, escaped, or quoted keys). */
+    data class Key(val name: String) : ReadStep
 
-    /** Selects all elements in the list (`[*]`). */
-    data object Wildcard : BracketOp
+    /** Single list element lookup, supporting negative indices (e.g., `[-1]`). */
+    data class Index(val index: Int) : ReadStep
 
-    /** Inclusive range slice (e.g., `[0..2]`, `[..2]`, `[1..]`, `[-2..-1]`). */
-    data class Slice(val start: Int?, val end: Int?) : BracketOp
+    /** Selects all elements in a list (`[*]`). */
+    data object Wildcard : ReadStep
 
-    /** Selects multiple explicit indices (e.g., `[0, 2, -1]`). */
-    data class MultiIndex(val indices: List<Int>) : BracketOp
+    /** Inclusive list range slice (e.g., `[0..2]`, `[..2]`, `[1..]`, `[-2..-1]`). */
+    data class Slice(val start: Int?, val end: Int?) : ReadStep
+
+    /** Selects multiple explicit list indices (e.g., `[0, 2, -1]`). */
+    data class MultiIndex(val indices: List<Int>) : ReadStep
 }
 
-internal data class ReadSegment(
-    val key: String?,
-    val brackets: List<BracketOp>
-)
+internal sealed interface WriteStep {
+    /** Map key step. */
+    data class Key(val name: String) : WriteStep
 
-internal data class WriteSegment(
-    val key: String,
-    val indices: List<Int>
-)
-
-private val READ_SEG_REGEX = Regex("""^([^\[\]]*)(.*)$""")
-private val FULL_BRACKETS_REGEX = Regex("""^(?:\[[^\]]+])+$""")
-private val BRACKET_CONTENT_REGEX = Regex("""\[([^\]]+)]""")
-
-private val WRITE_SEG_REGEX = Regex("""^([^\[\]]+)((?:\[-?\d+])*)$""")
-private val INT_BRACKET_REGEX = Regex("""\[(-?\d+)]""")
-
-/**
- * Splits [path] on `.` characters outside `[...]` brackets so range slices
- * such as `users[0..2].name` stay intact. Returns `null` on unbalanced brackets.
- */
-private fun splitOutsideBrackets(path: String): List<String>? {
-    val parts = ArrayList<String>()
-    val current = StringBuilder()
-    var inBracket = false
-
-    for (ch in path) {
-        when (ch) {
-            '[' -> {
-                if (inBracket) return null
-                inBracket = true
-                current.append(ch)
-            }
-            ']' -> {
-                if (!inBracket) return null
-                inBracket = false
-                current.append(ch)
-            }
-            '.' -> {
-                if (inBracket) {
-                    current.append(ch)
-                } else {
-                    parts += current.toString()
-                    current.setLength(0)
-                }
-            }
-            else -> current.append(ch)
-        }
-    }
-
-    if (inBracket) return null
-    parts += current.toString()
-    return parts
+    /** List index step (negative indices resolve against current list size). */
+    data class Index(val index: Int) : WriteStep
 }
 
 /**
- * Parses a read path into segments, returning `null` if the path syntax is invalid.
+ * Lexes a read path into ordered [ReadStep]s, returning `null` if the syntax is invalid.
  */
-internal fun parseReadPath(path: String): List<ReadSegment>? {
+internal fun parseReadPath(path: String): List<ReadStep>? {
     if (path.isEmpty()) return null
 
-    val parts = splitOutsideBrackets(path) ?: return null
-    val segments = ArrayList<ReadSegment>(parts.size)
+    val steps = ArrayList<ReadStep>()
+    var pos = 0
+    val len = path.length
+    var expectNext = true
 
-    for (part in parts) {
-        val match = READ_SEG_REGEX.matchEntire(part) ?: return null
-        val rawKey = match.groupValues[1]
-        val rawBrackets = match.groupValues[2]
-
-        // Reject empty segments (e.g., "a..b" or ".a")
-        if (rawKey.isEmpty() && rawBrackets.isEmpty()) return null
-
-        val ops = if (rawBrackets.isEmpty()) {
-            emptyList()
-        } else {
-            if (!FULL_BRACKETS_REGEX.matches(rawBrackets)) return null
-            val parsed = ArrayList<BracketOp>()
-            for (b in BRACKET_CONTENT_REGEX.findAll(rawBrackets)) {
-                val op = parseBracketOp(b.groupValues[1].trim()) ?: return null
-                parsed += op
+    while (pos < len) {
+        if (expectNext) {
+            when (val ch = path[pos]) {
+                '"', '\'' -> {
+                    val (key, nextPos) = readQuotedKey(path, pos) ?: return null
+                    steps += ReadStep.Key(key)
+                    pos = nextPos
+                    expectNext = false
+                }
+                '[' -> {
+                    // Leading `[` is valid at the root (e.g. `[0].id` or `["a.b"]`), not after `.`
+                    if (steps.isNotEmpty()) return null
+                    val (step, nextPos) = readBracketStep(path, pos) ?: return null
+                    steps += step
+                    pos = nextPos
+                    expectNext = false
+                }
+                '.', ']' -> return null
+                else -> {
+                    val (key, nextPos) = readUnquotedKey(path, pos) ?: return null
+                    steps += ReadStep.Key(key)
+                    pos = nextPos
+                    expectNext = false
+                }
             }
-            parsed
-        }
-
-        segments += ReadSegment(
-            key = rawKey.ifEmpty { null },
-            brackets = ops
-        )
-    }
-
-    return segments
-}
-
-private fun parseBracketOp(expr: String): BracketOp? = when {
-    expr == "*" -> BracketOp.Wildcard
-    expr.contains("..") -> {
-        val bounds = expr.split("..", limit = 2)
-        val startStr = bounds[0].trim()
-        val endStr = bounds[1].trim()
-        val start = if (startStr.isEmpty()) null else startStr.toIntOrNull() ?: return null
-        val end = if (endStr.isEmpty()) null else endStr.toIntOrNull() ?: return null
-        BracketOp.Slice(start, end)
-    }
-    expr.contains(",") -> {
-        val indices = expr.split(',').map { it.trim().toIntOrNull() ?: return null }
-        BracketOp.MultiIndex(indices)
-    }
-    else -> expr.toIntOrNull()?.let { BracketOp.Index(it) }
-}
-
-/**
- * Parses a strict write/remove path into segments, throwing [IllegalArgumentException] on invalid syntax.
- */
-internal fun parseWritePath(path: String): List<WriteSegment> {
-    require(path.isNotBlank()) { "Path must not be blank" }
-
-    return path.split('.').map { part ->
-        val match = WRITE_SEG_REGEX.matchEntire(part)
-            ?: throw IllegalArgumentException("Invalid path segment: '$part'")
-        val key = match.groupValues[1]
-        val brackets = match.groupValues[2]
-        val indices = if (brackets.isEmpty()) {
-            emptyList()
         } else {
-            INT_BRACKET_REGEX.findAll(brackets).map { it.groupValues[1].toInt() }.toList()
+            when (path[pos]) {
+                '.' -> {
+                    pos++
+                    expectNext = true
+                }
+                '[' -> {
+                    val (step, nextPos) = readBracketStep(path, pos) ?: return null
+                    steps += step
+                    pos = nextPos
+                    expectNext = false
+                }
+                else -> return null
+            }
         }
-        WriteSegment(key, indices)
     }
+
+    // Reject trailing dot (e.g., "a.")
+    return if (expectNext) null else steps
 }
 
 /**
- * Resolves a possibly negative index against [size], returning `null` if out of bounds.
+ * Lexes a strict write/remove path into [WriteStep]s, rejecting wildcards, slices,
+ * multi-indices, and paths that do not begin with a map key.
+ *
+ * @throws IllegalArgumentException if [path] is invalid for a JSON object mutation.
+ */
+internal fun parseWritePath(path: String): List<WriteStep> {
+    require(path.isNotEmpty()) { "Path must not be empty" }
+
+    val readSteps = parseReadPath(path)
+        ?: throw IllegalArgumentException("Invalid path: '$path'")
+
+    val writeSteps = readSteps.map { step ->
+        when (step) {
+            is ReadStep.Key -> WriteStep.Key(step.name)
+            is ReadStep.Index -> WriteStep.Index(step.index)
+            is ReadStep.Wildcard,
+            is ReadStep.Slice,
+            is ReadStep.MultiIndex -> throw IllegalArgumentException(
+                "Wildcards, slices, and multi-indices are not allowed in write path: '$path'"
+            )
+        }
+    }
+
+    require(writeSteps.first() is WriteStep.Key) {
+        "Write path on a JSON object must start with a key: '$path'"
+    }
+
+    return writeSteps
+}
+
+/**
+ * Appends [key] onto [prefix], quoting and escaping it automatically if it contains
+ * path-special characters (`.`, `[`, `]`, quotes, backslashes, control chars) or is empty.
+ */
+internal fun appendKeyPath(prefix: String, key: String): String {
+    val segment = if (isSimpleKey(key)) key else quoteKey(key)
+    return if (prefix.isEmpty()) segment else "$prefix.$segment"
+}
+
+/**
+ * Resolves a possibly negative index against [size] for read/removal, returning `null` if out of bounds.
  */
 internal fun resolveExistingIndex(size: Int, index: Int): Int? {
     val resolved = if (index < 0) size + index else index
@@ -161,7 +143,150 @@ internal fun resolveExistingIndex(size: Int, index: Int): Int? {
 }
 
 /**
- * Resolves a possibly negative index for write/pad operations, clamping below zero to `0`.
+ * Resolves a possibly negative index for write operations.
+ * Positive indices are returned as-is (allowing auto-padding); negative indices that
+ * underflow below `0` throw [IndexOutOfBoundsException] instead of silently clamping to `0`.
  */
-internal fun resolveWriteIndex(size: Int, index: Int): Int =
-    if (index < 0) (size + index).coerceAtLeast(0) else index
+internal fun resolveWriteIndex(size: Int, index: Int): Int {
+    if (index >= 0) return index
+    val resolved = size + index
+    if (resolved < 0) {
+        throw IndexOutOfBoundsException(
+            "Negative index $index is out of bounds for list of size $size"
+        )
+    }
+    return resolved
+}
+
+// -----------------------------------------------------------------------------
+// Private lexer & key-formatting helpers
+// -----------------------------------------------------------------------------
+
+private fun readUnquotedKey(path: String, startPos: Int): Pair<String, Int>? {
+    val sb = StringBuilder()
+    var pos = startPos
+    val len = path.length
+
+    while (pos < len) {
+        val ch = path[pos]
+        when (ch) {
+            '.', '[' -> break
+            ']', '"', '\'' -> return null
+            '\\' -> {
+                pos++
+                if (pos >= len) return null
+                sb.append(path[pos++])
+            }
+            else -> {
+                sb.append(ch)
+                pos++
+            }
+        }
+    }
+
+    return sb.toString() to pos
+}
+
+private fun readQuotedKey(path: String, startPos: Int): Pair<String, Int>? {
+    val quote = path[startPos]
+    var pos = startPos + 1
+    val len = path.length
+    val sb = StringBuilder()
+
+    while (pos < len) {
+        val ch = path[pos++]
+        if (ch == quote) return sb.toString() to pos
+        if (ch == '\\') {
+            if (pos >= len) return null
+            val escaped = when (val esc = path[pos++]) {
+                '\\' -> '\\'
+                '"' -> '"'
+                '\'' -> '\''
+                'n' -> '\n'
+                'r' -> '\r'
+                't' -> '\t'
+                '.' -> '.'
+                '[' -> '['
+                ']' -> ']'
+                else -> return null
+            }
+            sb.append(escaped)
+        } else {
+            sb.append(ch)
+        }
+    }
+
+    return null // Unterminated quoted key
+}
+
+private fun readBracketStep(path: String, startPos: Int): Pair<ReadStep, Int>? {
+    var pos = startPos + 1
+    val len = path.length
+    while (pos < len && path[pos] == ' ') pos++
+    if (pos >= len) return null
+
+    // Bracket-quoted key: a["user.name"] or a['user.name']
+    if (path[pos] == '"' || path[pos] == '\'') {
+        val (key, afterQuote) = readQuotedKey(path, pos) ?: return null
+        pos = afterQuote
+        while (pos < len && path[pos] == ' ') pos++
+        if (pos >= len || path[pos] != ']') return null
+        return ReadStep.Key(key) to (pos + 1)
+    }
+
+    // List index / wildcard / slice / multi-index expression
+    val closeIdx = path.indexOf(']', startIndex = pos)
+    if (closeIdx == -1) return null
+
+    val expr = path.substring(pos, closeIdx).trim()
+    val step = parseListExpr(expr) ?: return null
+    return step to (closeIdx + 1)
+}
+
+private fun parseListExpr(expr: String): ReadStep? = when {
+    expr == "*" -> ReadStep.Wildcard
+    expr.contains("..") -> {
+        val bounds = expr.split("..", limit = 2)
+        val startStr = bounds[0].trim()
+        val endStr = bounds[1].trim()
+        val start = if (startStr.isEmpty()) null else startStr.toIntOrNull() ?: return null
+        val end = if (endStr.isEmpty()) null else endStr.toIntOrNull() ?: return null
+        ReadStep.Slice(start, end)
+    }
+    expr.contains(",") -> {
+        val indices = expr.split(',').map { it.trim().toIntOrNull() ?: return null }
+        ReadStep.MultiIndex(indices)
+    }
+    else -> expr.toIntOrNull()?.let { ReadStep.Index(it) }
+}
+
+private fun isSimpleKey(key: String): Boolean {
+    if (key.isEmpty()) return false
+    for (ch in key) {
+        if (
+            ch == '.' || ch == '[' || ch == ']' ||
+            ch == '"' || ch == '\'' || ch == '\\' ||
+            ch.code < 0x20
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+private fun quoteKey(key: String): String {
+    val sb = StringBuilder(key.length + 2)
+    sb.append('"')
+    for (ch in key) {
+        when (ch) {
+            '\\' -> sb.append("\\\\")
+            '"' -> sb.append("\\\"")
+            '\n' -> sb.append("\\n")
+            '\r' -> sb.append("\\r")
+            '\t' -> sb.append("\\t")
+            else -> sb.append(ch)
+        }
+    }
+    sb.append('"')
+    return sb.toString()
+}

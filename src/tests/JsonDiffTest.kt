@@ -1,80 +1,105 @@
 package tests
 
 import jsonlite.DiffKind
+import jsonlite.ListDiffMode
 import jsonlite.applyDiff
+import jsonlite.deepCopy
 import jsonlite.diff
 import jsonlite.parseJsonObject
 import jsonlite.toJsonString
 
 /**
  * Sample runnable tests for `JsonDiff.kt`:
- * - Computing structural diffs across nested maps, lists, maps-in-lists, and 2D lists
- * - Distinguishing explicit `null` values from missing keys
- * - Patching a document in place via `applyDiff` (including multi-index list removals)
+ * - Round-tripping keys with literal dots (`"user.name"`, IP addresses) in `diff` + `applyDiff`
+ * - Default `ListDiffMode.INDEX` diffing across nested maps and 2D lists
+ * - `ListDiffMode.LCS` for minimal insertions at index 0
+ * - `ListDiffMode.LCS` + `matchBy` identity matching for lists of maps with field edits
  */
 fun main() = runJsonDiffTests()
 
 fun runJsonDiffTests() {
     println("=== JsonDiff Tests ===")
 
-    val before = parseJsonObject(
+    // 1. Keys containing literal dots round-trip cleanly via auto-quoted diff paths
+    val dottedBefore = parseJsonObject(
         """
         {
-          "title": "v1",
-          "deprecated": true,
-          "nullableField": null,
-          "users": [
-            {"name": "Ada", "roles": ["dev", "ops", "temp"]},
-            {"name": "Bob", "roles": ["guest"]},
-            {"name": "Carl", "roles": ["intern"]}
-          ],
-          "grid": [[1, 2], [3, 4]]
+          "hosts": {
+            "192.168.1.1": {"user.name": "root", "port": 22},
+            "10.0.0.1": {"user.name": "ops"}
+          }
+        }
+        """.trimIndent()
+    )
+    val dottedAfter = parseJsonObject(
+        """
+        {
+          "hosts": {
+            "192.168.1.1": {"user.name": "admin", "port": 2222},
+            "10.0.0.2": {"user.name": "deploy"}
+          }
         }
         """.trimIndent()
     )
 
-    val after = parseJsonObject(
+    val dottedDiffs = dottedBefore.diff(dottedAfter)
+    println("Dotted-key diffs:")
+    dottedDiffs.forEach { println("  [${it.kind}] ${it.path}: ${it.oldValue} -> ${it.newValue}") }
+
+    val dottedPatched = dottedBefore.deepCopy().applyDiff(dottedDiffs)
+    println("Dotted patched == after: ${dottedPatched == dottedAfter}")
+    check(dottedPatched == dottedAfter)
+
+    // 2. LCS list diff: inserting at index 0 produces 1 INSERTED instead of N CHANGED + 1 ADDED
+    val listBefore = parseJsonObject("""{"items": ["a", "b", "c", "d"]}""")
+    val listAfter = parseJsonObject("""{"items": ["NEW", "a", "b", "c", "d"]}""")
+
+    val lcsDiffs = listBefore.diff(listAfter, listMode = ListDiffMode.LCS)
+    println("LCS prepend diffs (${lcsDiffs.size} op):")
+    lcsDiffs.forEach { println("  [${it.kind}] ${it.path}: ${it.oldValue} -> ${it.newValue}") }
+    check(lcsDiffs.size == 1)
+    check(lcsDiffs[0].kind == DiffKind.INSERTED && lcsDiffs[0].path == "items[0]" && lcsDiffs[0].newValue == "NEW")
+
+    val listPatched = listBefore.deepCopy().applyDiff(lcsDiffs)
+    check(listPatched == listAfter)
+
+    // 3. LCS + matchBy: insert/remove users AND edit a surviving shifted user's nested roles
+    val usersBefore = parseJsonObject(
         """
         {
-          "title": "v2",
-          "addedFlag": "beta",
           "users": [
-            {"name": "Ada", "roles": ["dev"]},
-            {"name": "Bob", "roles": ["member"]}
-          ],
-          "grid": [[1, 99], [3, 4]]
+            {"id": 1, "name": "Temp", "roles": ["guest"]},
+            {"id": 2, "name": "Ada",  "roles": ["dev", "ops"]},
+            {"id": 3, "name": "Old",  "roles": ["intern"]}
+          ]
+        }
+        """.trimIndent()
+    )
+    val usersAfter = parseJsonObject(
+        """
+        {
+          "users": [
+            {"id": 0, "name": "Lead", "roles": ["admin"]},
+            {"id": 2, "name": "Ada Lovelace", "roles": ["dev"]},
+            {"id": 4, "name": "New",  "roles": ["qa"]}
+          ]
         }
         """.trimIndent()
     )
 
-    // 1. Compute diff
-    val diffs = before.diff(after)
-    println("Computed ${diffs.size} diffs:")
-    for (d in diffs) {
-        println("  [${d.kind}] ${d.path}: ${d.oldValue} -> ${d.newValue}")
-    }
+    val idDiffs = usersBefore.diff(
+        usersAfter,
+        listMode = ListDiffMode.LCS,
+        matchBy = { it["id"] }
+    )
+    println("LCS + matchBy diffs:")
+    idDiffs.forEach { println("  [${it.kind}] ${it.path}: ${it.oldValue} -> ${it.newValue}") }
 
-    // Verify specific diff detections
-    check(diffs.any { it.path == "title" && it.kind == DiffKind.CHANGED })
-    check(diffs.any { it.path == "deprecated" && it.kind == DiffKind.REMOVED })
-    check(diffs.any { it.path == "nullableField" && it.kind == DiffKind.REMOVED })
-    check(diffs.any { it.path == "addedFlag" && it.kind == DiffKind.ADDED })
-    check(diffs.any { it.path == "users[0].roles[1]" && it.kind == DiffKind.REMOVED })
-    check(diffs.any { it.path == "users[0].roles[2]" && it.kind == DiffKind.REMOVED })
-    check(diffs.any { it.path == "users[1].roles[0]" && it.kind == DiffKind.CHANGED })
-    check(diffs.any { it.path == "users[2]" && it.kind == DiffKind.REMOVED })
-    check(diffs.any { it.path == "grid[0][1]" && it.kind == DiffKind.CHANGED && it.newValue == 99 })
-
-    // 2. Apply diff to a fresh copy of `before` and verify exact equality with `after`
-    val patched = parseJsonObject(before.toJsonString()).applyDiff(diffs)
-    println("Patched JSON:\n${patched.toJsonString(pretty = true)}")
-    println("Patched == after: ${patched == after}")
-    check(patched == after)
-
-    // 3. Re-diffing patched vs after should yield an empty diff list
-    val remaining = patched.diff(after)
-    println("Remaining diffs after patch: ${remaining.size}")
-    check(remaining.isEmpty())
+    val usersPatched = usersBefore.deepCopy().applyDiff(idDiffs)
+    println("Users patched:\n${usersPatched.toJsonString(pretty = true)}")
+    println("Users patched == after: ${usersPatched == usersAfter}")
+    check(usersPatched == usersAfter)
+    check(usersPatched.diff(usersAfter, ListDiffMode.LCS) { it["id"] }.isEmpty())
 
     println("[PASS] JsonDiff tests completed\n")
 }

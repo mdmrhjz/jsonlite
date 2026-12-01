@@ -1,6 +1,7 @@
 package tests
 
 import jsonlite.JMMap
+import jsonlite.deepCopy
 import jsonlite.mergeWith
 import jsonlite.pick
 import jsonlite.putAt
@@ -9,61 +10,63 @@ import jsonlite.toJsonString
 
 /**
  * Sample runnable tests for `JsonMutate.kt`:
- * - `putAt`: nested map creation, list auto-padding, negative indices, 2D arrays
- * - `removeAt`: removing map keys, list items, negative indices, missing path no-ops
- * - `mergeWith`: recursive map merging without mutating the source map
+ * - `putAt` and `removeAt` with quoted/escaped keys containing dots
+ * - Strict `IndexOutOfBoundsException` on negative index underflow (no silent clamping)
+ * - Deep-copy isolation in `mergeWith` and `deepCopy`
  */
 fun main() = runJsonMutateTests()
 
 fun runJsonMutateTests() {
     println("=== JsonMutate Tests ===")
 
-    // 1. Build nested objects and lists dynamically using putAt
+    // 1. Write and remove keys containing dots and brackets
     val doc: JMMap = LinkedHashMap()
-    doc.putAt("user.profile.name", "Ada")
-    doc.putAt("user.tags[0]", "dev")
-    doc.putAt("user.tags[2]", "lead")       // index 1 padded with null
-    doc.putAt("user.tags[-1]", "principal") // overwrites last element
-    doc.putAt("matrix[1][2]", 99)
+    doc.putAt("""hosts."192.168.1.1".port""", 8080)
+    doc.putAt("hosts['192.168.1.1'].tags[0]", "edge")
+    doc.putAt("""hosts.192\.168\.1\.1.tags[1]""", "tls")
+    doc.putAt("hosts['192.168.1.1'].tags[-1]", "mtls") // valid negative index
 
-    println("After putAt:\n${doc.toJsonString(pretty = true)}")
-    check(doc.pick("user.profile.name") == "Ada")
-    check(doc.pick("user.tags") == listOf("dev", null, "principal"))
-    check(doc.pick("matrix[1][2]") == 99)
+    println("After putAt with dotted keys:\n${doc.toJsonString(pretty = true)}")
+    check(doc.pick("""hosts["192.168.1.1"].port""") == 8080)
+    check(doc.pick("""hosts["192.168.1.1"].tags""") == listOf("edge", "mtls"))
 
-    // 2. Remove map entries and list elements using removeAt
-    doc.removeAt("user.tags[1]")        // removes the padded null
-    doc.removeAt("user.profile.name")   // removes map key
-    doc.removeAt("non.existent.path")   // safe no-op
-    println("After removeAt: ${doc.toJsonString()}")
-    check(doc.pick("user.tags") == listOf("dev", "principal"))
-    check(doc.pick("user.profile.name") == null)
+    // 2. Negative index underflow now throws IndexOutOfBoundsException instead of clamping to 0
+    val underflowErr = runCatching {
+        doc.putAt("hosts['192.168.1.1'].tags[-5]", "oops")
+    }.exceptionOrNull()
+    println("Negative underflow error: ${underflowErr?.javaClass?.simpleName}: ${underflowErr?.message}")
+    check(underflowErr is IndexOutOfBoundsException)
+    check(doc.pick("""hosts["192.168.1.1"].tags[0]""") == "edge") // index 0 untouched!
 
-    // 3. Reject invalid write paths cleanly
-    val badPathErr = runCatching { doc.putAt("user[abc]", 1) }.exceptionOrNull()
-    println("Invalid write path error: ${badPathErr?.message}")
-    check(badPathErr is IllegalArgumentException)
+    // 3. Remove dotted key cleanly
+    doc.removeAt("""hosts."192.168.1.1".port""")
+    println("After removeAt dotted key: ${doc.toJsonString()}")
+    check(doc.pick("""hosts["192.168.1.1"].port""") == null)
 
-    // 4. Deep merge two maps using mergeWith (source stays intact)
-    val defaults = linkedMapOf<String, Any?>(
-        "host" to "localhost",
-        "db" to linkedMapOf("port" to 5432, "pool" to 5),
-        "features" to listOf("auth")
+    // 4. Deep-copy isolation in mergeWith (mutating merged lists/maps does NOT leak back)
+    val base = linkedMapOf<String, Any?>(
+        "db" to linkedMapOf("port" to 5432, "replicas" to mutableListOf("r1")),
+        "tags" to mutableListOf("core")
     )
-    val envOverride = linkedMapOf<String, Any?>(
-        "db" to linkedMapOf("pool" to 20, "ssl" to true),
-        "features" to listOf("auth", "metrics")
+    val override = linkedMapOf<String, Any?>(
+        "db" to linkedMapOf("ssl" to true),
+        "extra" to mutableListOf("x1")
     )
 
-    val merged = defaults.mergeWith(envOverride)
-    println("Merged config  : ${merged.toJsonString()}")
-    println("Original intact: ${defaults.toJsonString()}")
-    check(merged.pick("host") == "localhost")
-    check(merged.pick("db.port") == 5432)
-    check(merged.pick("db.pool") == 20)
-    check(merged.pick("db.ssl") == true)
-    check(merged.pick("features") == listOf("auth", "metrics"))
-    check(defaults.pick("db.pool") == 5) // original unchanged
+    val merged = base.mergeWith(override)
+    merged.putAt("db.replicas[0]", "r1-mutated")
+    merged.putAt("extra[0]", "x1-mutated")
+
+    println("Merged mutated   : ${merged.toJsonString()}")
+    println("Base untouched   : ${base.toJsonString()}")
+    println("Override intact  : ${override.toJsonString()}")
+    check(base.pick("db.replicas[0]") == "r1")
+    check(override.pick("extra[0]") == "x1")
+
+    // 5. Standalone deepCopy()
+    val clone = base.deepCopy()
+    clone.putAt("tags[0]", "cloned")
+    check(base.pick("tags[0]") == "core")
 
     println("[PASS] JsonMutate tests completed\n")
 }

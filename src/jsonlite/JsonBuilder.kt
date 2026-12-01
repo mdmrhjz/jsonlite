@@ -9,6 +9,7 @@ package jsonlite
  *     "id" to 1
  *     "profile.name" to "Ada"
  *     "roles[0]" to "admin"
+ *     "hosts[\"192.168.1.1\"].port" to 8080
  * }
  * ```
  */
@@ -17,12 +18,12 @@ fun shape(block: ShapeBuilder.() -> Unit): JMMap =
 
 /**
  * Receiver scope for [shape] that delegates path assignments to [putAt],
- * supporting both nested keys (`"a.b"`) and list indices (`"items[0].name"`).
+ * supporting nested keys, quoted/escaped keys, and list indices.
  */
 class ShapeBuilder {
     private val root: JMMap = LinkedHashMap()
 
-    /** Assigns [value] at the dot/index path represented by this string. */
+    /** Assigns [value] at the path represented by this string. */
     infix fun String.to(value: Any?) {
         root.putAt(this, value)
     }

@@ -1,91 +1,77 @@
 package jsonlite
 
+import java.math.BigDecimal
+import java.math.BigInteger
+
 /**
- * Safely navigates nested maps and lists using dot and bracket notation.
+ * Safely navigates nested maps and lists using dot, quoted, escaped, and bracket notation.
  *
  * Examples:
  * - `doc.pick("org.users[0].name")`
  * - `doc.pick("org.users[-1].email")`
  * - `doc.pick("org.users[*].name")` (fans out across all users)
  * - `doc.pick("org.users[0..2].id")`
- * - `doc.pick("matrix[0][1]")`
+ * - `doc.pick("hosts.\"192.168.1.1\".port")`
+ * - `doc.pick("hosts['192.168.1.1'].port")`
+ * - `doc.pick("hosts.192\\.168\\.1\\.1.port")`
  * - `list.pick("[0].title")`
  *
  * @return The resolved value, or `null` if any path segment is missing or invalid.
  */
 fun Any?.pick(path: String): Any? {
-    val segments = parseReadPath(path) ?: return null
-    return evalSegments(this, segments, segIndex = 0)
+    val steps = parseReadPath(path) ?: return null
+    return evalSteps(this, steps, stepIndex = 0)
 }
 
-private fun evalSegments(node: Any?, segments: List<ReadSegment>, segIndex: Int): Any? {
-    if (segIndex == segments.size) return node
+private fun evalSteps(node: Any?, steps: List<ReadStep>, stepIndex: Int): Any? {
+    if (stepIndex == steps.size) return node
     if (node == null) return null
 
-    val seg = segments[segIndex]
-    val next = if (seg.key != null) {
-        (node as? Map<*, *>)?.get(seg.key) ?: return null
-    } else {
-        node
-    }
-
-    return evalBrackets(next, seg.brackets, bracketIndex = 0, segments = segments, segIndex = segIndex)
-}
-
-private fun evalBrackets(
-    node: Any?,
-    brackets: List<BracketOp>,
-    bracketIndex: Int,
-    segments: List<ReadSegment>,
-    segIndex: Int
-): Any? {
-    if (bracketIndex == brackets.size) {
-        return evalSegments(node, segments, segIndex + 1)
-    }
-
-    val list = node as? List<*> ?: return null
-    return when (val op = brackets[bracketIndex]) {
-        is BracketOp.Index -> {
-            val resolved = resolveExistingIndex(list.size, op.index) ?: return null
-            evalBrackets(list[resolved], brackets, bracketIndex + 1, segments, segIndex)
+    return when (val step = steps[stepIndex]) {
+        is ReadStep.Key -> {
+            val next = (node as? Map<*, *>)?.get(step.name) ?: return null
+            evalSteps(next, steps, stepIndex + 1)
         }
-        is BracketOp.Wildcard -> {
-            val selected = list.toList()
-            continueAfterProjection(selected, brackets, bracketIndex, segments, segIndex)
+        is ReadStep.Index -> {
+            val list = node as? List<*> ?: return null
+            val resolved = resolveExistingIndex(list.size, step.index) ?: return null
+            evalSteps(list[resolved], steps, stepIndex + 1)
         }
-        is BracketOp.Slice -> {
-            val selected = sliceList(list, op.start, op.end)
-            continueAfterProjection(selected, brackets, bracketIndex, segments, segIndex)
+        is ReadStep.Wildcard -> {
+            val list = node as? List<*> ?: return null
+            continueAfterProjection(list.toList(), steps, stepIndex)
         }
-        is BracketOp.MultiIndex -> {
-            val selected = op.indices.mapNotNull { idx ->
+        is ReadStep.Slice -> {
+            val list = node as? List<*> ?: return null
+            continueAfterProjection(sliceList(list, step.start, step.end), steps, stepIndex)
+        }
+        is ReadStep.MultiIndex -> {
+            val list = node as? List<*> ?: return null
+            val selected = step.indices.mapNotNull { idx ->
                 resolveExistingIndex(list.size, idx)?.let { list[it] }
             }
-            continueAfterProjection(selected, brackets, bracketIndex, segments, segIndex)
+            continueAfterProjection(selected, steps, stepIndex)
         }
     }
 }
 
 /**
- * Continues evaluation after a multi-element bracket projection (`*`, `a..b`, `0,2`).
+ * Continues evaluation after a multi-element list projection (`*`, `a..b`, `0,2`).
  *
- * - Additional brackets on the same segment apply directly to the projected list (e.g., `users[0..2][0]`).
- * - Subsequent dot-segments fan out across each projected element (e.g., `users[*].name`).
+ * - A following key step (`ReadStep.Key`) fans out across each projected element
+ *   (e.g., `users[*].name` or `users[*]["first.name"]`).
+ * - A following list bracket step applies directly to the projected list (e.g., `users[1..3][0]`).
  */
 private fun continueAfterProjection(
     selected: List<Any?>,
-    brackets: List<BracketOp>,
-    bracketIndex: Int,
-    segments: List<ReadSegment>,
-    segIndex: Int
-): Any? = when {
-    bracketIndex + 1 < brackets.size -> {
-        evalBrackets(selected, brackets, bracketIndex + 1, segments, segIndex)
+    steps: List<ReadStep>,
+    stepIndex: Int
+): Any? {
+    if (stepIndex + 1 == steps.size) return selected
+    return when (steps[stepIndex + 1]) {
+        is ReadStep.Key -> selected.map { item -> evalSteps(item, steps, stepIndex + 1) }
+        else -> evalSteps(selected, steps, stepIndex + 1)
     }
-    segIndex + 1 < segments.size -> {
-        selected.map { item -> evalSegments(item, segments, segIndex + 1) }
-    }
-    else -> selected
 }
 
 private fun sliceList(list: List<*>, rawStart: Int?, rawEnd: Int?): List<Any?> {
@@ -112,6 +98,25 @@ fun Any?.long(path: String): Long? = (pick(path) as? Number)?.toLong()
 
 /** Returns the [Double] at [path], or `null` if missing or not numeric. */
 fun Any?.dbl(path: String): Double? = (pick(path) as? Number)?.toDouble()
+
+/** Returns the exact [BigDecimal] at [path], or `null` if missing or not numeric. */
+fun Any?.bigDecimal(path: String): BigDecimal? = when (val value = pick(path)) {
+    is BigDecimal -> value
+    is BigInteger -> value.toBigDecimal()
+    is Int -> BigDecimal.valueOf(value.toLong())
+    is Long -> BigDecimal.valueOf(value)
+    is Number -> value.toString().toBigDecimalOrNull()
+    else -> null
+}
+
+/** Returns the exact [BigInteger] at [path], or `null` if missing or not an exact integer. */
+fun Any?.bigInt(path: String): BigInteger? = when (val value = pick(path)) {
+    is BigInteger -> value
+    is Int -> BigInteger.valueOf(value.toLong())
+    is Long -> BigInteger.valueOf(value)
+    is BigDecimal -> runCatching { value.toBigIntegerExact() }.getOrNull()
+    else -> null
+}
 
 /** Returns the [Boolean] at [path], or `null` if missing or not a boolean. */
 fun Any?.bool(path: String): Boolean? = pick(path) as? Boolean

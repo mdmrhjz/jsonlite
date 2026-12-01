@@ -4,11 +4,11 @@ package jsonlite
  * Parses a JSON string whose top-level value must be a JSON object (`{ ... }`).
  *
  * @param json Raw JSON text.
- * @param maxDepth Maximum allowed container nesting depth to prevent stack overflow.
- * @throws JsonParseException if the input is malformed, exceeds [maxDepth], or is not an object.
+ * @param options Parser configuration (max nesting depth, number precision mode, surrogate handling).
+ * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an object.
  */
-fun parseJsonObject(json: String, maxDepth: Int = DEFAULT_MAX_DEPTH): JMMap {
-    val value = JsonParser(json, maxDepth).parseRoot()
+fun parseJsonObject(json: String, options: JsonParseOptions = JsonParseOptions()): JMMap {
+    val value = JsonParser(json, options).parseRoot()
     return value as? JMMap
         ?: throw JsonParseException(
             "Expected top-level JSON object, got ${value?.let { it::class.simpleName } ?: "null"}",
@@ -16,24 +16,30 @@ fun parseJsonObject(json: String, maxDepth: Int = DEFAULT_MAX_DEPTH): JMMap {
         )
 }
 
+/** Convenience overload specifying only [maxDepth]. */
+fun parseJsonObject(json: String, maxDepth: Int): JMMap =
+    parseJsonObject(json, JsonParseOptions(maxDepth = maxDepth))
+
 /**
  * Parses any valid JSON value (object, array, string, number, boolean, or `null`).
  *
  * @param json Raw JSON text.
- * @param maxDepth Maximum allowed container nesting depth to prevent stack overflow.
- * @throws JsonParseException if the input is malformed or exceeds [maxDepth].
+ * @param options Parser configuration (max nesting depth, number precision mode, surrogate handling).
+ * @throws JsonParseException if the input is malformed or exceeds `maxDepth`.
  */
-fun parseJsonAny(json: String, maxDepth: Int = DEFAULT_MAX_DEPTH): Any? =
-    JsonParser(json, maxDepth).parseRoot()
+fun parseJsonAny(json: String, options: JsonParseOptions = JsonParseOptions()): Any? =
+    JsonParser(json, options).parseRoot()
 
-private const val DEFAULT_MAX_DEPTH = 512
+/** Convenience overload specifying only [maxDepth]. */
+fun parseJsonAny(json: String, maxDepth: Int): Any? =
+    parseJsonAny(json, JsonParseOptions(maxDepth = maxDepth))
 
 /**
  * Zero-dependency recursive-descent JSON parser following RFC 8259.
  */
 private class JsonParser(
     private val src: String,
-    private val maxDepth: Int
+    private val options: JsonParseOptions
 ) {
     private var pos = 0
     private var depth = 0
@@ -133,7 +139,7 @@ private class JsonParser(
             val ch = src[pos++]
             when {
                 ch == '"' -> return sb.toString()
-                ch == '\\' -> sb.append(parseEscape())
+                ch == '\\' -> appendEscape(sb)
                 ch.code < 0x20 -> fail(
                     "Unescaped control character 0x${ch.code.toString(16).padStart(2, '0')} in string",
                     position = pos - 1
@@ -144,23 +150,77 @@ private class JsonParser(
         fail("Unterminated JSON string")
     }
 
-    private fun parseEscape(): Char {
+    private fun appendEscape(sb: StringBuilder) {
         if (pos >= src.length) fail("Unterminated escape sequence")
-        return when (val esc = src[pos++]) {
-            '"' -> '"'
-            '\\' -> '\\'
-            '/' -> '/'
-            'b' -> '\b'
-            'f' -> '\u000C'
-            'n' -> '\n'
-            'r' -> '\r'
-            't' -> '\t'
-            'u' -> parseUnicodeEscape()
+        val escStart = pos - 1
+        when (val esc = src[pos++]) {
+            '"' -> sb.append('"')
+            '\\' -> sb.append('\\')
+            '/' -> sb.append('/')
+            'b' -> sb.append('\b')
+            'f' -> sb.append('\u000C')
+            'n' -> sb.append('\n')
+            'r' -> sb.append('\r')
+            't' -> sb.append('\t')
+            'u' -> appendUnicodeEscape(sb, escStart)
             else -> fail("Invalid escape '\\$esc'", position = pos - 1)
         }
     }
 
-    private fun parseUnicodeEscape(): Char {
+    /**
+     * Parses a `\uXXXX` escape and validates UTF-16 surrogate pairs.
+     *
+     * Valid surrogate pairs (high `\uD800..DBFF` immediately followed by low `\uDC00..DFFF`)
+     * are emitted together. Unpaired surrogates either throw [JsonParseException] when
+     * `options.strictSurrogates` is `true`, or emit U+FFFD when `false`.
+     */
+    private fun appendUnicodeEscape(sb: StringBuilder, escStart: Int) {
+        val unit = readHexCodeUnit()
+
+        when {
+            unit.isHighSurrogate() -> {
+                if (pos + 2 <= src.length && src[pos] == '\\' && src[pos + 1] == 'u') {
+                    val savedPos = pos
+                    pos += 2
+                    val low = readHexCodeUnit()
+                    if (low.isLowSurrogate()) {
+                        sb.append(unit)
+                        sb.append(low)
+                        return
+                    }
+                    // Second escape was not a low surrogate: rewind so it can be parsed normally if lenient
+                    if (options.strictSurrogates) {
+                        fail(
+                            "Unpaired high surrogate '\\u${formatHex4(unit.code)}'",
+                            position = escStart
+                        )
+                    }
+                    pos = savedPos
+                    sb.append('\uFFFD')
+                } else {
+                    if (options.strictSurrogates) {
+                        fail(
+                            "Unpaired high surrogate '\\u${formatHex4(unit.code)}'",
+                            position = escStart
+                        )
+                    }
+                    sb.append('\uFFFD')
+                }
+            }
+            unit.isLowSurrogate() -> {
+                if (options.strictSurrogates) {
+                    fail(
+                        "Unpaired low surrogate '\\u${formatHex4(unit.code)}'",
+                        position = escStart
+                    )
+                }
+                sb.append('\uFFFD')
+            }
+            else -> sb.append(unit)
+        }
+    }
+
+    private fun readHexCodeUnit(): Char {
         if (pos + 4 > src.length) fail("Incomplete unicode escape")
         val hex = src.substring(pos, pos + 4)
         if (!hex.all(::isHexDigit)) {
@@ -210,13 +270,29 @@ private class JsonParser(
         }
 
         val token = src.substring(start, pos)
-        return if (isDecimal) {
-            token.toDoubleOrNull() ?: fail("Invalid decimal number '$token'", position = start)
-        } else {
-            token.toIntOrNull()
+        if (!isDecimal) {
+            return token.toIntOrNull()
                 ?: token.toLongOrNull()
-                ?: token.toDoubleOrNull()
+                ?: token.toBigIntegerOrNull()
                 ?: fail("Invalid integer '$token'", position = start)
+        }
+
+        return when (options.numberMode) {
+            NumberMode.EXACT -> {
+                token.toBigDecimalOrNull()
+                    ?: fail("Invalid decimal number '$token'", position = start)
+            }
+            NumberMode.STANDARD -> {
+                val d = token.toDoubleOrNull()
+                    ?: fail("Invalid decimal number '$token'", position = start)
+                if (d.isFinite()) {
+                    d
+                } else {
+                    // Preserve huge exponents as BigDecimal instead of returning Infinity
+                    token.toBigDecimalOrNull()
+                        ?: fail("Invalid decimal number '$token'", position = start)
+                }
+            }
         }
     }
 
@@ -239,7 +315,9 @@ private class JsonParser(
 
     private fun enterContainer() {
         depth++
-        if (depth > maxDepth) fail("Maximum JSON nesting depth ($maxDepth) exceeded")
+        if (depth > options.maxDepth) {
+            fail("Maximum JSON nesting depth (${options.maxDepth}) exceeded")
+        }
     }
 
     private fun exitContainer() {
@@ -254,4 +332,7 @@ private class JsonParser(
 
     private fun isHexDigit(ch: Char): Boolean =
         ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+
+    private fun formatHex4(code: Int): String =
+        code.toString(16).uppercase().padStart(4, '0')
 }
