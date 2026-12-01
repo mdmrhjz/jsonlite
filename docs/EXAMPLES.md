@@ -1,0 +1,264 @@
+# jsonlite Examples
+
+Production-scale recipes demonstrating how `jsonlite` handles messy real-world JSON without boilerplate data classes. All examples are pure Kotlin Multiplatform (`commonMain`).
+
+---
+
+## 1. Real-Time E-Commerce Cart Sync & Financial Ledger (`NumberMode.EXACT` + `LCS` + `matchBy`)
+
+**Problem:** A mobile client caches a shopping cart with exact decimal prices and 128-bit transaction IDs. The server returns an updated cart where a promo item was prepended, an item's quantity and price changed, and an out-of-stock item was removed. We need:
+1. Zero floating-point drift on currency values.
+2. Minimal, human-readable change events (not a cascade of index-shifted diffs).
+3. An in-place patch that brings the client cache into exact parity with the server.
+
+```kotlin
+val parseOpts = JsonParseOptions(numberMode = NumberMode.EXACT)
+
+val clientCart = parseJsonObject(
+    """
+    {
+      "cartId": 999999999999999999999999999104,
+      "currency": "USD",
+      "subtotal": 149.90,
+      "items": [
+        { "sku": "MOUSE-01", "name": "Wireless Mouse", "qty": 1, "unitPrice": 49.95 },
+        { "sku": "KB-MECH",  "name": "Mechanical Keyboard", "qty": 1, "unitPrice": 99.95 },
+        { "sku": "CABLE-02", "name": "USB-C Cable", "qty": 2, "unitPrice": 12.50 }
+      ]
+    }
+    """.trimIndent(),
+    parseOpts
+)
+
+val serverCart = parseJsonObject(
+    """
+    {
+      "cartId": 999999999999999999999999999104,
+      "currency": "USD",
+      "subtotal": 199.90,
+      "items": [
+        { "sku": "PROMO-STICKER", "name": "Free Sticker Pack", "qty": 1, "unitPrice": 0.00 },
+        { "sku": "KB-MECH", "name": "Mechanical Keyboard", "qty": 2, "unitPrice": 99.95 }
+      ]
+    }
+    """.trimIndent(),
+    parseOpts
+)
+
+// 1. Align line items by `sku` so KB-MECH shifting from index 1 -> 1 (or 0 -> 1)
+//    produces a single `qty` change instead of rewriting the whole item.
+val diffs = clientCart.diff(
+    serverCart,
+    listMode = ListDiffMode.LCS,
+    matchBy = { it["sku"] }
+)
+
+println("=== Cart Sync Audit Log ===")
+for (d in diffs) {
+    println("  [${d.kind}] ${d.path}: ${d.oldValue} -> ${d.newValue}")
+}
+// Output:
+//   [CHANGED]  subtotal: 149.90 -> 199.90
+//   [REMOVED]  items[0]: {sku=MOUSE-01, ...} -> null
+//   [REMOVED]  items[2]: {sku=CABLE-02, ...} -> null
+//   [INSERTED] items[0]: null -> {sku=PROMO-STICKER, ...}
+//   [CHANGED]  items[1].qty: 1 -> 2
+
+// 2. Patch the local cache in place and verify exact parity (including JsonNumber tokens)
+val syncedCart = clientCart.deepCopy().applyDiff(diffs)
+check(syncedCart == serverCart)
+
+// 3. Read exact lexical values without Double rounding
+val exactSubtotal: String? = syncedCart.num("subtotal")?.raw // "199.90"
+val exactCartId: String?   = syncedCart.num("cartId")?.raw   // "999999999999999999999999999104"
+println("Synced subtotal=$exactSubtotal, cartId=$exactCartId")
+```
+
+---
+
+## 2. Multi-Environment Kubernetes Config Merging & Drift Detection
+
+**Problem:** Platform configs layer `base` -> `production` overrides, contain keys with literal dots and slashes (like `kubernetes.io/ingress.class` and `app.kubernetes.io/version`), and must be audited for drift against the live cluster state before applying.
+
+```kotlin
+val baseDeployment = shape {
+    "apiVersion" to "apps/v1"
+    "metadata.name" to "payments-api"
+    """metadata.annotations."kubernetes.io/ingress.class"""" to "nginx"
+    """metadata.annotations."prometheus.io/scrape"""" to "true"
+    "spec.replicas" to 2
+    "spec.containers[0]" to shape {
+        "name" to "api"
+        "image" to "registry.internal/payments:1.4.0"
+        "env[0]" to shape { "name" to "LOG_LEVEL"; "value" to "INFO" }
+        "env[1]" to shape { "name" to "TIMEOUT_MS"; "value" to "3000" }
+    }
+}
+
+val prodOverride = shape {
+    """metadata.annotations."kubernetes.io/ingress.class"""" to "alb"
+    "spec.replicas" to 6
+    "spec.containers[0].image" to "registry.internal/payments:1.5.0"
+}
+
+// 1. Deep-merge base + prod without mutating either template
+val desiredProd = baseDeployment.mergeWith(prodOverride)
+desiredProd.putAt("spec.containers[0].env[0].value", "WARN")
+
+// 2. Compare against what is currently running in the cluster
+val liveCluster = desiredProd.deepCopy().apply {
+    putAt("spec.replicas", 4) // Someone manually scaled replicas down!
+    putAt("""metadata.annotations."manual.hotfix/by"""", "oncall-sre")
+}
+
+val drift = liveCluster.diff(desiredProd)
+println("=== Cluster Drift Detected (${drift.size} changes) ===")
+drift.forEach { d ->
+    println("  [${d.kind}] ${d.path}: ${d.oldValue} -> ${d.newValue}")
+}
+// Notice dotted annotation keys are automatically quoted in diff paths:
+//   [REMOVED] metadata.annotations."manual.hotfix/by": oncall-sre -> null
+//   [CHANGED] spec.replicas: 4 -> 6
+
+// 3. Reconcile live state to match desiredProd
+val reconciled = liveCluster.deepCopy().applyDiff(drift)
+check(reconciled == desiredProd)
+```
+
+---
+
+## 3. Observability Telemetry Auditing & PII Redaction Pipeline
+
+**Problem:** A microservice gateway receives deeply nested telemetry payloads containing IP-keyed node stats, HTTP headers with dots/hyphens, and sensitive user fields. Before shipping the event to an external analytics sink, we want to:
+1. Extract key metrics using wildcards, slices, and `findAll`.
+2. Strip or mask PII fields safely on a cloned payload.
+
+```kotlin
+val rawEvent = parseJsonObject(
+    """
+    {
+      "traceId": "tr-99812a",
+      "nodes": {
+        "10.0.1.14": { "region": "eu-west", "latencyMs": 38, "status": 200 },
+        "10.0.1.15": { "region": "eu-west", "latencyMs": 215, "status": 502, "error": "upstream_timeout" }
+      },
+      "request": {
+        "headers": {
+          "x-forwarded-for": "203.0.113.42",
+          "authorization": "Bearer secret-jwt-token"
+        },
+        "user": {
+          "id": "usr_882",
+          "contact.email": "ada@example.com",
+          "ssn": "000-00-0000"
+        }
+      },
+      "hops": [
+        { "service": "edge", "ms": 4 },
+        { "service": "auth", "ms": 12 },
+        { "service": "billing", "ms": 199, "error": "db_pool_exhausted" }
+      ]
+    }
+    """.trimIndent()
+)
+
+// 1. Audit telemetry in one-liners
+val errors      = rawEvent.findAll("error")                               // ["upstream_timeout", "db_pool_exhausted"]
+val hopServices = rawEvent.pick("hops[*].service")                        // ["edge", "auth", "billing"]
+val lastTwoHops = rawEvent.pick("hops[-2..-1].ms")                        // [12, 199]
+val slowNodeMs  = rawEvent.int("""nodes."10.0.1.15".latencyMs""")         // 215
+
+println("Errors found: $errors | Hops: $hopServices | Last 2 latencies: $lastTwoHops | Slow node: ${slowNodeMs}ms")
+
+// 2. Clone and redact sensitive fields before forwarding
+val sanitized = rawEvent.deepCopy().apply {
+    removeAt("request.headers.authorization")
+    removeAt("request.user.ssn")
+    putAt("""request.user."contact.email"""", "[REDACTED]")
+    putAt("sanitized", true)
+}
+
+check(rawEvent.str("request.user.ssn") == "000-00-0000") // Original untouched
+check(sanitized.str("request.user.ssn") == null)
+check(sanitized.str("""request.user["contact.email"]""") == "[REDACTED]")
+```
+
+---
+
+## 4. Webhook Normalization & Reshaping (`pick` + `shape`)
+
+**Problem:** A third-party payment webhook delivers a noisy, deeply nested payload. Instead of writing 6 intermediate `@Serializable` classes just to forward a clean internal event to your message bus, extract and reshape it directly.
+
+```kotlin
+val webhook = parseJsonObject(
+    """
+    {
+      "id": "evt_1092",
+      "type": "invoice.payment_succeeded",
+      "data": {
+        "object": {
+          "customer": "cus_441",
+          "customer_email": "grace@example.com",
+          "amount_paid": 4900,
+          "currency": "usd",
+          "lines": {
+            "data": [
+              { "plan": { "id": "pro_monthly" }, "quantity": 3 },
+              { "plan": { "id": "addon_sso" },   "quantity": 1 }
+            ]
+          }
+        }
+      }
+    }
+    """.trimIndent()
+)
+
+val internalEvent = shape {
+    "eventId" to webhook.str("id")
+    "kind" to "BILLING_PAID"
+    "customer.id" to webhook.str("data.object.customer")
+    "customer.email" to webhook.str("data.object.customer_email")
+    "payment.cents" to webhook.int("data.object.amount_paid")
+    "payment.currency" to webhook.str("data.object.currency")?.uppercase()
+    "plans" to webhook.pick("data.object.lines.data[*].plan.id")
+}
+
+println(internalEvent.toJsonString(pretty = true))
+// {
+//   "eventId": "evt_1092",
+//   "kind": "BILLING_PAID",
+//   "customer": {
+//     "id": "cus_441",
+//     "email": "grace@example.com"
+//   },
+//   "payment": {
+//     "cents": 4900,
+//     "currency": "USD"
+//   },
+//   "plans": [
+//     "pro_monthly",
+//     "addon_sso"
+//   ]
+// }
+```
+
+---
+
+## 5. Snapshot Testing & Golden-File Assertions
+
+**Problem:** When an integration test fails on a large JSON response, `assertEquals(expected, actual)` dumps two massive strings and forces you to hunt for the difference. Use `diff()` to print only the exact paths that broke.
+
+```kotlin
+fun assertJsonMatches(expectedJson: String, actualJson: String) {
+    val expected = parseJsonObject(expectedJson)
+    val actual = parseJsonObject(actualJson)
+    val diffs = expected.diff(actual, listMode = ListDiffMode.LCS)
+
+    if (diffs.isNotEmpty()) {
+        val report = diffs.joinToString("\n") { d ->
+            "  [${d.kind}] ${d.path}: expected=${d.oldValue}, actual=${d.newValue}"
+        }
+        throw AssertionError("JSON mismatch (${diffs.size} differences):\n$report")
+    }
+}
+```

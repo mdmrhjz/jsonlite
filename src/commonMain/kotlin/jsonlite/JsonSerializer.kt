@@ -1,7 +1,7 @@
 package jsonlite
 
 /**
- * Serializes any JSON-compatible value (maps, lists, arrays, primitives, or `null`)
+ * Serializes any JSON-compatible value (maps, lists, arrays, primitives, [JsonNumber], or `null`)
  * into a JSON string.
  *
  * Unknown object types fall back to their [toString] representation as JSON strings.
@@ -26,6 +26,7 @@ private fun writeJsonValue(
     when (value) {
         null -> sb.append("null")
         is Boolean -> sb.append(value)
+        is JsonNumber -> sb.append(value.raw)
         is Double -> {
             require(value.isFinite()) { "Cannot serialize non-finite Double: $value" }
             sb.append(value)

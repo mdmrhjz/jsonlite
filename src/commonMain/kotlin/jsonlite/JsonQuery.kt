@@ -1,8 +1,5 @@
 package jsonlite
 
-import java.math.BigDecimal
-import java.math.BigInteger
-
 /**
  * Safely navigates nested maps and lists using dot, quoted, escaped, and bracket notation.
  *
@@ -91,30 +88,32 @@ private fun sliceList(list: List<*>, rawStart: Int?, rawEnd: Int?): List<Any?> {
 fun Any?.str(path: String): String? = pick(path) as? String
 
 /** Returns the [Int] at [path], or `null` if missing or not numeric. */
-fun Any?.int(path: String): Int? = (pick(path) as? Number)?.toInt()
-
-/** Returns the [Long] at [path], or `null` if missing or not numeric. */
-fun Any?.long(path: String): Long? = (pick(path) as? Number)?.toLong()
-
-/** Returns the [Double] at [path], or `null` if missing or not numeric. */
-fun Any?.dbl(path: String): Double? = (pick(path) as? Number)?.toDouble()
-
-/** Returns the exact [BigDecimal] at [path], or `null` if missing or not numeric. */
-fun Any?.bigDecimal(path: String): BigDecimal? = when (val value = pick(path)) {
-    is BigDecimal -> value
-    is BigInteger -> value.toBigDecimal()
-    is Int -> BigDecimal.valueOf(value.toLong())
-    is Long -> BigDecimal.valueOf(value)
-    is Number -> value.toString().toBigDecimalOrNull()
+fun Any?.int(path: String): Int? = when (val value = pick(path)) {
+    is Number -> value.toInt()
+    is JsonNumber -> value.toIntOrNull() ?: value.toDoubleOrNull()?.toInt()
     else -> null
 }
 
-/** Returns the exact [BigInteger] at [path], or `null` if missing or not an exact integer. */
-fun Any?.bigInt(path: String): BigInteger? = when (val value = pick(path)) {
-    is BigInteger -> value
-    is Int -> BigInteger.valueOf(value.toLong())
-    is Long -> BigInteger.valueOf(value)
-    is BigDecimal -> runCatching { value.toBigIntegerExact() }.getOrNull()
+/** Returns the [Long] at [path], or `null` if missing or not numeric. */
+fun Any?.long(path: String): Long? = when (val value = pick(path)) {
+    is Number -> value.toLong()
+    is JsonNumber -> value.toLongOrNull() ?: value.toDoubleOrNull()?.toLong()
+    else -> null
+}
+
+/** Returns the [Double] at [path], or `null` if missing or not numeric. */
+fun Any?.dbl(path: String): Double? = when (val value = pick(path)) {
+    is Number -> value.toDouble()
+    is JsonNumber -> value.toDoubleOrNull()
+    else -> null
+}
+
+/** Returns a lossless [JsonNumber] at [path], or `null` if missing or not numeric. */
+fun Any?.num(path: String): JsonNumber? = when (val value = pick(path)) {
+    is JsonNumber -> value
+    is Double -> if (value.isFinite()) JsonNumber(value.toString()) else null
+    is Float -> if (value.isFinite()) JsonNumber(value.toString()) else null
+    is Number -> JsonNumber(value.toString())
     else -> null
 }
 

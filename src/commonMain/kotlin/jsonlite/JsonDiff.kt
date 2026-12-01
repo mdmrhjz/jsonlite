@@ -1,7 +1,5 @@
 package jsonlite
 
-import java.util.IdentityHashMap
-
 /** Describes how a single value changed between two JSON structures. */
 enum class DiffKind {
     /** A new map key or trailing list element was added (written via [putAt]). */
@@ -237,8 +235,7 @@ private fun diffValues(
  *
  * Operations are applied shallowest-depth first so outer list removals and insertions
  * align containers before nested diffs execute. Within each depth:
- * 1. Redundant descendant removals are skipped, and remaining list removals execute
- *    in descending index order per list.
+ * 1. Map removals execute, and list removals execute in descending index order per list.
  * 2. List insertions ([DiffKind.INSERTED]) execute in ascending index order per list.
  * 3. Additions ([DiffKind.ADDED]) and changes ([DiffKind.CHANGED]) write deep-copied values.
  */
@@ -247,26 +244,14 @@ fun JMMap.applyDiff(diffs: List<MapDiff>): JMMap {
 
     val parsed = diffs.map { it to parseWritePath(it.path) }
 
-    // Collect all removal paths so strict descendant removals can be pruned
-    val removedStepPaths = parsed
-        .filter { it.first.kind == DiffKind.REMOVED }
-        .map { it.second }
-
-    val filtered = parsed.filter { (diff, steps) ->
-        if (diff.kind != DiffKind.REMOVED) {
-            true
-        } else {
-            removedStepPaths.none { ancestor -> isStrictPrefix(ancestor, steps) }
-        }
-    }
-
     // Group by path depth (shallowest first) so outer container alignments happen before inner patches
-    val byDepth = filtered.groupBy { it.second.size }.toSortedMap()
+    val byDepth = parsed.groupBy { it.second.size }
+    for (depth in byDepth.keys.sorted()) {
+        val group = byDepth.getValue(depth)
 
-    for ((_, group) in byDepth) {
         // 1. Resolve and apply REMOVED operations at this depth
         val mapRemovals = ArrayList<RemovalTarget.MapEntry>()
-        val listRemovals = IdentityHashMap<MutableList<Any?>, MutableSet<Int>>()
+        val listRemovals = IdentityBuckets<MutableList<Any?>, MutableSet<Int>>()
 
         for ((diff, steps) in group) {
             if (diff.kind != DiffKind.REMOVED) continue
@@ -282,21 +267,21 @@ fun JMMap.applyDiff(diffs: List<MapDiff>): JMMap {
         for (entry in mapRemovals) {
             entry.map.remove(entry.key)
         }
-        for ((list, indices) in listRemovals) {
+        listRemovals.forEach { list, indices ->
             indices.sortedDescending().forEach { idx ->
                 if (idx in list.indices) list.removeAt(idx)
             }
         }
 
         // 2. Resolve and apply INSERTED operations in ascending index order per list
-        val listInsertions = IdentityHashMap<MutableList<Any?>, MutableList<Pair<Int, Any?>>>()
+        val listInsertions = IdentityBuckets<MutableList<Any?>, MutableList<Pair<Int, Any?>>>()
         for ((diff, steps) in group) {
             if (diff.kind != DiffKind.INSERTED) continue
             val (list, idx) = resolveListParent(steps) ?: continue
             listInsertions.getOrPut(list) { ArrayList() }.add(idx to diff.newValue.deepCopy())
         }
 
-        for ((list, entries) in listInsertions) {
+        listInsertions.forEach { list, entries ->
             entries.sortedBy { it.first }.forEach { (idx, value) ->
                 val clamped = idx.coerceIn(0, list.size)
                 list.add(clamped, value)
@@ -314,10 +299,24 @@ fun JMMap.applyDiff(diffs: List<MapDiff>): JMMap {
     return this
 }
 
-private fun isStrictPrefix(prefix: List<WriteStep>, full: List<WriteStep>): Boolean {
-    if (prefix.size >= full.size) return false
-    for (i in prefix.indices) {
-        if (prefix[i] != full[i]) return false
+/**
+ * Reference-identity bucket map (`===`) that groups entries by object instance rather than
+ * structural equality (`==`), preventing distinct mutable containers with identical contents
+ * from colliding.
+ */
+private class IdentityBuckets<K : Any, V> {
+    private val entries = ArrayList<Pair<K, V>>()
+
+    fun getOrPut(key: K, defaultValue: () -> V): V {
+        for ((existingKey, value) in entries) {
+            if (existingKey === key) return value
+        }
+        val created = defaultValue()
+        entries += key to created
+        return created
     }
-    return true
+
+    fun forEach(action: (K, V) -> Unit) {
+        for ((k, v) in entries) action(k, v)
+    }
 }

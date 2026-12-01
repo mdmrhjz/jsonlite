@@ -7,6 +7,7 @@ package jsonlite
  * @param options Parser configuration (max nesting depth, number precision mode, surrogate handling).
  * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an object.
  */
+@Suppress("UNCHECKED_CAST")
 fun parseJsonObject(json: String, options: JsonParseOptions = JsonParseOptions()): JMMap {
     val value = JsonParser(json, options).parseRoot()
     return value as? JMMap
@@ -35,7 +36,7 @@ fun parseJsonAny(json: String, maxDepth: Int): Any? =
     parseJsonAny(json, JsonParseOptions(maxDepth = maxDepth))
 
 /**
- * Zero-dependency recursive-descent JSON parser following RFC 8259.
+ * Recursive-descent JSON parser following RFC 8259.
  */
 private class JsonParser(
     private val src: String,
@@ -178,12 +179,12 @@ private class JsonParser(
         val unit = readHexCodeUnit()
 
         when {
-            unit.isHighSurrogate() -> {
+            unit in '\uD800'..'\uDBFF' -> {
                 if (pos + 2 <= src.length && src[pos] == '\\' && src[pos + 1] == 'u') {
                     val savedPos = pos
                     pos += 2
                     val low = readHexCodeUnit()
-                    if (low.isLowSurrogate()) {
+                    if (low in '\uDC00'..'\uDFFF') {
                         sb.append(unit)
                         sb.append(low)
                         return
@@ -207,7 +208,7 @@ private class JsonParser(
                     sb.append('\uFFFD')
                 }
             }
-            unit.isLowSurrogate() -> {
+            unit in '\uDC00'..'\uDFFF' -> {
                 if (options.strictSurrogates) {
                     fail(
                         "Unpaired low surrogate '\\u${formatHex4(unit.code)}'",
@@ -227,10 +228,10 @@ private class JsonParser(
             fail("Invalid unicode escape '\\u$hex'")
         }
         pos += 4
-        return hex.toInt(16).toChar()
+        return Char(hex.toInt(16))
     }
 
-    private fun parseNumber(): Number {
+    private fun parseNumber(): Any {
         val start = pos
         if (peek('-')) pos++
 
@@ -273,25 +274,15 @@ private class JsonParser(
         if (!isDecimal) {
             return token.toIntOrNull()
                 ?: token.toLongOrNull()
-                ?: token.toBigIntegerOrNull()
-                ?: fail("Invalid integer '$token'", position = start)
+                ?: JsonNumber(token)
         }
 
         return when (options.numberMode) {
-            NumberMode.EXACT -> {
-                token.toBigDecimalOrNull()
-                    ?: fail("Invalid decimal number '$token'", position = start)
-            }
+            NumberMode.EXACT -> JsonNumber(token)
             NumberMode.STANDARD -> {
                 val d = token.toDoubleOrNull()
                     ?: fail("Invalid decimal number '$token'", position = start)
-                if (d.isFinite()) {
-                    d
-                } else {
-                    // Preserve huge exponents as BigDecimal instead of returning Infinity
-                    token.toBigDecimalOrNull()
-                        ?: fail("Invalid decimal number '$token'", position = start)
-                }
+                if (d.isFinite()) d else JsonNumber(token)
             }
         }
     }
