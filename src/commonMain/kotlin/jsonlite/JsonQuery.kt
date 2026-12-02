@@ -95,28 +95,17 @@ fun Any?.str(path: String): String? = pick(path) as? String
  * `Int.MIN_VALUE..Int.MAX_VALUE` range (never wraps or saturates).
  */
 fun Any?.int(path: String): Int? = when (val value = pick(path)) {
-    is Int -> value
-    is Short -> value.toInt()
-    is Byte -> value.toInt()
+    is JsonNumber -> value.toExactIntOrNull()
     is Long -> if (value in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) value.toInt() else null
-    is Double -> {
-        if (value.isFinite() && value >= Int.MIN_VALUE.toDouble() && value <= Int.MAX_VALUE.toDouble()) {
-            val i = value.toInt()
-            if (i.toDouble() == value) i else null
-        } else {
-            null
-        }
-    }
-    is Float -> {
+    is Number -> {
         val d = value.toDouble()
         if (d.isFinite() && d >= Int.MIN_VALUE.toDouble() && d <= Int.MAX_VALUE.toDouble()) {
-            val i = value.toInt()
-            if (i.toFloat() == value) i else null
+            val i = d.toInt()
+            if (i.toDouble() == d) i else null
         } else {
             null
         }
     }
-    is JsonNumber -> value.toExactIntOrNull()
     else -> null
 }
 
@@ -125,46 +114,35 @@ fun Any?.int(path: String): Int? = when (val value = pick(path)) {
  * `Long.MIN_VALUE..Long.MAX_VALUE` range (never wraps or saturates).
  */
 fun Any?.long(path: String): Long? = when (val value = pick(path)) {
+    is JsonNumber -> value.toExactLongOrNull()
     is Long -> value
-    is Int -> value.toLong()
-    is Short -> value.toLong()
-    is Byte -> value.toLong()
-    is Double -> {
-        if (value.isFinite() && value >= LONG_MIN_DOUBLE && value < LONG_MAX_PLUS_ONE_DOUBLE) {
-            val l = value.toLong()
-            if (l.toDouble() == value) l else null
-        } else {
-            null
-        }
-    }
-    is Float -> {
+    is Number -> {
         val d = value.toDouble()
         if (d.isFinite() && d >= LONG_MIN_DOUBLE && d < LONG_MAX_PLUS_ONE_DOUBLE) {
-            val l = value.toLong()
-            if (l.toFloat() == value) l else null
+            val l = d.toLong()
+            if (l.toDouble() == d) l else null
         } else {
             null
         }
     }
-    is JsonNumber -> value.toExactLongOrNull()
     else -> null
 }
 
 /** Returns the finite [Double] at [path], or `null` if missing, non-numeric, or non-finite. */
 fun Any?.dbl(path: String): Double? = when (val value = pick(path)) {
-    is Double -> value.takeIf { it.isFinite() }
-    is Float -> value.toDouble().takeIf { it.isFinite() }
-    is Number -> value.toDouble().takeIf { it.isFinite() }
     is JsonNumber -> value.toDoubleOrNull()
+    is Number -> value.toDouble().takeIf { it.isFinite() }
     else -> null
 }
 
 /** Returns a lossless [JsonNumber] at [path], or `null` if missing or not a finite number. */
 fun Any?.num(path: String): JsonNumber? = when (val value = pick(path)) {
     is JsonNumber -> value
-    is Double -> if (value.isFinite()) JsonNumber(value.toString()) else null
-    is Float -> if (value.isFinite()) JsonNumber(value.toString()) else null
-    is Number -> JsonNumber(value.toString())
+    is Long -> JsonNumber(value.toString())
+    is Number -> {
+        val d = value.toDouble()
+        if (!d.isFinite()) null else JsonNumber(formatFiniteNumber(value))
+    }
     else -> null
 }
 

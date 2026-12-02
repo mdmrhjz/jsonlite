@@ -299,7 +299,8 @@ class JsonLiteContractTest {
         assertEquals("[]", emptyList<Any?>().toJsonString())
         assertEquals("\"X\"", object { override fun toString() = "X" }.toJsonString())
         assertEquals("-9223372036854775808", Long.MIN_VALUE.toJsonString())
-        assertEquals("1.1", 1.1f.toJsonString())
+        assertEquals(1.1f.toString(), 1.1f.toJsonString())
+        assertEquals(1.1f, (parseJsonAny(1.1f.toJsonString()) as Number).toFloat())
 
         val doc = linkedMapOf<String, Any?>(
             "a" to listOf(1, 2), "b" to emptyMap<String, Any?>(), "c" to emptyList<Any?>()

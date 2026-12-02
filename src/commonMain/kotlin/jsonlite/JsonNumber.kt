@@ -144,18 +144,21 @@ internal data class NormalizedSci(
     val exp10: String // signed base-10 integer string so arbitrarily huge exponents never overflow
 )
 
-internal fun isJsonNumeric(value: Any?): Boolean = when (value) {
-    is JsonNumber, is Byte, is Short, is Int, is Long -> true
-    is Double -> value.isFinite()
-    is Float -> value.isFinite()
-    else -> false
+internal fun formatFiniteNumber(value: Number): String = when (value) {
+    is Long -> value.toString()
+    else -> {
+        val d = value.toDouble()
+        if (d == 0.0 && 1.0 / d < 0.0) "-0.0" else value.toString()
+    }
 }
 
 internal fun toNormalizedSciOrNull(value: Any?): NormalizedSci? = when (value) {
     is JsonNumber -> parseNormalizedSci(value.raw)
-    is Byte, is Short, is Int, is Long -> parseNormalizedSci(value.toString())
-    is Double -> if (value.isFinite()) parseNormalizedSci(value.toString()) else null
-    is Float -> if (value.isFinite()) parseNormalizedSci(value.toDouble().toString()) else null
+    is Long -> parseNormalizedSci(value.toString())
+    is Number -> {
+        val d = value.toDouble()
+        if (d.isFinite()) parseNormalizedSci(value.toString()) else null
+    }
     else -> null
 }
 

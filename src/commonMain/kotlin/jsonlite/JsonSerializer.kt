@@ -52,13 +52,14 @@ fun Any?.toJsonString(pretty: Boolean = false, indent: String = "  "): String {
             null -> sb.append("null")
             is Boolean -> sb.append(value)
             is JsonNumber -> sb.append(value.raw)
+            is Long -> sb.append(value)
             is Double -> {
                 require(value.isFinite()) { "Cannot serialize non-finite Double: $value" }
-                sb.append(value)
+                sb.append(formatFiniteNumber(value))
             }
             is Float -> {
                 require(value.isFinite()) { "Cannot serialize non-finite Float: $value" }
-                sb.append(value)
+                sb.append(formatFiniteNumber(value))
             }
             is Number -> sb.append(value)
             is String -> appendEscapedString(value, sb)
