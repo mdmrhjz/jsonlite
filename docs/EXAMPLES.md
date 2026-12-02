@@ -6,7 +6,7 @@ Production-scale recipes demonstrating how `jsonlite` handles messy real-world J
 
 ## 1. Real-Time E-Commerce Cart Sync & Financial Ledger (`NumberMode.EXACT` + `LCS` + `matchBy`)
 
-**Problem:** A mobile client caches a shopping cart with exact decimal prices and 128-bit transaction IDs. The server returns an updated cart where a promo item was prepended, an item's quantity and price changed, and an out-of-stock item was removed. We need:
+**Problem:** A mobile client caches a shopping cart with exact decimal prices and 128-bit transaction IDs. The server returns an updated cart where a promo item was prepended, an item's quantity changed, and out-of-stock items were removed. We need:
 1. Zero floating-point drift on currency values.
 2. Minimal, human-readable change events (not a cascade of index-shifted diffs).
 3. An in-place patch that brings the client cache into exact parity with the server.
@@ -45,8 +45,7 @@ val serverCart = parseJsonObject(
     parseOpts
 )
 
-// 1. Align line items by `sku` so KB-MECH shifting from index 1 -> 1 (or 0 -> 1)
-//    produces a single `qty` change instead of rewriting the whole item.
+// 1. Align line items by `sku` via Myers LCS so surviving items produce fine-grained field diffs
 val diffs = clientCart.diff(
     serverCart,
     listMode = ListDiffMode.LCS,
@@ -68,17 +67,109 @@ for (d in diffs) {
 val syncedCart = clientCart.deepCopy().applyDiff(diffs)
 check(syncedCart == serverCart)
 
-// 3. Read exact lexical values without Double rounding
-val exactSubtotal: String? = syncedCart.num("subtotal")?.raw // "199.90"
-val exactCartId: String?   = syncedCart.num("cartId")?.raw   // "999999999999999999999999999104"
-println("Synced subtotal=$exactSubtotal, cartId=$exactCartId")
+// 3. Exact decimal arithmetic with zero Double drift
+val delta = syncedCart.num("subtotal")!! - clientCart.num("subtotal")!! // JsonNumber("50.00")
+val exactCartId = syncedCart.num("cartId")?.raw                         // "999999999999999999999999999104"
+println("Subtotal delta=$delta, cartId=$exactCartId")
 ```
 
 ---
 
-## 2. Multi-Environment Kubernetes Config Merging & Drift Detection
+## 2. Relational JSON Analytics: Joins, Filtering & Exact Revenue Rollups (`query` + `groupBy`)
 
-**Problem:** Platform configs layer `base` -> `production` overrides, contain keys with literal dots and slashes (like `kubernetes.io/ingress.class` and `app.kubernetes.io/version`), and must be audited for drift against the live cluster state before applying.
+**Problem:** A BFF endpoint receives raw `customers` and `orders` arrays in a single JSON payload. We need to:
+1. Build a prioritized order feed joining customer metadata, filtering with `anyOf`/`allOf`, and sorting descending with nulls last.
+2. Detect orphan orders whose `customerId` has no matching customer (`LEFT JOIN` anti-join).
+3. Aggregate exact revenue per customer tier using `groupBy`, `having`, and lossless `sumExact`.
+
+```kotlin
+val payload = parseJsonObject(
+    """
+    {
+      "customers": [
+        { "id": 1, "name": "Ada",   "tier": "pro" },
+        { "id": 2, "name": "Grace", "tier": "free" },
+        { "id": 3, "name": "Linus", "tier": "pro" }
+      ],
+      "orders": [
+        { "orderId": 101, "customerId": 1,  "amount": 19.95,  "status": "paid" },
+        { "orderId": 102, "customerId": 1,  "amount": 0.05,   "status": "paid" },
+        { "orderId": 103, "customerId": 2,  "amount": 50.00,  "status": "pending" },
+        { "orderId": 104, "customerId": 99, "amount": null,   "status": "paid" },
+        { "orderId": 105, "customerId": 3,  "amount": 100.00, "status": "refunded" }
+      ]
+    }
+    """.trimIndent(),
+    JsonParseOptions(numberMode = NumberMode.EXACT)
+)
+
+// 1. Joined order feed with composable AND/OR filtering and clean projection
+val activeFeed = payload.query("orders") {
+    innerJoin(
+        doc = payload,
+        rightPath = "customers",
+        onLeft = { it.int("customerId") },
+        onRight = { it.int("id") },
+        asKey = "customer"
+    )
+    anyOf {
+        where { it.str("status") == "paid" }
+        allOf {
+            where { it.str("status") == "pending" }
+            where { it.str("customer.tier") == "free" }
+        }
+    }
+    orderByDesc { it.num("amount") }
+    select {
+        "id" alias "orderId"
+        "buyer" alias "customer.name"
+        "amount" alias "amount"
+        "vip" toIfNotNull if (item.str("customer.tier") == "pro") true else null
+    }
+}
+
+// 2. LEFT JOIN anti-join to find orphan orders
+val orphanOrders = payload.query("orders") {
+    leftJoin(
+        doc = payload,
+        rightPath = "customers",
+        onLeft = { it.int("customerId") },
+        onRight = { it.int("id") },
+        asKey = "customer"
+    )
+    where { it.pick("customer") == null }
+    select { "orphanOrderId" alias "orderId" }
+}
+// -> [{"orphanOrderId": 104}]
+
+// 3. Revenue rollup by tier with lossless exact decimal totals
+val revenueByTier = payload.groupBy("orders", { it.str("customer.tier") ?: "unknown" }) {
+    innerJoin(
+        doc = payload,
+        rightPath = "customers",
+        onLeft = { it.int("customerId") },
+        onRight = { it.int("id") },
+        asKey = "customer"
+    )
+    where { it.str("status") != "refunded" }
+    having { it.count >= 1 }
+    orderByDesc { it.sumExact("amount") }
+    select {
+        "tier" to group.key
+        "orderCount" to group.count
+        "totalExact" to group.sumExact("amount") // 19.95 + 0.05 = 20.00 (no float drift)
+        "maxOrder" to group.maxOf { it.num("amount") }
+    }
+}
+
+println(revenueByTier.toJsonString(pretty = true))
+```
+
+---
+
+## 3. Multi-Environment Kubernetes Config Merging & Drift Detection
+
+**Problem:** Platform configs layer `base` -> `production` overrides, contain keys with literal dots and slashes (like `kubernetes.io/ingress.class`), and must be audited for drift against the live cluster state before applying.
 
 ```kotlin
 val baseDeployment = shape {
@@ -116,7 +207,7 @@ println("=== Cluster Drift Detected (${drift.size} changes) ===")
 drift.forEach { d ->
     println("  [${d.kind}] ${d.path}: ${d.oldValue} -> ${d.newValue}")
 }
-// Notice dotted annotation keys are automatically quoted in diff paths:
+// Dotted annotation keys are automatically quoted in diff paths:
 //   [REMOVED] metadata.annotations."manual.hotfix/by": oncall-sre -> null
 //   [CHANGED] spec.replicas: 4 -> 6
 
@@ -127,7 +218,7 @@ check(reconciled == desiredProd)
 
 ---
 
-## 3. Observability Telemetry Auditing & PII Redaction Pipeline
+## 4. Observability Telemetry Auditing & PII Redaction Pipeline
 
 **Problem:** A microservice gateway receives deeply nested telemetry payloads containing IP-keyed node stats, HTTP headers with dots/hyphens, and sensitive user fields. Before shipping the event to an external analytics sink, we want to:
 1. Extract key metrics using wildcards, slices, and `findAll`.
@@ -163,12 +254,12 @@ val rawEvent = parseJsonObject(
 )
 
 // 1. Audit telemetry in one-liners
-val errors      = rawEvent.findAll("error")                               // ["upstream_timeout", "db_pool_exhausted"]
-val hopServices = rawEvent.pick("hops[*].service")                        // ["edge", "auth", "billing"]
-val lastTwoHops = rawEvent.pick("hops[-2..-1].ms")                        // [12, 199]
-val slowNodeMs  = rawEvent.int("""nodes."10.0.1.15".latencyMs""")         // 215
+val errors      = rawEvent.findAll("error")                       // ["upstream_timeout", "db_pool_exhausted"]
+val hopServices = rawEvent.pick("hops[*].service")                // ["edge", "auth", "billing"]
+val lastTwoHops = rawEvent.pick("hops[-2..-1].ms")                // [12, 199]
+val slowNodeMs  = rawEvent.int("""nodes."10.0.1.15".latencyMs""") // 215
 
-println("Errors found: $errors | Hops: $hopServices | Last 2 latencies: $lastTwoHops | Slow node: ${slowNodeMs}ms")
+println("Errors: $errors | Hops: $hopServices | Last 2 latencies: $lastTwoHops | Slow node: ${slowNodeMs}ms")
 
 // 2. Clone and redact sensitive fields before forwarding
 val sanitized = rawEvent.deepCopy().apply {
@@ -185,7 +276,7 @@ check(sanitized.str("""request.user["contact.email"]""") == "[REDACTED]")
 
 ---
 
-## 4. Webhook Normalization & Reshaping (`pick` + `shape`)
+## 5. Webhook Normalization & Reshaping (`pick` + `shape`)
 
 **Problem:** A third-party payment webhook delivers a noisy, deeply nested payload. Instead of writing 6 intermediate `@Serializable` classes just to forward a clean internal event to your message bus, extract and reshape it directly.
 
@@ -224,27 +315,11 @@ val internalEvent = shape {
 }
 
 println(internalEvent.toJsonString(pretty = true))
-// {
-//   "eventId": "evt_1092",
-//   "kind": "BILLING_PAID",
-//   "customer": {
-//     "id": "cus_441",
-//     "email": "grace@example.com"
-//   },
-//   "payment": {
-//     "cents": 4900,
-//     "currency": "USD"
-//   },
-//   "plans": [
-//     "pro_monthly",
-//     "addon_sso"
-//   ]
-// }
 ```
 
 ---
 
-## 5. Snapshot Testing & Golden-File Assertions
+## 6. Snapshot Testing & Golden-File Assertions
 
 **Problem:** When an integration test fails on a large JSON response, `assertEquals(expected, actual)` dumps two massive strings and forces you to hunt for the difference. Use `diff()` to print only the exact paths that broke.
 

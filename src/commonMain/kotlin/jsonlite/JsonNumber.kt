@@ -1,0 +1,432 @@
+package jsonlite
+
+/**
+ * Lossless representation of a JSON number's exact lexical token.
+ *
+ * Used automatically when an integer exceeds `Long.MAX_VALUE`, when a decimal overflows or
+ * underflows `Double`, for `-0`, or for all decimal/exponent numbers under [NumberMode.EXACT].
+ *
+ * By design, [equals] compares exact lexical tokens (`JsonNumber("1.0") != JsonNumber("1.00")`)
+ * to preserve lossless JSON round-tripping, whereas [compareTo] and [numericallyEquals] compare
+ * exact numeric value (`JsonNumber("1.0").compareTo(JsonNumber("1.00")) == 0`).
+ *
+ * @property raw Valid RFC 8259 JSON number text (e.g., `"19.95"` or `"999999999999999999999999999999"`).
+ * @throws IllegalArgumentException if [raw] is not a valid RFC 8259 JSON number.
+ */
+data class JsonNumber(val raw: String) : Comparable<JsonNumber> {
+    init {
+        require(isValidJsonNumber(raw)) { "Invalid JSON number literal: '$raw'" }
+    }
+
+    companion object {
+        /** Exact zero (`"0"`). */
+        val ZERO: JsonNumber = JsonNumber("0")
+    }
+
+    /** Parses [raw] as an [Int], or returns `null` if decimal or out of range. */
+    fun toIntOrNull(): Int? = raw.toIntOrNull()
+
+    /** Parses [raw] as a [Long], or returns `null` if decimal or out of range. */
+    fun toLongOrNull(): Long? = raw.toLongOrNull()
+
+    /** Parses [raw] as a finite [Double], or returns `null` on overflow. */
+    fun toDoubleOrNull(): Double? = raw.toDoubleOrNull()?.takeIf { it.isFinite() }
+
+    /** Returns `true` if this number and [other] represent the exact same mathematical value. */
+    fun numericallyEquals(other: JsonNumber): Boolean = compareTo(other) == 0
+
+    /**
+     * Exact O(N) numeric comparison across integers, decimals, and scientific notation
+     * without expanding exponent zeros into memory.
+     */
+    override fun compareTo(other: JsonNumber): Int = compareDecimalStrings(this.raw, other.raw)
+
+    /** Returns the exact arithmetic negation of this number (normalizing `-0` to `"0"`). */
+    operator fun unaryMinus(): JsonNumber = JsonNumber(negateDecimalString(this.raw))
+
+    /**
+     * Lossless exact addition of two JSON numbers without floating-point drift.
+     *
+     * @throws IllegalArgumentException if expanding an extreme exponent would exceed the safety limit.
+     */
+    operator fun plus(other: JsonNumber): JsonNumber = JsonNumber(addDecimalStrings(this.raw, other.raw))
+
+    /**
+     * Lossless exact subtraction of two JSON numbers without floating-point drift.
+     *
+     * @throws IllegalArgumentException if expanding an extreme exponent would exceed the safety limit.
+     */
+    operator fun minus(other: JsonNumber): JsonNumber = this + (-other)
+
+    /**
+     * Converts this number to an exact [Long] without wrapping or saturating,
+     * supporting integral decimals/exponents (e.g., `"5.00"`, `"1e2"`).
+     * Returns `null` if fractional or outside `Long.MIN_VALUE..Long.MAX_VALUE`.
+     */
+    internal fun toExactLongOrNull(): Long? {
+        val sci = parseNormalizedSci(raw)
+        if (sci.sigDigits == "0") return 0L
+        val exp = sci.exp10.toIntOrNull() ?: return null
+        if (exp < sci.sigDigits.length || exp > 19) return null
+        val intStr = buildString(exp + 1) {
+            if (sci.negative) append('-')
+            append(sci.sigDigits)
+            repeat(exp - sci.sigDigits.length) { append('0') }
+        }
+        return intStr.toLongOrNull()
+    }
+
+    /**
+     * Converts this number to an exact [Int] without wrapping or saturating.
+     * Returns `null` if fractional or outside `Int.MIN_VALUE..Int.MAX_VALUE`.
+     */
+    internal fun toExactIntOrNull(): Int? {
+        val v = toExactLongOrNull() ?: return null
+        return if (v in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) v.toInt() else null
+    }
+
+    override fun toString(): String = raw
+}
+
+/**
+ * Validates that [s] conforms strictly to RFC 8259 number grammar.
+ */
+internal fun isValidJsonNumber(s: String): Boolean {
+    if (s.isEmpty()) return false
+    var i = 0
+    val n = s.length
+
+    if (s[i] == '-') {
+        i++
+        if (i == n) return false
+    }
+
+    when (s[i]) {
+        '0' -> {
+            i++
+            if (i < n && s[i] in '0'..'9') return false
+        }
+        in '1'..'9' -> {
+            while (i < n && s[i] in '0'..'9') i++
+        }
+        else -> return false
+    }
+
+    if (i < n && s[i] == '.') {
+        i++
+        val fracStart = i
+        while (i < n && s[i] in '0'..'9') i++
+        if (i == fracStart) return false
+    }
+
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++
+        if (i < n && (s[i] == '+' || s[i] == '-')) i++
+        val expStart = i
+        while (i < n && s[i] in '0'..'9') i++
+        if (i == expStart) return false
+    }
+
+    return i == n
+}
+
+// -----------------------------------------------------------------------------
+// Canonical Numeric Equality & Key Normalization (shared by diff, join, groupBy)
+// -----------------------------------------------------------------------------
+
+/**
+ * Normalized scientific form: `value = (-1)^negative * 0.<sigDigits> * 10^exp10`,
+ * or `(false, "0", "0")` when the value is zero.
+ */
+internal data class NormalizedSci(
+    val negative: Boolean,
+    val sigDigits: String,
+    val exp10: String // signed base-10 integer string so arbitrarily huge exponents never overflow
+)
+
+internal fun isJsonNumeric(value: Any?): Boolean = when (value) {
+    is JsonNumber, is Byte, is Short, is Int, is Long -> true
+    is Double -> value.isFinite()
+    is Float -> value.isFinite()
+    else -> false
+}
+
+internal fun toNormalizedSciOrNull(value: Any?): NormalizedSci? = when (value) {
+    is JsonNumber -> parseNormalizedSci(value.raw)
+    is Byte, is Short, is Int, is Long -> parseNormalizedSci(value.toString())
+    is Double -> if (value.isFinite()) parseNormalizedSci(value.toString()) else null
+    is Float -> if (value.isFinite()) parseNormalizedSci(value.toDouble().toString()) else null
+    else -> null
+}
+
+/**
+ * Converts [value] into a canonical hashable key where numerically equal values
+ * (`1`, `1L`, `1.0`, `JsonNumber("1.00")`, `JsonNumber("1e0")`) share identical
+ * `equals` and `hashCode`, while strings (`"1"`) remain distinct.
+ */
+internal fun canonicalizeKey(value: Any?): Any? {
+    if (value == null) return null
+    toNormalizedSciOrNull(value)?.let { return it }
+    return when (value) {
+        is List<*> -> value.map(::canonicalizeKey)
+        is Map<*, *> -> value.entries.associate { (k, v) -> canonicalizeKey(k) to canonicalizeKey(v) }
+        else -> value
+    }
+}
+
+/**
+ * Deep structural equality for JSON values that compares numbers by mathematical value
+ * (`1 == 1L == 1.0 == JsonNumber("1.00")`) while keeping types like `1` vs `"1"` distinct.
+ */
+internal fun jsonValuesEqual(left: Any?, right: Any?): Boolean {
+    if (left === right) return true
+    if (left == null || right == null) return false
+
+    val leftNum = toNormalizedSciOrNull(left)
+    val rightNum = toNormalizedSciOrNull(right)
+    if (leftNum != null || rightNum != null) {
+        return leftNum != null && rightNum != null && leftNum == rightNum
+    }
+
+    if (left is Map<*, *> && right is Map<*, *>) {
+        if (left.size != right.size) return false
+        for ((k, lv) in left) {
+            if (!right.containsKey(k)) return false
+            if (!jsonValuesEqual(lv, right[k])) return false
+        }
+        return true
+    }
+
+    if (left is List<*> && right is List<*>) {
+        if (left.size != right.size) return false
+        for (i in left.indices) {
+            if (!jsonValuesEqual(left[i], right[i])) return false
+        }
+        return true
+    }
+
+    return left == right
+}
+
+// -----------------------------------------------------------------------------
+// Exact Decimal Comparison & Arithmetic (100% KMP commonMain)
+// -----------------------------------------------------------------------------
+
+/** Safety cap on expanded digit length for exact addition/subtraction to prevent OOM on huge exponents. */
+private const val MAX_EXACT_DIGITS = 100_000
+
+internal fun parseNormalizedSci(raw: String): NormalizedSci {
+    var i = 0
+    val negative = raw[i] == '-'
+    if (negative) i++
+
+    val eIdx = raw.indexOfAny(charArrayOf('e', 'E'), startIndex = i)
+    val mantissa = if (eIdx == -1) raw.substring(i) else raw.substring(i, eIdx)
+    val rawExp = if (eIdx == -1) "0" else raw.substring(eIdx + 1)
+
+    val dotIdx = mantissa.indexOf('.')
+    val intPart = if (dotIdx == -1) mantissa else mantissa.substring(0, dotIdx)
+    val fracPart = if (dotIdx == -1) "" else mantissa.substring(dotIdx + 1)
+
+    val combined = intPart + fracPart
+    val strippedLeading = combined.trimStart('0')
+    if (strippedLeading.isEmpty()) {
+        return NormalizedSci(negative = false, sigDigits = "0", exp10 = "0")
+    }
+
+    val leadingZeros = combined.length - strippedLeading.length
+    val sigDigits = strippedLeading.trimEnd('0')
+    val shift = intPart.length - leadingZeros
+
+    // Fast path for normal exponents; exact string-integer fallback for astronomical exponents
+    val expLong = rawExp.toLongOrNull()
+    val exp10 = if (expLong != null && expLong in -1_000_000_000_000_000L..1_000_000_000_000_000L) {
+        (expLong + shift).toString()
+    } else {
+        addSignedIntStrings(rawExp, shift.toString())
+    }
+
+    return NormalizedSci(negative, sigDigits, exp10)
+}
+
+private fun compareDecimalStrings(aRaw: String, bRaw: String): Int {
+    val a = parseNormalizedSci(aRaw)
+    val b = parseNormalizedSci(bRaw)
+
+    if (a.sigDigits == "0" && b.sigDigits == "0") return 0
+    if (a.sigDigits == "0") return if (b.negative) 1 else -1
+    if (b.sigDigits == "0") return if (a.negative) -1 else 1
+    if (a.negative != b.negative) return if (a.negative) -1 else 1
+
+    val expCmp = compareSignedIntStrings(a.exp10, b.exp10)
+    val magCmp = if (expCmp != 0) expCmp else a.sigDigits.compareTo(b.sigDigits)
+    return if (a.negative) -magCmp else magCmp
+}
+
+private fun negateDecimalString(raw: String): String {
+    val sci = parseNormalizedSci(raw)
+    if (sci.sigDigits == "0") return "0"
+    return if (raw.startsWith('-')) raw.substring(1) else "-$raw"
+}
+
+private data class AlignedDecimal(
+    val negative: Boolean,
+    val intPart: String,
+    val fracPart: String
+)
+
+private fun parseAlignedDecimal(raw: String): AlignedDecimal {
+    var i = 0
+    val negative = raw[i] == '-'
+    if (negative) i++
+
+    val eIdx = raw.indexOfAny(charArrayOf('e', 'E'), startIndex = i)
+    val mantissa = if (eIdx == -1) raw.substring(i) else raw.substring(i, eIdx)
+    val expLong = if (eIdx == -1) {
+        0L
+    } else {
+        raw.substring(eIdx + 1).toLongOrNull()
+            ?: throw IllegalArgumentException("Exponent out of exact arithmetic range: '$raw'")
+    }
+
+    val dotIdx = mantissa.indexOf('.')
+    val intPart = if (dotIdx == -1) mantissa else mantissa.substring(0, dotIdx)
+    val fracPart = if (dotIdx == -1) "" else mantissa.substring(dotIdx + 1)
+
+    val combined = (intPart + fracPart).trimStart('0')
+    if (combined.isEmpty()) {
+        return AlignedDecimal(negative = false, intPart = "0", fracPart = "")
+    }
+
+    val scaleLong = fracPart.length.toLong() - expLong
+    val expandedLen = if (scaleLong < 0L) {
+        combined.length.toLong() + (-scaleLong)
+    } else {
+        maxOf(combined.length.toLong(), scaleLong + 1L)
+    }
+    require(expandedLen <= MAX_EXACT_DIGITS) {
+        "Number '$raw' exceeds exact arithmetic digit limit ($MAX_EXACT_DIGITS)"
+    }
+
+    val scale = scaleLong.toInt()
+    val expandedDigits = if (scale < 0) combined + "0".repeat(-scale) else combined
+    val normScale = scale.coerceAtLeast(0)
+    val padded = expandedDigits.padStart(normScale + 1, '0')
+    val splitAt = padded.length - normScale
+
+    return AlignedDecimal(
+        negative = negative,
+        intPart = padded.substring(0, splitAt).trimStart('0').ifEmpty { "0" },
+        fracPart = padded.substring(splitAt)
+    )
+}
+
+private fun addDecimalStrings(aRaw: String, bRaw: String): String {
+    val a = parseAlignedDecimal(aRaw)
+    val b = parseAlignedDecimal(bRaw)
+
+    val aZero = a.intPart == "0" && a.fracPart.all { it == '0' }
+    val bZero = b.intPart == "0" && b.fracPart.all { it == '0' }
+    if (aZero && bZero) return "0"
+    if (aZero) return formatAligned(b.negative, b.intPart + b.fracPart, b.fracPart.length)
+    if (bZero) return formatAligned(a.negative, a.intPart + a.fracPart, a.fracPart.length)
+
+    val maxFrac = maxOf(a.fracPart.length, b.fracPart.length)
+    val maxInt = maxOf(a.intPart.length, b.intPart.length)
+    require(maxInt + maxFrac <= MAX_EXACT_DIGITS) {
+        "Sum of '$aRaw' and '$bRaw' exceeds exact arithmetic digit limit ($MAX_EXACT_DIGITS)"
+    }
+
+    val aFull = a.intPart.padStart(maxInt, '0') + a.fracPart.padEnd(maxFrac, '0')
+    val bFull = b.intPart.padStart(maxInt, '0') + b.fracPart.padEnd(maxFrac, '0')
+
+    return if (a.negative == b.negative) {
+        formatAligned(a.negative, addUnsignedDigits(aFull, bFull), maxFrac)
+    } else {
+        val cmp = aFull.compareTo(bFull)
+        when {
+            cmp == 0 -> "0"
+            cmp > 0 -> formatAligned(a.negative, subUnsignedDigits(aFull, bFull), maxFrac)
+            else -> formatAligned(b.negative, subUnsignedDigits(bFull, aFull), maxFrac)
+        }
+    }
+}
+
+private fun addUnsignedDigits(a: String, b: String): String {
+    val sb = StringBuilder(a.length + 1)
+    var carry = 0
+    for (i in a.length - 1 downTo 0) {
+        val sum = (a[i] - '0') + (b[i] - '0') + carry
+        sb.append('0' + (sum % 10))
+        carry = sum / 10
+    }
+    if (carry > 0) sb.append('0' + carry)
+    return sb.reverse().toString()
+}
+
+private fun subUnsignedDigits(larger: String, smaller: String): String {
+    val sb = StringBuilder(larger.length)
+    var borrow = 0
+    for (i in larger.length - 1 downTo 0) {
+        var diff = (larger[i] - '0') - (smaller[i] - '0') - borrow
+        if (diff < 0) {
+            diff += 10
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        sb.append('0' + diff)
+    }
+    return sb.reverse().toString()
+}
+
+private fun formatAligned(negative: Boolean, rawDigits: String, scale: Int): String {
+    val padded = rawDigits.padStart(scale + 1, '0')
+    val splitAt = padded.length - scale
+    val intPart = padded.substring(0, splitAt).trimStart('0').ifEmpty { "0" }
+    val fracPart = padded.substring(splitAt)
+
+    val isZero = intPart == "0" && fracPart.all { it == '0' }
+    val sign = if (negative && !isZero) "-" else ""
+    return if (scale == 0) "$sign$intPart" else "$sign$intPart.$fracPart"
+}
+
+private fun compareSignedIntStrings(aRaw: String, bRaw: String): Int {
+    val aNeg = aRaw.startsWith('-')
+    val bNeg = bRaw.startsWith('-')
+    val aDig = aRaw.trimStart('-', '+').trimStart('0').ifEmpty { "0" }
+    val bDig = bRaw.trimStart('-', '+').trimStart('0').ifEmpty { "0" }
+    val aIsNeg = aNeg && aDig != "0"
+    val bIsNeg = bNeg && bDig != "0"
+
+    if (aIsNeg != bIsNeg) return if (aIsNeg) -1 else 1
+    val magCmp = when {
+        aDig.length != bDig.length -> aDig.length.compareTo(bDig.length)
+        else -> aDig.compareTo(bDig)
+    }
+    return if (aIsNeg) -magCmp else magCmp
+}
+
+private fun addSignedIntStrings(aRaw: String, bRaw: String): String {
+    val aNeg = aRaw.startsWith('-')
+    val bNeg = bRaw.startsWith('-')
+    val aDig = aRaw.trimStart('-', '+').trimStart('0').ifEmpty { "0" }
+    val bDig = bRaw.trimStart('-', '+').trimStart('0').ifEmpty { "0" }
+    val aIsNeg = aNeg && aDig != "0"
+    val bIsNeg = bNeg && bDig != "0"
+
+    val maxLen = maxOf(aDig.length, bDig.length)
+    val aPad = aDig.padStart(maxLen, '0')
+    val bPad = bDig.padStart(maxLen, '0')
+
+    return if (aIsNeg == bIsNeg) {
+        formatAligned(aIsNeg, addUnsignedDigits(aPad, bPad), scale = 0)
+    } else {
+        val cmp = aPad.compareTo(bPad)
+        when {
+            cmp == 0 -> "0"
+            cmp > 0 -> formatAligned(aIsNeg, subUnsignedDigits(aPad, bPad), scale = 0)
+            else -> formatAligned(bIsNeg, subUnsignedDigits(bPad, aPad), scale = 0)
+        }
+    }
+}

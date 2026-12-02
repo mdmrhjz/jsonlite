@@ -17,3 +17,6 @@ out/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Others
+/src/commonMain/kotlin/samples/

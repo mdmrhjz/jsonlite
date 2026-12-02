@@ -1,141 +1,216 @@
 package jsonlite
 
+private const val MAX_SERIALIZE_DEPTH = 2048
+
+private sealed interface SerializeFrame {
+    val container: Any
+
+    class ObjectFrame(
+        override val container: Any,
+        val entries: List<Map.Entry<*, *>>,
+        var index: Int = 0
+    ) : SerializeFrame
+
+    class ArrayFrame(
+        override val container: Any,
+        val items: List<*>,
+        var index: Int = 0
+    ) : SerializeFrame
+}
+
 /**
  * Serializes any JSON-compatible value (maps, lists, arrays, primitives, [JsonNumber], or `null`)
- * into a JSON string.
+ * into a JSON string using an iterative traversal with cycle detection and nesting depth guards.
  *
- * Unknown object types fall back to their [toString] representation as JSON strings.
+ * - Unknown object types fall back to their [toString] representation as JSON strings.
+ * - Unpaired UTF-16 surrogates are escaped as `\uXXXX` so raw invalid surrogates never leak into output.
  *
  * @param pretty When `true`, formats output with newlines and indentation.
  * @param indent Indentation unit used per nesting level when [pretty] is `true`.
- * @throws IllegalArgumentException if a non-finite [Double] or [Float] (`NaN`/`Infinity`) is encountered.
+ * @throws IllegalArgumentException if a non-finite [Double]/[Float], a circular container reference,
+ * or excessive nesting depth is encountered.
  */
 fun Any?.toJsonString(pretty: Boolean = false, indent: String = "  "): String {
     val sb = StringBuilder()
-    writeJsonValue(this, sb, pretty, indent, depth = 0)
+    val stack = ArrayList<SerializeFrame>()
+
+    fun checkEnterContainer(container: Any) {
+        if (stack.size >= MAX_SERIALIZE_DEPTH) {
+            throw IllegalArgumentException(
+                "Maximum JSON serialization nesting depth ($MAX_SERIALIZE_DEPTH) exceeded"
+            )
+        }
+        for (frame in stack) {
+            if (frame.container === container) {
+                throw IllegalArgumentException("Circular reference detected during JSON serialization")
+            }
+        }
+    }
+
+    fun writeOrPush(value: Any?) {
+        when (value) {
+            null -> sb.append("null")
+            is Boolean -> sb.append(value)
+            is JsonNumber -> sb.append(value.raw)
+            is Double -> {
+                require(value.isFinite()) { "Cannot serialize non-finite Double: $value" }
+                sb.append(value)
+            }
+            is Float -> {
+                require(value.isFinite()) { "Cannot serialize non-finite Float: $value" }
+                sb.append(value)
+            }
+            is Number -> sb.append(value)
+            is String -> appendEscapedString(value, sb)
+            is Map<*, *> -> {
+                checkEnterContainer(value)
+                val entries = value.entries.filter { it.key != null }
+                if (entries.isEmpty()) {
+                    sb.append("{}")
+                } else {
+                    sb.append('{')
+                    stack += SerializeFrame.ObjectFrame(value, entries)
+                }
+            }
+            is Iterable<*> -> {
+                checkEnterContainer(value)
+                val list = if (value is List<*>) value else value.toList()
+                if (list.isEmpty()) {
+                    sb.append("[]")
+                } else {
+                    sb.append('[')
+                    stack += SerializeFrame.ArrayFrame(value, list)
+                }
+            }
+            is Array<*> -> {
+                checkEnterContainer(value)
+                if (value.isEmpty()) {
+                    sb.append("[]")
+                } else {
+                    sb.append('[')
+                    stack += SerializeFrame.ArrayFrame(value, value.asList())
+                }
+            }
+            // Kotlin primitive arrays do not extend Array<*>
+            is ByteArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is ShortArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is IntArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is LongArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is FloatArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is DoubleArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is BooleanArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is CharArray -> pushPrimitiveArray(value, value.map { it.toString() }, sb, stack, ::checkEnterContainer)
+            else -> appendEscapedString(value.toString(), sb)
+        }
+    }
+
+    writeOrPush(this)
+
+    while (stack.isNotEmpty()) {
+        val depth = stack.size
+        when (val frame = stack.last()) {
+            is SerializeFrame.ObjectFrame -> {
+                if (frame.index == frame.entries.size) {
+                    stack.removeAt(stack.lastIndex)
+                    if (pretty) {
+                        sb.append('\n')
+                        repeat(depth - 1) { sb.append(indent) }
+                    }
+                    sb.append('}')
+                } else {
+                    val entry = frame.entries[frame.index]
+                    if (frame.index > 0) sb.append(',')
+                    frame.index++
+                    if (pretty) {
+                        sb.append('\n')
+                        repeat(depth) { sb.append(indent) }
+                    }
+                    appendEscapedString(entry.key.toString(), sb)
+                    sb.append(if (pretty) ": " else ":")
+                    writeOrPush(entry.value)
+                }
+            }
+            is SerializeFrame.ArrayFrame -> {
+                if (frame.index == frame.items.size) {
+                    stack.removeAt(stack.lastIndex)
+                    if (pretty) {
+                        sb.append('\n')
+                        repeat(depth - 1) { sb.append(indent) }
+                    }
+                    sb.append(']')
+                } else {
+                    val item = frame.items[frame.index]
+                    if (frame.index > 0) sb.append(',')
+                    frame.index++
+                    if (pretty) {
+                        sb.append('\n')
+                        repeat(depth) { sb.append(indent) }
+                    }
+                    writeOrPush(item)
+                }
+            }
+        }
+    }
+
     return sb.toString()
 }
 
-private fun writeJsonValue(
-    value: Any?,
+private fun pushPrimitiveArray(
+    rawArray: Any,
+    asList: List<*>,
     sb: StringBuilder,
-    pretty: Boolean,
-    indent: String,
-    depth: Int
+    stack: MutableList<SerializeFrame>,
+    checkEnter: (Any) -> Unit
 ) {
-    when (value) {
-        null -> sb.append("null")
-        is Boolean -> sb.append(value)
-        is JsonNumber -> sb.append(value.raw)
-        is Double -> {
-            require(value.isFinite()) { "Cannot serialize non-finite Double: $value" }
-            sb.append(value)
-        }
-        is Float -> {
-            require(value.isFinite()) { "Cannot serialize non-finite Float: $value" }
-            sb.append(value)
-        }
-        is Number -> sb.append(value)
-        is String -> appendEscapedString(value, sb)
-        is Map<*, *> -> writeJsonObject(value, sb, pretty, indent, depth)
-        is Iterable<*> -> writeJsonArray(value.toList(), sb, pretty, indent, depth)
-        is Array<*> -> writeJsonArray(value.asList(), sb, pretty, indent, depth)
-        // Kotlin primitive arrays do not extend Array<*>
-        is ByteArray -> writeJsonArray(value.asList(), sb, pretty, indent, depth)
-        is ShortArray -> writeJsonArray(value.asList(), sb, pretty, indent, depth)
-        is IntArray -> writeJsonArray(value.asList(), sb, pretty, indent, depth)
-        is LongArray -> writeJsonArray(value.asList(), sb, pretty, indent, depth)
-        is FloatArray -> writeJsonArray(value.asList(), sb, pretty, indent, depth)
-        is DoubleArray -> writeJsonArray(value.asList(), sb, pretty, indent, depth)
-        is BooleanArray -> writeJsonArray(value.asList(), sb, pretty, indent, depth)
-        is CharArray -> writeJsonArray(value.map { it.toString() }, sb, pretty, indent, depth)
-        else -> appendEscapedString(value.toString(), sb)
-    }
-}
-
-private fun writeJsonObject(
-    map: Map<*, *>,
-    sb: StringBuilder,
-    pretty: Boolean,
-    indent: String,
-    depth: Int
-) {
-    val entries = map.entries.filter { it.key != null }
-    if (entries.isEmpty()) {
-        sb.append("{}")
-        return
-    }
-
-    sb.append('{')
-    val nextDepth = depth + 1
-
-    for ((index, entry) in entries.withIndex()) {
-        if (index > 0) sb.append(',')
-        if (pretty) {
-            sb.append('\n')
-            repeat(nextDepth) { sb.append(indent) }
-        }
-        appendEscapedString(entry.key.toString(), sb)
-        sb.append(if (pretty) ": " else ":")
-        writeJsonValue(entry.value, sb, pretty, indent, nextDepth)
-    }
-
-    if (pretty) {
-        sb.append('\n')
-        repeat(depth) { sb.append(indent) }
-    }
-    sb.append('}')
-}
-
-private fun writeJsonArray(
-    list: List<*>,
-    sb: StringBuilder,
-    pretty: Boolean,
-    indent: String,
-    depth: Int
-) {
-    if (list.isEmpty()) {
+    if (asList.isEmpty()) {
         sb.append("[]")
-        return
+    } else {
+        checkEnter(rawArray)
+        sb.append('[')
+        stack += SerializeFrame.ArrayFrame(rawArray, asList)
     }
-
-    sb.append('[')
-    val nextDepth = depth + 1
-
-    for ((index, item) in list.withIndex()) {
-        if (index > 0) sb.append(',')
-        if (pretty) {
-            sb.append('\n')
-            repeat(nextDepth) { sb.append(indent) }
-        }
-        writeJsonValue(item, sb, pretty, indent, nextDepth)
-    }
-
-    if (pretty) {
-        sb.append('\n')
-        repeat(depth) { sb.append(indent) }
-    }
-    sb.append(']')
 }
 
 private fun appendEscapedString(s: String, sb: StringBuilder) {
     sb.append('"')
-    for (ch in s) {
-        when (ch) {
-            '"' -> sb.append("\\\"")
-            '\\' -> sb.append("\\\\")
-            '\b' -> sb.append("\\b")
-            '\u000C' -> sb.append("\\f")
-            '\n' -> sb.append("\\n")
-            '\r' -> sb.append("\\r")
-            '\t' -> sb.append("\\t")
-            else -> {
-                if (ch.code < 0x20) {
+    var i = 0
+    val len = s.length
+    while (i < len) {
+        val ch = s[i]
+        when {
+            ch == '"' -> { sb.append("\\\""); i++ }
+            ch == '\\' -> { sb.append("\\\\"); i++ }
+            ch == '\b' -> { sb.append("\\b"); i++ }
+            ch == '\u000C' -> { sb.append("\\f"); i++ }
+            ch == '\n' -> { sb.append("\\n"); i++ }
+            ch == '\r' -> { sb.append("\\r"); i++ }
+            ch == '\t' -> { sb.append("\\t"); i++ }
+            ch.code < 0x20 -> {
+                sb.append("\\u")
+                sb.append(ch.code.toString(16).padStart(4, '0'))
+                i++
+            }
+            ch in '\uD800'..'\uDBFF' -> {
+                // Emit valid UTF-16 surrogate pairs together; escape lone high surrogates
+                if (i + 1 < len && s[i + 1] in '\uDC00'..'\uDFFF') {
+                    sb.append(ch)
+                    sb.append(s[i + 1])
+                    i += 2
+                } else {
                     sb.append("\\u")
                     sb.append(ch.code.toString(16).padStart(4, '0'))
-                } else {
-                    sb.append(ch)
+                    i++
                 }
+            }
+            ch in '\uDC00'..'\uDFFF' -> {
+                // Escape lone low surrogates
+                sb.append("\\u")
+                sb.append(ch.code.toString(16).padStart(4, '0'))
+                i++
+            }
+            else -> {
+                sb.append(ch)
+                i++
             }
         }
     }

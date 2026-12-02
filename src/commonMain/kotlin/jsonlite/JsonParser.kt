@@ -3,6 +3,8 @@ package jsonlite
 /**
  * Parses a JSON string whose top-level value must be a JSON object (`{ ... }`).
  *
+ * Accepts an optional leading UTF-8 BOM (`\uFEFF`).
+ *
  * @param json Raw JSON text.
  * @param options Parser configuration (max nesting depth, number precision mode, surrogate handling).
  * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an object.
@@ -23,6 +25,8 @@ fun parseJsonObject(json: String, maxDepth: Int): JMMap =
 
 /**
  * Parses any valid JSON value (object, array, string, number, boolean, or `null`).
+ *
+ * Accepts an optional leading UTF-8 BOM (`\uFEFF`).
  *
  * @param json Raw JSON text.
  * @param options Parser configuration (max nesting depth, number precision mode, surrogate handling).
@@ -46,6 +50,8 @@ private class JsonParser(
     private var depth = 0
 
     fun parseRoot(): Any? {
+        // RFC 8259 §8.1: implementations may ignore a leading UTF-8 BOM
+        if (pos < src.length && src[pos] == '\uFEFF') pos++
         skipWhitespace()
         val result = parseValue()
         skipWhitespace()
@@ -272,6 +278,8 @@ private class JsonParser(
 
         val token = src.substring(start, pos)
         if (!isDecimal) {
+            // Preserve negative zero (-0) instead of silently collapsing to Int(0)
+            if (token == "-0") return JsonNumber(token)
             return token.toIntOrNull()
                 ?: token.toLongOrNull()
                 ?: JsonNumber(token)
@@ -282,9 +290,21 @@ private class JsonParser(
             NumberMode.STANDARD -> {
                 val d = token.toDoubleOrNull()
                     ?: fail("Invalid decimal number '$token'", position = start)
-                if (d.isFinite()) d else JsonNumber(token)
+                when {
+                    !d.isFinite() -> JsonNumber(token) // Double overflow
+                    d == 0.0 && hasNonZeroMantissaDigit(token) -> JsonNumber(token) // Double underflow
+                    else -> d
+                }
             }
         }
+    }
+
+    private fun hasNonZeroMantissaDigit(token: String): Boolean {
+        for (ch in token) {
+            if (ch == 'e' || ch == 'E') break
+            if (ch in '1'..'9') return true
+        }
+        return false
     }
 
     private fun expectLiteral(literal: String, value: Any?): Any? {
