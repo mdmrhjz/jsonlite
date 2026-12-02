@@ -105,7 +105,7 @@ open class RelationalScope : FilterScope() {
         onLeft: (JMap) -> Any?,
         onRight: (JMap) -> Any?,
         asKey: String
-    ) = innerJoin(doc.objs(rightPath), onLeft, onRight, asKey)
+    ) = innerJoin(evalObjs(doc, rightPath), onLeft, onRight, asKey)
 
     /** Convenience overload: LEFT JOIN against a JSON object list located at [rightPath] in [doc]. */
     fun leftJoin(
@@ -114,7 +114,7 @@ open class RelationalScope : FilterScope() {
         onLeft: (JMap) -> Any?,
         onRight: (JMap) -> Any?,
         asKey: String
-    ) = leftJoin(doc.objs(rightPath), onLeft, onRight, asKey)
+    ) = leftJoin(evalObjs(doc, rightPath), onLeft, onRight, asKey)
 
     internal fun applyJoins(initialRows: List<JMap>): List<JMap> {
         if (joins.isEmpty()) return initialRows

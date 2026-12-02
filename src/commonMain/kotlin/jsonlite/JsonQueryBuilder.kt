@@ -1,11 +1,17 @@
 package jsonlite
 
 /**
- * Queries a list of JSON objects at [path], supporting hash joins (`innerJoin`, `leftJoin`),
+ * Queries a list of JSON objects at [path] within this map, supporting hash joins (`innerJoin`, `leftJoin`),
  * composable AND/OR filters (`where`, `anyOf`, `allOf`), sorting, deduplication, pagination,
  * and field aliasing/projections.
+ *
+ * For untyped `Any?` receivers, use [withJson].
  */
-fun Any?.query(path: String, block: QueryBuilder.() -> Unit): List<JMMap> =
+fun Map<*, *>.query(path: String, block: QueryBuilder.() -> Unit): List<JMMap> =
+    QueryBuilder(objs(path)).apply(block).execute()
+
+/** Queries a list of JSON objects located at [path] within this list. */
+fun List<*>.query(path: String, block: QueryBuilder.() -> Unit): List<JMMap> =
     QueryBuilder(objs(path)).apply(block).execute()
 
 /**

@@ -23,8 +23,8 @@ enum class ListDiffMode {
     INDEX,
 
     /**
-     * Aligns lists via Myers / Longest Common Subsequence (LCS) so insertions and deletions
-     * emit minimal [DiffKind.INSERTED]/[DiffKind.REMOVED] ops instead of cascading changes.
+     * Aligns lists via linear-space Myers divide-and-conquer LCS so insertions and deletions
+     * emit minimal [DiffKind.INSERTED]/[DiffKind.REMOVED] ops at any edit distance.
      */
     LCS
 }
@@ -45,15 +45,38 @@ data class MapDiff(
     val newValue: Any?
 )
 
-/** Max edit distance for Myers O((N+M)D) search before falling back to DP. */
-private const val MAX_MYERS_D = 1000
+private sealed interface DiffFrame {
+    val left: Any
+    val right: Any
 
-/** Upper bound on `midLeft.size * midRight.size` for fallback DP table allocation. */
-private const val MAX_DP_CELLS = 1_000_000L
+    class MapFrame(
+        override val left: Map<*, *>,
+        override val right: Map<*, *>,
+        val prefix: String,
+        val keys: List<Any?>,
+        var index: Int = 0
+    ) : DiffFrame
+
+    class IndexListFrame(
+        override val left: List<*>,
+        override val right: List<*>,
+        val prefix: String,
+        val maxLen: Int,
+        var index: Int = 0
+    ) : DiffFrame
+
+    class MatchedListFrame(
+        override val left: List<*>,
+        override val right: List<*>,
+        val prefix: String,
+        val matched: List<Pair<Int, Int>>,
+        var index: Int = 0
+    ) : DiffFrame
+}
 
 /**
- * Computes a structural diff between this map and [other], recursing arbitrarily
- * through nested maps and lists.
+ * Computes a structural diff between this map and [other] iteratively, guarding against
+ * circular references and excessive nesting depth without call-stack recursion.
  *
  * - Keys present with `null` values are distinguished from absent keys.
  * - Numbers are compared by mathematical value (`1 == 1L == 1.0 == JsonNumber("1.00")`).
@@ -71,308 +94,358 @@ fun JMap.diff(
     matchBy: ((JMap) -> Any?)? = null
 ): List<MapDiff> {
     val result = ArrayList<MapDiff>()
-    walkMap(this, other, prefix = "", out = result, listMode = listMode, matchBy = matchBy)
+    val stack = ArrayList<DiffFrame>()
+
+    fun checkEnter(left: Any, right: Any) {
+        if (stack.size >= MAX_TRAVERSAL_DEPTH) {
+            throw IllegalArgumentException(
+                "Maximum diff nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
+            )
+        }
+        for (frame in stack) {
+            if (frame.left === left || frame.right === right) {
+                throw IllegalArgumentException("Circular reference detected during diff")
+            }
+        }
+    }
+
+    fun pushMap(left: Map<*, *>, right: Map<*, *>, prefix: String) {
+        checkEnter(left, right)
+        val allKeys = LinkedHashSet<Any?>(left.size + right.size).apply {
+            addAll(left.keys)
+            addAll(right.keys)
+        }
+        if (allKeys.isNotEmpty()) {
+            stack += DiffFrame.MapFrame(left, right, prefix, allKeys.toList())
+        }
+    }
+
+    fun pushList(left: List<*>, right: List<*>, prefix: String) {
+        checkEnter(left, right)
+        if (listMode == ListDiffMode.LCS) {
+            val remainingDepth = (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)
+            val matched = computeLinearMyersLcs(left, right, matchBy, remainingDepth)
+
+            val matchedLeft = BooleanArray(left.size)
+            val matchedRight = BooleanArray(right.size)
+            for ((li, rj) in matched) {
+                matchedLeft[li] = true
+                matchedRight[rj] = true
+            }
+
+            // 1. Emit removals using source indices
+            for (li in left.indices) {
+                if (!matchedLeft[li]) {
+                    result += MapDiff("$prefix[$li]", DiffKind.REMOVED, left[li], null)
+                }
+            }
+
+            // 2. Emit insertions using post-alignment target indices
+            for (rj in right.indices) {
+                if (!matchedRight[rj]) {
+                    result += MapDiff("$prefix[$rj]", DiffKind.INSERTED, null, right[rj])
+                }
+            }
+
+            // 3. Queue nested diffs for matched pairs using post-alignment target indices
+            if (matched.isNotEmpty()) {
+                stack += DiffFrame.MatchedListFrame(left, right, prefix, matched)
+            }
+        } else {
+            val maxLen = maxOf(left.size, right.size)
+            if (maxLen > 0) {
+                stack += DiffFrame.IndexListFrame(left, right, prefix, maxLen)
+            }
+        }
+    }
+
+    fun diffValues(left: Any?, right: Any?, path: String) {
+        when {
+            left is Map<*, *> && right is Map<*, *> -> pushMap(left, right, path)
+            left is List<*> && right is List<*> -> pushList(left, right, path)
+            !jsonValuesEqual(left, right, (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)) -> {
+                result += MapDiff(path, DiffKind.CHANGED, left, right)
+            }
+        }
+    }
+
+    pushMap(this, other, prefix = "")
+
+    while (stack.isNotEmpty()) {
+        when (val frame = stack.last()) {
+            is DiffFrame.MapFrame -> {
+                if (frame.index == frame.keys.size) {
+                    stack.removeAt(stack.lastIndex)
+                } else {
+                    val rawKey = frame.keys[frame.index++]
+                    val key = rawKey?.toString() ?: continue
+                    val path = appendKeyPath(frame.prefix, key)
+                    val inLeft = frame.left.containsKey(rawKey)
+                    val inRight = frame.right.containsKey(rawKey)
+
+                    when {
+                        !inLeft && inRight -> result += MapDiff(path, DiffKind.ADDED, null, frame.right[rawKey])
+                        inLeft && !inRight -> result += MapDiff(path, DiffKind.REMOVED, frame.left[rawKey], null)
+                        else -> diffValues(frame.left[rawKey], frame.right[rawKey], path)
+                    }
+                }
+            }
+            is DiffFrame.IndexListFrame -> {
+                if (frame.index == frame.maxLen) {
+                    stack.removeAt(stack.lastIndex)
+                } else {
+                    val i = frame.index++
+                    val path = "${frame.prefix}[$i]"
+                    val inLeft = i < frame.left.size
+                    val inRight = i < frame.right.size
+
+                    when {
+                        !inLeft && inRight -> result += MapDiff(path, DiffKind.ADDED, null, frame.right[i])
+                        inLeft && !inRight -> result += MapDiff(path, DiffKind.REMOVED, frame.left[i], null)
+                        else -> diffValues(frame.left[i], frame.right[i], path)
+                    }
+                }
+            }
+            is DiffFrame.MatchedListFrame -> {
+                if (frame.index == frame.matched.size) {
+                    stack.removeAt(stack.lastIndex)
+                } else {
+                    val (li, rj) = frame.matched[frame.index++]
+                    val remainingDepth = (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)
+                    if (!jsonValuesEqual(frame.left[li], frame.right[rj], remainingDepth)) {
+                        diffValues(frame.left[li], frame.right[rj], "${frame.prefix}[$rj]")
+                    }
+                }
+            }
+        }
+    }
+
     return result
 }
 
-private fun walkMap(
-    left: Map<*, *>,
-    right: Map<*, *>,
-    prefix: String,
-    out: MutableList<MapDiff>,
-    listMode: ListDiffMode,
-    matchBy: ((JMap) -> Any?)?
-) {
-    val allKeys = LinkedHashSet<Any?>().apply {
-        addAll(left.keys)
-        addAll(right.keys)
-    }
+// -----------------------------------------------------------------------------
+// Linear-Space Iterative Myers Divide-and-Conquer LCS
+// -----------------------------------------------------------------------------
 
-    for (rawKey in allKeys) {
-        val key = rawKey?.toString() ?: continue
-        val path = appendKeyPath(prefix, key)
-        val inLeft = left.containsKey(rawKey)
-        val inRight = right.containsKey(rawKey)
+/** Wraps non-null `matchBy` keys so they only match other maps with the same identity key. */
+private data class MatchIdentityKey(val canonical: Any)
 
-        when {
-            !inLeft && inRight -> out += MapDiff(path, DiffKind.ADDED, null, right[rawKey])
-            inLeft && !inRight -> out += MapDiff(path, DiffKind.REMOVED, left[rawKey], null)
-            else -> diffValues(left[rawKey], right[rawKey], path, out, listMode, matchBy)
-        }
-    }
+private sealed interface LcsTask {
+    class Range(val a0: Int, val a1: Int, val b0: Int, val b1: Int) : LcsTask
+    class EmitMatch(val aStart: Int, val bStart: Int, val length: Int) : LcsTask
 }
 
-private fun walkList(
-    left: List<*>,
-    right: List<*>,
-    prefix: String,
-    out: MutableList<MapDiff>,
-    listMode: ListDiffMode,
-    matchBy: ((JMap) -> Any?)?
-) {
-    if (listMode == ListDiffMode.LCS) {
-        val matched = computeLcsMatches(left, right, matchBy)
-        if (matched != null) {
-            emitLcsDiffs(left, right, matched, prefix, out, listMode, matchBy)
-            return
-        }
-    }
-    walkListByIndex(left, right, prefix, out, listMode, matchBy)
-}
-
-private fun walkListByIndex(
-    left: List<*>,
-    right: List<*>,
-    prefix: String,
-    out: MutableList<MapDiff>,
-    listMode: ListDiffMode,
-    matchBy: ((JMap) -> Any?)?
-) {
-    val maxLen = maxOf(left.size, right.size)
-    for (i in 0 until maxLen) {
-        val path = "$prefix[$i]"
-        val inLeft = i < left.size
-        val inRight = i < right.size
-
-        when {
-            !inLeft && inRight -> out += MapDiff(path, DiffKind.ADDED, null, right[i])
-            inLeft && !inRight -> out += MapDiff(path, DiffKind.REMOVED, left[i], null)
-            else -> diffValues(left[i], right[i], path, out, listMode, matchBy)
-        }
-    }
-}
-
-/**
- * Computes optimal ascending `(leftIndex, rightIndex)` LCS matches using:
- * 1. Common prefix & suffix trimming (handles single-point edits in O(N))
- * 2. Myers O((N+M)D) shortest edit script up to [MAX_MYERS_D] edits
- * 3. Standard DP fallback up to [MAX_DP_CELLS] cells
- */
-private fun computeLcsMatches(
-    left: List<*>,
-    right: List<*>,
-    matchBy: ((JMap) -> Any?)?
-): List<Pair<Int, Int>>? {
-    val n = left.size
-    val m = right.size
-
-    // 1. Trim common prefix
-    var start = 0
-    while (start < n && start < m && elementsMatch(left[start], right[start], matchBy)) {
-        start++
-    }
-
-    // 2. Trim common suffix
-    var endL = n
-    var endR = m
-    while (endL > start && endR > start && elementsMatch(left[endL - 1], right[endR - 1], matchBy)) {
-        endL--
-        endR--
-    }
-
-    val midN = endL - start
-    val midM = endR - start
-    val suffixLen = n - endL
-
-    if (midN == 0 || midM == 0) {
-        return ArrayList<Pair<Int, Int>>(start + suffixLen).apply {
-            for (i in 0 until start) add(i to i)
-            for (k in 0 until suffixLen) add((endL + k) to (endR + k))
-        }
-    }
-
-    // 3. Try Myers O((N'+M')D) shortest edit script
-    val midMatches = myersMatches(left, right, start, midN, midM, matchBy)
-        ?: dpMatches(left, right, start, midN, midM, matchBy)
-        ?: return null
-
-    return ArrayList<Pair<Int, Int>>(start + midMatches.size + suffixLen).apply {
-        for (i in 0 until start) add(i to i)
-        addAll(midMatches)
-        for (k in 0 until suffixLen) add((endL + k) to (endR + k))
-    }
-}
-
-private fun myersMatches(
-    left: List<*>,
-    right: List<*>,
-    start: Int,
-    midN: Int,
-    midM: Int,
-    matchBy: ((JMap) -> Any?)?
-): List<Pair<Int, Int>>? {
-    val limitD = minOf(midN + midM, MAX_MYERS_D)
-    val offset = limitD
-    val v = IntArray(2 * limitD + 1)
-    val trace = ArrayList<IntArray>()
-
-    var foundD = -1
-    for (d in 0..limitD) {
-        var k = -d
-        while (k <= d) {
-            var x = if (k == -d || (k != d && v[offset + k - 1] < v[offset + k + 1])) {
-                v[offset + k + 1]
-            } else {
-                v[offset + k - 1] + 1
-            }
-            var y = x - k
-            while (x < midN && y < midM && elementsMatch(left[start + x], right[start + y], matchBy)) {
-                x++
-                y++
-            }
-            v[offset + k] = x
-            if (x >= midN && y >= midM) {
-                foundD = d
-                break
-            }
-            k += 2
-        }
-        trace += v.copyOfRange(offset - d, offset + d + 1)
-        if (foundD != -1) break
-    }
-
-    if (foundD == -1) return null
-
-    // Backtrack trace to recover diagonal (matched) pairs in ascending order
-    val matches = ArrayList<Pair<Int, Int>>()
-    var x = midN
-    var y = midM
-    for (d in foundD downTo 1) {
-        val prevV = trace[d - 1]
-        val prevOffset = d - 1
-        val k = x - y
-        val prevK = if (k == -d || (k != d && prevV[prevOffset + k - 1] < prevV[prevOffset + k + 1])) {
-            k + 1
-        } else {
-            k - 1
-        }
-        val prevX = prevV[prevOffset + prevK]
-        val prevY = prevX - prevK
-        while (x > prevX && y > prevY) {
-            x--
-            y--
-            matches += (start + x) to (start + y)
-        }
-        x = prevX
-        y = prevY
-    }
-    while (x > 0 && y > 0) {
-        x--
-        y--
-        matches += (start + x) to (start + y)
-    }
-    matches.reverse()
-    return matches
-}
-
-private fun dpMatches(
-    left: List<*>,
-    right: List<*>,
-    start: Int,
-    midN: Int,
-    midM: Int,
-    matchBy: ((JMap) -> Any?)?
-): List<Pair<Int, Int>>? {
-    if (midN.toLong() * midM.toLong() > MAX_DP_CELLS) return null
-
-    val dp = Array(midN + 1) { IntArray(midM + 1) }
-    for (i in midN - 1 downTo 0) {
-        for (j in midM - 1 downTo 0) {
-            dp[i][j] = if (elementsMatch(left[start + i], right[start + j], matchBy)) {
-                dp[i + 1][j + 1] + 1
-            } else {
-                maxOf(dp[i + 1][j], dp[i][j + 1])
-            }
-        }
-    }
-
-    val matches = ArrayList<Pair<Int, Int>>()
-    var i = 0
-    var j = 0
-    while (i < midN && j < midM) {
-        if (elementsMatch(left[start + i], right[start + j], matchBy)) {
-            matches += (start + i) to (start + j)
-            i++
-            j++
-        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-            i++
-        } else {
-            j++
-        }
-    }
-    return matches
-}
-
-private fun emitLcsDiffs(
-    left: List<*>,
-    right: List<*>,
-    matched: List<Pair<Int, Int>>,
-    prefix: String,
-    out: MutableList<MapDiff>,
-    listMode: ListDiffMode,
-    matchBy: ((JMap) -> Any?)?
-) {
-    val matchedLeft = BooleanArray(left.size)
-    val matchedRight = BooleanArray(right.size)
-    for ((li, rj) in matched) {
-        matchedLeft[li] = true
-        matchedRight[rj] = true
-    }
-
-    // 1. Emit removals using source indices
-    for (li in left.indices) {
-        if (!matchedLeft[li]) {
-            out += MapDiff("$prefix[$li]", DiffKind.REMOVED, left[li], null)
-        }
-    }
-
-    // 2. Emit insertions using post-alignment target indices
-    for (rj in right.indices) {
-        if (!matchedRight[rj]) {
-            out += MapDiff("$prefix[$rj]", DiffKind.INSERTED, null, right[rj])
-        }
-    }
-
-    // 3. Emit nested diffs for matched pairs using post-alignment target indices
-    for ((li, rj) in matched) {
-        if (!jsonValuesEqual(left[li], right[rj])) {
-            diffValues(left[li], right[rj], "$prefix[$rj]", out, listMode, matchBy)
-        }
-    }
-}
+private data class MiddleSnake(val x0: Int, val y0: Int, val x1: Int, val y1: Int)
 
 @Suppress("UNCHECKED_CAST")
-private fun elementsMatch(left: Any?, right: Any?, matchBy: ((JMap) -> Any?)?): Boolean {
-    if (matchBy != null && left is Map<*, *> && right is Map<*, *>) {
-        val leftKey = matchBy(left as JMap)
-        val rightKey = matchBy(right as JMap)
-        if (leftKey != null && rightKey != null) {
-            return jsonValuesEqual(leftKey, rightKey)
+private fun elementLcsKey(
+    item: Any?,
+    matchBy: ((JMap) -> Any?)?,
+    maxDepth: Int
+): Any? {
+    if (matchBy != null && item is Map<*, *>) {
+        val idKey = matchBy(item as JMap)
+        if (idKey != null) {
+            val canon = canonicalizeKey(idKey, maxDepth)
+            if (canon != null) return MatchIdentityKey(canon)
         }
     }
-    return jsonValuesEqual(left, right)
-}
-
-private fun diffValues(
-    left: Any?,
-    right: Any?,
-    path: String,
-    out: MutableList<MapDiff>,
-    listMode: ListDiffMode,
-    matchBy: ((JMap) -> Any?)?
-) {
-    when {
-        left is Map<*, *> && right is Map<*, *> -> walkMap(left, right, path, out, listMode, matchBy)
-        left is List<*> && right is List<*> -> walkList(left, right, path, out, listMode, matchBy)
-        !jsonValuesEqual(left, right) -> out += MapDiff(path, DiffKind.CHANGED, left, right)
-    }
+    return canonicalizeKey(item, maxDepth)
 }
 
 /**
- * Applies a list of [MapDiff] operations to this map in place and returns `this`.
+ * Computes an exact optimal ascending list of `(leftIndex, rightIndex)` LCS matches
+ * in O(N + M) memory using:
+ * 1. Canonical key -> dense integer ID mapping (`IntArray`)
+ * 2. Absent-element pruning (elements not present on the opposite side cannot participate in LCS)
+ * 3. Iterative Myers linear-space divide-and-conquer with reusable forward/reverse buffers
+ */
+private fun computeLinearMyersLcs(
+    left: List<*>,
+    right: List<*>,
+    matchBy: ((JMap) -> Any?)?,
+    maxDepth: Int
+): List<Pair<Int, Int>> {
+    if (left.isEmpty() || right.isEmpty()) return emptyList()
+
+    val keyToId = HashMap<Any?, Int>(left.size + right.size)
+    val leftIds = IntArray(left.size)
+    val leftPresent = HashSet<Int>(left.size)
+    for (i in left.indices) {
+        val key = elementLcsKey(left[i], matchBy, maxDepth)
+        val id = keyToId.getOrPut(key) { keyToId.size }
+        leftIds[i] = id
+        leftPresent += id
+    }
+
+    val rightIds = IntArray(right.size)
+    val rightPresent = HashSet<Int>(right.size)
+    for (j in right.indices) {
+        val key = elementLcsKey(right[j], matchBy, maxDepth)
+        val id = keyToId.getOrPut(key) { keyToId.size }
+        rightIds[j] = id
+        rightPresent += id
+    }
+
+    // Prune elements absent from the opposite side (mathematically preserves exact LCS)
+    val aOrigList = ArrayList<Int>(left.size)
+    for (i in leftIds.indices) {
+        if (leftIds[i] in rightPresent) aOrigList += i
+    }
+    val bOrigList = ArrayList<Int>(right.size)
+    for (j in rightIds.indices) {
+        if (rightIds[j] in leftPresent) bOrigList += j
+    }
+    if (aOrigList.isEmpty() || bOrigList.isEmpty()) return emptyList()
+
+    val aOrig = IntArray(aOrigList.size) { aOrigList[it] }
+    val aIds = IntArray(aOrig.size) { leftIds[aOrig[it]] }
+    val bOrig = IntArray(bOrigList.size) { bOrigList[it] }
+    val bIds = IntArray(bOrig.size) { rightIds[bOrig[it]] }
+
+    val maxBuf = 2 * ((aIds.size + bIds.size + 1) / 2) + 3
+    val vf = IntArray(maxBuf)
+    val vb = IntArray(maxBuf)
+
+    fun findMiddleSnake(a0: Int, aLen: Int, b0: Int, bLen: Int): MiddleSnake {
+        val delta = aLen - bLen
+        val odd = (delta and 1) != 0
+        val maxD = (aLen + bLen + 1) / 2
+        val offset = maxD + 1
+        vf[offset + 1] = 0
+        vb[offset + 1] = 0
+
+        for (d in 0..maxD) {
+            // Forward pass
+            var k = -d
+            while (k <= d) {
+                var x = if (k == -d || (k != d && vf[offset + k - 1] < vf[offset + k + 1])) {
+                    vf[offset + k + 1]
+                } else {
+                    vf[offset + k - 1] + 1
+                }
+                var y = x - k
+                val x0 = x
+                val y0 = y
+                while (x < aLen && y < bLen && aIds[a0 + x] == bIds[b0 + y]) {
+                    x++
+                    y++
+                }
+                vf[offset + k] = x
+                if (odd) {
+                    val rk = delta - k
+                    if (rk >= -(d - 1) && rk <= d - 1 && vf[offset + k] + vb[offset + rk] >= aLen) {
+                        return MiddleSnake(x0, y0, x, y)
+                    }
+                }
+                k += 2
+            }
+
+            // Backward pass
+            k = -d
+            while (k <= d) {
+                var x = if (k == -d || (k != d && vb[offset + k - 1] < vb[offset + k + 1])) {
+                    vb[offset + k + 1]
+                } else {
+                    vb[offset + k - 1] + 1
+                }
+                var y = x - k
+                val xEnd = aLen - x
+                val yEnd = bLen - y
+                while (x < aLen && y < bLen && aIds[a0 + aLen - 1 - x] == bIds[b0 + bLen - 1 - y]) {
+                    x++
+                    y++
+                }
+                vb[offset + k] = x
+                if (!odd) {
+                    val fk = delta - k
+                    if (fk >= -d && fk <= d && vf[offset + fk] + vb[offset + k] >= aLen) {
+                        return MiddleSnake(aLen - x, bLen - y, xEnd, yEnd)
+                    }
+                }
+                k += 2
+            }
+        }
+        error("Myers middle snake invariant violated")
+    }
+
+    val matches = ArrayList<Pair<Int, Int>>()
+    val stack = ArrayList<LcsTask>()
+    stack += LcsTask.Range(0, aIds.size, 0, bIds.size)
+
+    while (stack.isNotEmpty()) {
+        when (val task = stack.removeAt(stack.lastIndex)) {
+            is LcsTask.EmitMatch -> {
+                for (k in 0 until task.length) {
+                    matches += aOrig[task.aStart + k] to bOrig[task.bStart + k]
+                }
+            }
+            is LcsTask.Range -> {
+                var a0 = task.a0
+                var a1 = task.a1
+                var b0 = task.b0
+                var b1 = task.b1
+
+                // Trim common prefix
+                var prefix = 0
+                while (a0 + prefix < a1 && b0 + prefix < b1 && aIds[a0 + prefix] == bIds[b0 + prefix]) {
+                    prefix++
+                }
+                if (prefix > 0) {
+                    for (k in 0 until prefix) {
+                        matches += aOrig[a0 + k] to bOrig[b0 + k]
+                    }
+                    a0 += prefix
+                    b0 += prefix
+                }
+
+                // Trim common suffix
+                var suffix = 0
+                while (a1 - suffix > a0 && b1 - suffix > b0 && aIds[a1 - 1 - suffix] == bIds[b1 - 1 - suffix]) {
+                    suffix++
+                }
+                if (suffix > 0) {
+                    a1 -= suffix
+                    b1 -= suffix
+                    stack += LcsTask.EmitMatch(a1, b1, suffix)
+                }
+
+                val aLen = a1 - a0
+                val bLen = b1 - b0
+                if (aLen == 0 || bLen == 0) continue
+
+                val snake = findMiddleSnake(a0, aLen, b0, bLen)
+                val snakeLen = snake.x1 - snake.x0
+
+                // Push in reverse order so LIFO produces ascending matches: left -> snake -> right
+                if (a0 + snake.x1 < a1 && b0 + snake.y1 < b1) {
+                    stack += LcsTask.Range(a0 + snake.x1, a1, b0 + snake.y1, b1)
+                }
+                if (snakeLen > 0) {
+                    stack += LcsTask.EmitMatch(a0 + snake.x0, b0 + snake.y0, snakeLen)
+                }
+                if (snake.x0 > 0 && snake.y0 > 0) {
+                    stack += LcsTask.Range(a0, a0 + snake.x0, b0, b0 + snake.y0)
+                }
+            }
+        }
+    }
+
+    return matches
+}
+
+// -----------------------------------------------------------------------------
+// Atomic applyDiff
+// -----------------------------------------------------------------------------
+
+/**
+ * Atomically applies a list of [MapDiff] operations to this map in place and returns `this`.
  *
- * Operations are applied shallowest-depth first so outer list removals and insertions
- * align containers before nested diffs execute. Within each depth:
+ * All operations are staged on a deep copy and committed only if every step succeeds. If any
+ * path is invalid, conflicts with an existing scalar/container, or exceeds padding limits,
+ * an exception is thrown and this map remains completely untouched.
+ *
+ * Within each path depth (shallowest first):
  * 1. Map removals execute, and list removals execute in descending index order per list.
  * 2. List insertions ([DiffKind.INSERTED]) execute in ascending index order per list.
  * 3. Additions ([DiffKind.ADDED]) and changes ([DiffKind.CHANGED]) write deep-copied values.
@@ -380,10 +453,13 @@ private fun diffValues(
 fun JMMap.applyDiff(diffs: List<MapDiff>): JMMap {
     if (diffs.isEmpty()) return this
 
+    // Parse all paths upfront before copying or mutating
     val parsed = diffs.map { it to parseWritePath(it.path) }
 
-    // Group by path depth (shallowest first) so outer container alignments happen before inner patches
+    // Stage all mutations on an isolated working copy for all-or-nothing atomicity
+    val working = this.deepCopy()
     val byDepth = parsed.groupBy { it.second.size }
+
     for (depth in byDepth.keys.sorted()) {
         val group = byDepth.getValue(depth)
 
@@ -393,7 +469,7 @@ fun JMMap.applyDiff(diffs: List<MapDiff>): JMMap {
 
         for ((diff, steps) in group) {
             if (diff.kind != DiffKind.REMOVED) continue
-            when (val target = resolveRemovalTarget(steps)) {
+            when (val target = working.resolveRemovalTarget(steps)) {
                 is RemovalTarget.MapEntry -> mapRemovals += target
                 is RemovalTarget.ListItem -> {
                     listRemovals.getOrPut(target.list) { LinkedHashSet() }.add(target.index)
@@ -415,7 +491,7 @@ fun JMMap.applyDiff(diffs: List<MapDiff>): JMMap {
         val listInsertions = IdentityBuckets<MutableList<Any?>, MutableList<Pair<Int, Any?>>>()
         for ((diff, steps) in group) {
             if (diff.kind != DiffKind.INSERTED) continue
-            val (list, idx) = resolveListParent(steps) ?: continue
+            val (list, idx) = working.resolveListParent(steps) ?: continue
             listInsertions.getOrPut(list) { ArrayList() }.add(idx to diff.newValue.deepCopy())
         }
 
@@ -429,11 +505,14 @@ fun JMMap.applyDiff(diffs: List<MapDiff>): JMMap {
         // 3. Apply ADDED and CHANGED operations with deep-copied values
         for ((diff, _) in group) {
             if (diff.kind == DiffKind.ADDED || diff.kind == DiffKind.CHANGED) {
-                putAt(diff.path, diff.newValue.deepCopy())
+                working.putAt(diff.path, diff.newValue.deepCopy())
             }
         }
     }
 
+    // Commit atomically in place
+    this.clear()
+    this.putAll(working)
     return this
 }
 

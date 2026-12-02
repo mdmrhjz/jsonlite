@@ -19,4 +19,4 @@ out/
 Thumbs.db
 
 # Others
-/src/commonMain/kotlin/samples/
+playground/

@@ -1,11 +1,20 @@
 package jsonlite
 
 /**
- * Groups and aggregates a list of JSON objects at [path] by [keySelector],
+ * Groups and aggregates a list of JSON objects at [path] within this map by [keySelector],
  * supporting joins (`innerJoin`, `leftJoin`), pre-group filtering (`where`, `anyOf`, `allOf`),
  * post-group filtering (`having`), sorting, pagination, and group-level projections.
+ *
+ * For untyped `Any?` receivers, use [withJson].
  */
-fun <K> Any?.groupBy(
+fun <K> Map<*, *>.groupBy(
+    path: String,
+    keySelector: (JMap) -> K,
+    block: GroupQueryBuilder<K>.() -> Unit
+): List<JMMap> = GroupQueryBuilder(objs(path), keySelector).apply(block).execute()
+
+/** Groups and aggregates a list of JSON objects located at [path] within this list. */
+fun <K> List<*>.groupBy(
     path: String,
     keySelector: (JMap) -> K,
     block: GroupQueryBuilder<K>.() -> Unit
@@ -55,7 +64,7 @@ data class QueryGroup<K>(val key: K, val rows: List<JMap>) {
         for (row in rows) {
             val v = selector(row) ?: 0L
             val sum = total + v
-            // Standard two's-complement overflow test (same semantics as Math.addExact, KMP-safe)
+            // Standard two's-complement overflow test (same semantics as Math.addExact)
             if (((total xor sum) and (v xor sum)) < 0L) {
                 throw ArithmeticException("Long overflow in sumLong")
             }

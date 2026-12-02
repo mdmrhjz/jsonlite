@@ -131,7 +131,7 @@ internal fun isValidJsonNumber(s: String): Boolean {
 }
 
 // -----------------------------------------------------------------------------
-// Canonical Numeric Equality & Key Normalization (shared by diff, join, groupBy)
+// Canonical Numeric Equality & Key Normalization (Iterative, Cycle-Safe)
 // -----------------------------------------------------------------------------
 
 /**
@@ -152,67 +152,317 @@ internal fun formatFiniteNumber(value: Number): String = when (value) {
     }
 }
 
-internal fun toNormalizedSciOrNull(value: Any?): NormalizedSci? = when (value) {
+private enum class NonFiniteNumber { NAN, POS_INF, NEG_INF }
+
+internal fun toCanonicalNumberOrNull(value: Any?): Any? = when (value) {
     is JsonNumber -> parseNormalizedSci(value.raw)
     is Long -> parseNormalizedSci(value.toString())
     is Number -> {
         val d = value.toDouble()
-        if (d.isFinite()) parseNormalizedSci(value.toString()) else null
+        when {
+            d.isFinite() -> parseNormalizedSci(value.toString())
+            d.isNaN() -> NonFiniteNumber.NAN
+            d > 0.0 -> NonFiniteNumber.POS_INF
+            else -> NonFiniteNumber.NEG_INF
+        }
     }
     else -> null
 }
 
 /**
- * Converts [value] into a canonical hashable key where numerically equal values
- * (`1`, `1L`, `1.0`, `JsonNumber("1.00")`, `JsonNumber("1e0")`) share identical
- * `equals` and `hashCode`, while strings (`"1"`) remain distinct.
+ * Stack-safe canonical list wrapper with O(1) cached [hashCode] and iterative [equals].
  */
-internal fun canonicalizeKey(value: Any?): Any? {
-    if (value == null) return null
-    toNormalizedSciOrNull(value)?.let { return it }
-    return when (value) {
-        is List<*> -> value.map(::canonicalizeKey)
-        is Map<*, *> -> value.entries.associate { (k, v) -> canonicalizeKey(k) to canonicalizeKey(v) }
-        else -> value
+internal class CanonicalList(
+    val items: MutableList<Any?>
+) {
+    internal var cachedHash: Int = 1
+
+    fun finalizeHash() {
+        var h = 1
+        for (item in items) {
+            h = 31 * h + (item?.hashCode() ?: 0)
+        }
+        cachedHash = h
+    }
+
+    override fun hashCode(): Int = cachedHash
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CanonicalList || cachedHash != other.cachedHash) return false
+        return canonicalContainersEqual(this, other)
     }
 }
 
 /**
- * Deep structural equality for JSON values that compares numbers by mathematical value
- * (`1 == 1L == 1.0 == JsonNumber("1.00")`) while keeping types like `1` vs `"1"` distinct.
+ * Stack-safe canonical map wrapper with O(1) cached [hashCode] and iterative [equals].
  */
-internal fun jsonValuesEqual(left: Any?, right: Any?): Boolean {
-    if (left === right) return true
-    if (left == null || right == null) return false
+internal class CanonicalMap(
+    val entries: LinkedHashMap<Any?, Any?>
+) {
+    internal var cachedHash: Int = 0
 
-    val leftNum = toNormalizedSciOrNull(left)
-    val rightNum = toNormalizedSciOrNull(right)
-    if (leftNum != null || rightNum != null) {
-        return leftNum != null && rightNum != null && leftNum == rightNum
-    }
-
-    if (left is Map<*, *> && right is Map<*, *>) {
-        if (left.size != right.size) return false
-        for ((k, lv) in left) {
-            if (!right.containsKey(k)) return false
-            if (!jsonValuesEqual(lv, right[k])) return false
+    fun finalizeHash() {
+        var h = 0
+        for ((k, v) in entries) {
+            h += (k?.hashCode() ?: 0) xor (v?.hashCode() ?: 0)
         }
-        return true
+        cachedHash = h
     }
 
-    if (left is List<*> && right is List<*>) {
-        if (left.size != right.size) return false
-        for (i in left.indices) {
-            if (!jsonValuesEqual(left[i], right[i])) return false
+    override fun hashCode(): Int = cachedHash
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CanonicalMap || cachedHash != other.cachedHash) return false
+        return canonicalContainersEqual(this, other)
+    }
+}
+
+private fun canonicalContainersEqual(rootA: Any, rootB: Any): Boolean {
+    val stack = ArrayList<Pair<Any?, Any?>>()
+    stack += rootA to rootB
+
+    while (stack.isNotEmpty()) {
+        val (a, b) = stack.removeAt(stack.lastIndex)
+        if (a === b) continue
+        if (a == null || b == null) return false
+
+        when {
+            a is CanonicalList && b is CanonicalList -> {
+                if (a.cachedHash != b.cachedHash || a.items.size != b.items.size) return false
+                for (i in a.items.indices) {
+                    stack += a.items[i] to b.items[i]
+                }
+            }
+            a is CanonicalMap && b is CanonicalMap -> {
+                if (a.cachedHash != b.cachedHash || a.entries.size != b.entries.size) return false
+                for ((k, av) in a.entries) {
+                    if (!b.entries.containsKey(k)) return false
+                    stack += av to b.entries[k]
+                }
+            }
+            else -> if (a != b) return false
         }
-        return true
+    }
+    return true
+}
+
+private sealed interface CanonFrame {
+    val source: Any
+
+    class ListFrame(
+        override val source: Any,
+        val target: CanonicalList,
+        val items: List<*>,
+        var index: Int = 0
+    ) : CanonFrame
+
+    class MapFrame(
+        override val source: Any,
+        val target: CanonicalMap,
+        val rawEntries: List<Map.Entry<*, *>>,
+        var index: Int = 0,
+        var phase: Int = 0, // 0 = process key, 1 = process value
+        var pendingKey: Any? = null
+    ) : CanonFrame
+}
+
+/**
+ * Iteratively converts [value] into a canonical hashable key where numerically equal values
+ * (`1`, `1L`, `1.0`, `JsonNumber("1.00")`, `JsonNumber("1e0")`) share identical
+ * `equals` and `hashCode`, while strings (`"1"`) remain distinct.
+ *
+ * Guards against circular references and excessive nesting depth without recursion.
+ */
+internal fun canonicalizeKey(value: Any?, maxDepth: Int = MAX_TRAVERSAL_DEPTH): Any? {
+    if (value == null) return null
+    toCanonicalNumberOrNull(value)?.let { return it }
+    if (value !is List<*> && value !is Map<*, *>) return value
+
+    val stack = ArrayList<CanonFrame>()
+
+    fun checkEnter(container: Any) {
+        if (stack.size >= maxDepth) {
+            throw IllegalArgumentException(
+                "Maximum key normalization nesting depth ($maxDepth) exceeded"
+            )
+        }
+        for (frame in stack) {
+            if (frame.source === container) {
+                throw IllegalArgumentException("Circular reference detected during key normalization")
+            }
+        }
     }
 
-    return left == right
+    fun prepare(v: Any?): Any? {
+        if (v == null) return null
+        toCanonicalNumberOrNull(v)?.let { return it }
+        return when (v) {
+            is List<*> -> {
+                checkEnter(v)
+                val target = CanonicalList(ArrayList(v.size))
+                if (v.isNotEmpty()) {
+                    stack += CanonFrame.ListFrame(v, target, v)
+                } else {
+                    target.finalizeHash()
+                }
+                target
+            }
+            is Map<*, *> -> {
+                checkEnter(v)
+                val target = CanonicalMap(LinkedHashMap(v.size))
+                val entries = v.entries.toList()
+                if (entries.isNotEmpty()) {
+                    stack += CanonFrame.MapFrame(v, target, entries)
+                } else {
+                    target.finalizeHash()
+                }
+                target
+            }
+            else -> v
+        }
+    }
+
+    val rootResult = prepare(value)
+
+    while (stack.isNotEmpty()) {
+        when (val frame = stack.last()) {
+            is CanonFrame.ListFrame -> {
+                if (frame.index == frame.items.size) {
+                    frame.target.finalizeHash()
+                    stack.removeAt(stack.lastIndex)
+                } else {
+                    val elem = frame.items[frame.index++]
+                    frame.target.items += prepare(elem)
+                }
+            }
+            is CanonFrame.MapFrame -> {
+                if (frame.index == frame.rawEntries.size) {
+                    frame.target.finalizeHash()
+                    stack.removeAt(stack.lastIndex)
+                } else if (frame.phase == 0) {
+                    val entry = frame.rawEntries[frame.index]
+                    frame.phase = 1
+                    frame.pendingKey = prepare(entry.key)
+                } else {
+                    val entry = frame.rawEntries[frame.index]
+                    val k = frame.pendingKey
+                    frame.pendingKey = null
+                    frame.phase = 0
+                    frame.index++
+                    frame.target.entries[k] = prepare(entry.value)
+                }
+            }
+        }
+    }
+
+    return rootResult
+}
+
+private sealed interface EqFrame {
+    val left: Any
+    val right: Any
+
+    class MapFrame(
+        override val left: Map<*, *>,
+        override val right: Map<*, *>,
+        val entries: List<Map.Entry<*, *>>,
+        var index: Int = 0
+    ) : EqFrame
+
+    class ListFrame(
+        override val left: List<*>,
+        override val right: List<*>,
+        var index: Int = 0
+    ) : EqFrame
+}
+
+/**
+ * Iterative deep structural equality for JSON values that compares numbers by mathematical value
+ * (`1 == 1L == 1.0 == JsonNumber("1.00")`) while keeping types like `1` vs `"1"` distinct.
+ *
+ * Guards against circular references and excessive nesting depth without recursion.
+ */
+internal fun jsonValuesEqual(
+    left: Any?,
+    right: Any?,
+    maxDepth: Int = MAX_TRAVERSAL_DEPTH
+): Boolean {
+    val stack = ArrayList<EqFrame>()
+
+    fun compareOrPush(l: Any?, r: Any?): Boolean {
+        if (l === r) return true
+        if (l == null || r == null) return false
+
+        val lNum = toCanonicalNumberOrNull(l)
+        val rNum = toCanonicalNumberOrNull(r)
+        if (lNum != null || rNum != null) {
+            return lNum != null && rNum != null && lNum == rNum
+        }
+
+        if (l is Map<*, *> && r is Map<*, *>) {
+            if (l.size != r.size) return false
+            if (l.isEmpty()) return true
+            if (stack.size >= maxDepth) {
+                throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
+            }
+            for (frame in stack) {
+                if (frame.left === l || frame.right === r) {
+                    throw IllegalArgumentException("Circular reference detected during value comparison")
+                }
+            }
+            stack += EqFrame.MapFrame(l, r, l.entries.toList())
+            return true
+        }
+
+        if (l is List<*> && r is List<*>) {
+            if (l.size != r.size) return false
+            if (l.isEmpty()) return true
+            if (stack.size >= maxDepth) {
+                throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
+            }
+            for (frame in stack) {
+                if (frame.left === l || frame.right === r) {
+                    throw IllegalArgumentException("Circular reference detected during value comparison")
+                }
+            }
+            stack += EqFrame.ListFrame(l, r)
+            return true
+        }
+
+        return l == r
+    }
+
+    if (!compareOrPush(left, right)) return false
+
+    while (stack.isNotEmpty()) {
+        when (val frame = stack.last()) {
+            is EqFrame.MapFrame -> {
+                if (frame.index == frame.entries.size) {
+                    stack.removeAt(stack.lastIndex)
+                } else {
+                    val entry = frame.entries[frame.index++]
+                    if (!frame.right.containsKey(entry.key)) return false
+                    if (!compareOrPush(entry.value, frame.right[entry.key])) return false
+                }
+            }
+            is EqFrame.ListFrame -> {
+                if (frame.index == frame.left.size) {
+                    stack.removeAt(stack.lastIndex)
+                } else {
+                    val i = frame.index++
+                    if (!compareOrPush(frame.left[i], frame.right[i])) return false
+                }
+            }
+        }
+    }
+
+    return true
 }
 
 // -----------------------------------------------------------------------------
-// Exact Decimal Comparison & Arithmetic (100% KMP commonMain)
+// Exact Decimal Comparison & Arithmetic
 // -----------------------------------------------------------------------------
 
 /** Safety cap on expanded digit length for exact addition/subtraction to prevent OOM on huge exponents. */

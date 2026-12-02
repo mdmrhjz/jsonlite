@@ -3,7 +3,8 @@ package jsonlite
 /**
  * Parses a JSON string whose top-level value must be a JSON object (`{ ... }`).
  *
- * Accepts an optional leading UTF-8 BOM (`\uFEFF`).
+ * Accepts an optional leading UTF-8 BOM (`\uFEFF`). Uses an iterative heap-stack parser
+ * so deep or hostile inputs never cause a `StackOverflowError`.
  *
  * @param json Raw JSON text.
  * @param options Parser configuration (max nesting depth, number precision mode, surrogate handling).
@@ -26,7 +27,8 @@ fun parseJsonObject(json: String, maxDepth: Int): JMMap =
 /**
  * Parses any valid JSON value (object, array, string, number, boolean, or `null`).
  *
- * Accepts an optional leading UTF-8 BOM (`\uFEFF`).
+ * Accepts an optional leading UTF-8 BOM (`\uFEFF`). Uses an iterative heap-stack parser
+ * so deep or hostile inputs never cause a `StackOverflowError`.
  *
  * @param json Raw JSON text.
  * @param options Parser configuration (max nesting depth, number precision mode, surrogate handling).
@@ -39,101 +41,145 @@ fun parseJsonAny(json: String, options: JsonParseOptions = JsonParseOptions()): 
 fun parseJsonAny(json: String, maxDepth: Int): Any? =
     parseJsonAny(json, JsonParseOptions(maxDepth = maxDepth))
 
+private sealed interface ParseFrame {
+    class ObjectFrame(val map: JMMap, var pendingKey: String) : ParseFrame
+    class ArrayFrame(val list: MutableList<Any?>) : ParseFrame
+}
+
 /**
- * Recursive-descent JSON parser following RFC 8259.
+ * Iterative RFC 8259 JSON parser using an explicit heap stack (zero call-stack recursion).
  */
 private class JsonParser(
     private val src: String,
     private val options: JsonParseOptions
 ) {
+    private val effectiveMaxDepth = options.maxDepth.coerceAtMost(MAX_TRAVERSAL_DEPTH)
     private var pos = 0
-    private var depth = 0
 
     fun parseRoot(): Any? {
+        if (options.maxDepth < 0) fail("maxDepth must be non-negative: ${options.maxDepth}")
+
         // RFC 8259 §8.1: implementations may ignore a leading UTF-8 BOM
         if (pos < src.length && src[pos] == '\uFEFF') pos++
-        skipWhitespace()
-        val result = parseValue()
-        skipWhitespace()
-        if (pos != src.length) {
-            fail("Unexpected trailing character '${src[pos]}'")
-        }
-        return result
-    }
 
-    private fun parseValue(): Any? {
-        skipWhitespace()
-        if (pos >= src.length) fail("Unexpected end of JSON input")
-
-        return when (val ch = src[pos]) {
-            '{' -> parseObject()
-            '[' -> parseArray()
-            '"' -> parseString()
-            't' -> expectLiteral("true", true)
-            'f' -> expectLiteral("false", false)
-            'n' -> expectLiteral("null", null)
-            '-', in '0'..'9' -> parseNumber()
-            else -> fail("Unexpected character '$ch'")
-        }
-    }
-
-    private fun parseObject(): JMMap {
-        enterContainer()
-        expect('{')
-        skipWhitespace()
-
-        val map: JMMap = LinkedHashMap()
-        if (peek('}')) {
-            pos++
-            exitContainer()
-            return map
-        }
+        val stack = ArrayList<ParseFrame>()
 
         while (true) {
             skipWhitespace()
-            if (!peek('"')) fail("Expected string key")
-            val key = parseString()
-            skipWhitespace()
-            expect(':')
-            map[key] = parseValue()
-            skipWhitespace()
+            if (pos >= src.length) fail("Unexpected end of JSON input")
 
-            when {
-                peek(',') -> pos++
-                peek('}') -> {
+            var hasValue = false
+            var value: Any? = null
+
+            when (val ch = src[pos]) {
+                '{' -> {
+                    if (stack.size >= effectiveMaxDepth) {
+                        fail("Maximum JSON nesting depth ($effectiveMaxDepth) exceeded")
+                    }
                     pos++
-                    exitContainer()
-                    return map
+                    skipWhitespace()
+                    val map: JMMap = LinkedHashMap()
+                    if (peek('}')) {
+                        pos++
+                        value = map
+                        hasValue = true
+                    } else {
+                        if (!peek('"')) fail("Expected string key")
+                        val key = parseString()
+                        skipWhitespace()
+                        expect(':')
+                        stack += ParseFrame.ObjectFrame(map, key)
+                    }
                 }
-                else -> fail("Expected ',' or '}'")
+                '[' -> {
+                    if (stack.size >= effectiveMaxDepth) {
+                        fail("Maximum JSON nesting depth ($effectiveMaxDepth) exceeded")
+                    }
+                    pos++
+                    skipWhitespace()
+                    val list = ArrayList<Any?>()
+                    if (peek(']')) {
+                        pos++
+                        value = list
+                        hasValue = true
+                    } else {
+                        stack += ParseFrame.ArrayFrame(list)
+                    }
+                }
+                '"' -> {
+                    value = parseString()
+                    hasValue = true
+                }
+                't' -> {
+                    value = expectLiteral("true", true)
+                    hasValue = true
+                }
+                'f' -> {
+                    value = expectLiteral("false", false)
+                    hasValue = true
+                }
+                'n' -> {
+                    value = expectLiteral("null", null)
+                    hasValue = true
+                }
+                '-', in '0'..'9' -> {
+                    value = parseNumber()
+                    hasValue = true
+                }
+                else -> fail("Unexpected character '$ch'")
             }
-        }
-    }
 
-    private fun parseArray(): MutableList<Any?> {
-        enterContainer()
-        expect('[')
-        skipWhitespace()
+            if (!hasValue) continue
 
-        val list = ArrayList<Any?>()
-        if (peek(']')) {
-            pos++
-            exitContainer()
-            return list
-        }
-
-        while (true) {
-            list += parseValue()
-            skipWhitespace()
-
-            when {
-                peek(',') -> pos++
-                peek(']') -> {
-                    pos++
-                    exitContainer()
-                    return list
+            // Deliver the completed value up the active container stack
+            while (stack.isNotEmpty()) {
+                when (val top = stack.last()) {
+                    is ParseFrame.ObjectFrame -> {
+                        top.map[top.pendingKey] = value
+                        skipWhitespace()
+                        when {
+                            peek(',') -> {
+                                pos++
+                                skipWhitespace()
+                                if (!peek('"')) fail("Expected string key")
+                                top.pendingKey = parseString()
+                                skipWhitespace()
+                                expect(':')
+                                break
+                            }
+                            peek('}') -> {
+                                pos++
+                                stack.removeAt(stack.lastIndex)
+                                value = top.map
+                            }
+                            else -> fail("Expected ',' or '}'")
+                        }
+                    }
+                    is ParseFrame.ArrayFrame -> {
+                        top.list += value
+                        skipWhitespace()
+                        when {
+                            peek(',') -> {
+                                pos++
+                                break
+                            }
+                            peek(']') -> {
+                                pos++
+                                stack.removeAt(stack.lastIndex)
+                                value = top.list
+                            }
+                            else -> fail("Expected ',' or ']'")
+                        }
+                    }
                 }
-                else -> fail("Expected ',' or ']'")
+            }
+
+            if (stack.isEmpty()) {
+                skipWhitespace()
+                if (pos != src.length) {
+                    fail("Unexpected trailing character '${src[pos]}'")
+                }
+                return value
             }
         }
     }
@@ -322,17 +368,6 @@ private class JsonParser(
 
     private fun skipWhitespace() {
         while (pos < src.length && isJsonWhitespace(src[pos])) pos++
-    }
-
-    private fun enterContainer() {
-        depth++
-        if (depth > options.maxDepth) {
-            fail("Maximum JSON nesting depth (${options.maxDepth}) exceeded")
-        }
-    }
-
-    private fun exitContainer() {
-        depth--
     }
 
     private fun fail(message: String, position: Int = pos): Nothing =

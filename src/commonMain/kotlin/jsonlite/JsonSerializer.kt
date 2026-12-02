@@ -1,7 +1,5 @@
 package jsonlite
 
-private const val MAX_SERIALIZE_DEPTH = 2048
-
 private sealed interface SerializeFrame {
     val container: Any
 
@@ -35,9 +33,9 @@ fun Any?.toJsonString(pretty: Boolean = false, indent: String = "  "): String {
     val stack = ArrayList<SerializeFrame>()
 
     fun checkEnterContainer(container: Any) {
-        if (stack.size >= MAX_SERIALIZE_DEPTH) {
+        if (stack.size >= MAX_TRAVERSAL_DEPTH) {
             throw IllegalArgumentException(
-                "Maximum JSON serialization nesting depth ($MAX_SERIALIZE_DEPTH) exceeded"
+                "Maximum JSON serialization nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
             )
         }
         for (frame in stack) {

@@ -1,6 +1,5 @@
 package jsonlite
 
-private const val MAX_COPY_DEPTH = 2048
 private const val MAX_LIST_PADDING = 100_000
 
 private sealed interface CopyFrame {
@@ -19,26 +18,52 @@ private sealed interface CopyFrame {
         val items: List<*>,
         var index: Int = 0
     ) : CopyFrame
+
+    class ArrayFrame(
+        override val source: Any,
+        val target: Array<Any?>,
+        val items: Array<*>,
+        var index: Int = 0
+    ) : CopyFrame
 }
 
 /**
  * Returns a deep mutable copy of any JSON-compatible value using an iterative traversal
  * with cycle detection and nesting depth guards.
  *
- * Maps are copied into fresh [LinkedHashMap] instances and lists into fresh [ArrayList]
- * instances, so mutating the result never affects the original structure.
+ * - Maps copy into fresh [LinkedHashMap] instances.
+ * - Lists and other [Iterable]s (such as [Set]s) copy into fresh [ArrayList] instances.
+ * - Object arrays (`Array<*>`) and Kotlin primitive arrays (`IntArray`, `DoubleArray`, etc.)
+ *   are copied deeply so mutations never alias back into the source.
  *
  * @throws IllegalArgumentException if a circular container reference or excessive nesting depth is detected.
  */
-fun Any?.deepCopy(): Any? {
-    if (this !is Map<*, *> && this !is List<*>) return this
+fun Any?.deepCopy(): Any? = deepCopyBounded(this, MAX_TRAVERSAL_DEPTH)
+
+/** Returns a deep mutable copy of this JSON object map. */
+@Suppress("UNCHECKED_CAST")
+fun JMap.deepCopy(): JMMap = deepCopyBounded(this, MAX_TRAVERSAL_DEPTH) as JMMap
+
+internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
+    when (root) {
+        is ByteArray -> return root.copyOf()
+        is ShortArray -> return root.copyOf()
+        is IntArray -> return root.copyOf()
+        is LongArray -> return root.copyOf()
+        is FloatArray -> return root.copyOf()
+        is DoubleArray -> return root.copyOf()
+        is BooleanArray -> return root.copyOf()
+        is CharArray -> return root.copyOf()
+        is Map<*, *>, is Iterable<*>, is Array<*> -> Unit
+        else -> return root
+    }
 
     val stack = ArrayList<CopyFrame>()
 
     fun checkEnterContainer(container: Any) {
-        if (stack.size >= MAX_COPY_DEPTH) {
+        if (stack.size >= maxDepth) {
             throw IllegalArgumentException(
-                "Maximum deepCopy nesting depth ($MAX_COPY_DEPTH) exceeded"
+                "Maximum deepCopy nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
             )
         }
         for (frame in stack) {
@@ -61,18 +86,35 @@ fun Any?.deepCopy(): Any? {
             }
             copy
         }
-        is List<*> -> {
+        is Iterable<*> -> {
             checkEnterContainer(value)
-            val copy = ArrayList<Any?>(value.size)
-            if (value.isNotEmpty()) {
-                stack += CopyFrame.ListFrame(value, copy, value)
+            val items = if (value is List<*>) value else value.toList()
+            val copy = ArrayList<Any?>(items.size)
+            if (items.isNotEmpty()) {
+                stack += CopyFrame.ListFrame(value, copy, items)
             }
             copy
         }
+        is Array<*> -> {
+            checkEnterContainer(value)
+            val copy = arrayOfNulls<Any?>(value.size)
+            if (value.isNotEmpty()) {
+                stack += CopyFrame.ArrayFrame(value, copy, value)
+            }
+            copy
+        }
+        is ByteArray -> value.copyOf()
+        is ShortArray -> value.copyOf()
+        is IntArray -> value.copyOf()
+        is LongArray -> value.copyOf()
+        is FloatArray -> value.copyOf()
+        is DoubleArray -> value.copyOf()
+        is BooleanArray -> value.copyOf()
+        is CharArray -> value.copyOf()
         else -> value
     }
 
-    val rootCopy = prepare(this)
+    val rootCopy = prepare(root)
 
     while (stack.isNotEmpty()) {
         when (val frame = stack.last()) {
@@ -92,15 +134,19 @@ fun Any?.deepCopy(): Any? {
                     frame.target.add(prepare(item))
                 }
             }
+            is CopyFrame.ArrayFrame -> {
+                if (frame.index == frame.items.size) {
+                    stack.removeAt(stack.lastIndex)
+                } else {
+                    val idx = frame.index++
+                    frame.target[idx] = prepare(frame.items[idx])
+                }
+            }
         }
     }
 
     return rootCopy
 }
-
-/** Returns a deep mutable copy of this JSON object map. */
-@Suppress("UNCHECKED_CAST")
-fun JMap.deepCopy(): JMMap = (this as Any?).deepCopy() as JMMap
 
 /**
  * Atomically writes [value] at the given [path], automatically creating missing intermediate
@@ -108,12 +154,6 @@ fun JMap.deepCopy(): JMMap = (this as Any?).deepCopy() as JMMap
  *
  * The entire path is validated before any container is mutated: if a type conflict, negative
  * index underflow, or padding-limit violation occurs, the document remains completely unchanged.
- *
- * Supports unquoted, backslash-escaped, dot-quoted, and bracket-quoted keys:
- * - `doc.putAt("user.profile.name", "Ada")`
- * - `doc.putAt("hosts.\"192.168.1.1\".port", 8080)`
- * - `doc.putAt("hosts['192.168.1.1'].tls", true)`
- * - `doc.putAt("matrix[1][2]", 42)`
  *
  * @throws IllegalArgumentException if [path] is invalid or list padding exceeds the safety limit.
  * @throws IllegalStateException if an intermediate non-null value conflicts with the required container type.
@@ -237,30 +277,58 @@ fun JMMap.removeAt(path: String) {
     }
 }
 
+private class MergeFrame(
+    val target: JMMap,
+    val source: Map<*, *>,
+    val entries: List<Map.Entry<*, *>>,
+    var index: Int = 0
+)
+
 /**
- * Recursively merges [override] into a deep copy of this map.
+ * Iteratively merges [override] into a deep copy of this map with cycle and depth guards.
  *
- * - Nested maps present in both maps are merged recursively.
+ * - Nested maps present in both maps are merged recursively (iteratively on the heap).
  * - All other values (primitives, lists, nulls) from [override] replace values in this map.
- * - All nested maps and lists are deep-copied so mutating the result never mutates
+ * - All nested containers are deep-copied so mutating the result never mutates
  *   either the receiver or [override].
  */
 fun JMap.mergeWith(override: JMap): JMMap {
     val out = deepCopy()
-    mergeInto(out, override)
-    return out
-}
+    val stack = ArrayList<MergeFrame>()
+    stack += MergeFrame(out, override, override.entries.toList())
 
-private fun mergeInto(target: JMMap, override: JMap) {
-    for ((k, v) in override) {
-        val existing = target[k]
+    while (stack.isNotEmpty()) {
+        val frame = stack.last()
+        if (frame.index == frame.entries.size) {
+            stack.removeAt(stack.lastIndex)
+            continue
+        }
+
+        val entry = frame.entries[frame.index++]
+        val key = entry.key?.toString() ?: continue
+        val v = entry.value
+        val existing = frame.target[key]
+
         if (existing is MutableMap<*, *> && v is Map<*, *>) {
+            if (stack.size >= MAX_TRAVERSAL_DEPTH) {
+                throw IllegalArgumentException(
+                    "Maximum mergeWith nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
+                )
+            }
+            for (active in stack) {
+                if (active.source === v) {
+                    throw IllegalArgumentException("Circular reference detected during mergeWith")
+                }
+            }
             @Suppress("UNCHECKED_CAST")
-            mergeInto(existing as JMMap, v as JMap)
+            stack += MergeFrame(existing as JMMap, v, v.entries.toList())
         } else {
-            target[k] = v.deepCopy()
+            val remaining = (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(0)
+            frame.target[key] = deepCopyBounded(v, remaining)
         }
     }
+
+    return out
 }
 
 // -----------------------------------------------------------------------------

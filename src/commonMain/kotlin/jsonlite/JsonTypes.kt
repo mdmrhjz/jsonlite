@@ -7,6 +7,13 @@ typealias JMap = Map<String, Any?>
 typealias JMMap = MutableMap<String, Any?>
 
 /**
+ * Shared nesting-depth ceiling across parsing, serialization, copying, diffing,
+ * merging, recursive search, and key normalization so any accepted document stays
+ * usable everywhere without risking stack overflow or O(N^2) cycle checks.
+ */
+internal const val MAX_TRAVERSAL_DEPTH = 4096
+
+/**
  * Controls how [parseJsonObject] and [parseJsonAny] represent parsed JSON numbers.
  */
 enum class NumberMode {
@@ -27,7 +34,7 @@ enum class NumberMode {
 /**
  * Configuration options for [parseJsonObject] and [parseJsonAny].
  *
- * @property maxDepth Maximum allowed container nesting depth to prevent stack overflow.
+ * @property maxDepth Maximum allowed container nesting depth (capped internally at [MAX_TRAVERSAL_DEPTH]).
  * @property numberMode Precision mode used when parsing JSON numbers.
  * @property strictSurrogates When `true`, rejects unpaired UTF-16 surrogate escapes (`\uD800`..`\uDFFF`);
  * when `false`, replaces unpaired surrogates with U+FFFD (`\uFFFD`).

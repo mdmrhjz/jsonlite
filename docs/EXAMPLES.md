@@ -8,8 +8,8 @@ Production-scale recipes demonstrating how `jsonlite` handles messy real-world J
 
 **Problem:** A mobile client caches a shopping cart with exact decimal prices and 128-bit transaction IDs. The server returns an updated cart where a promo item was prepended, an item's quantity changed, and out-of-stock items were removed. We need:
 1. Zero floating-point drift on currency values.
-2. Minimal, human-readable change events (not a cascade of index-shifted diffs).
-3. An in-place patch that brings the client cache into exact parity with the server.
+2. Minimal, human-readable change events (not a cascade of index-shifted diffs), even on large carts.
+3. An atomic in-place patch that brings the client cache into exact parity with the server—or leaves it untouched on conflict.
 
 ```kotlin
 val parseOpts = JsonParseOptions(numberMode = NumberMode.EXACT)
@@ -45,7 +45,7 @@ val serverCart = parseJsonObject(
     parseOpts
 )
 
-// 1. Align line items by `sku` via Myers LCS so surviving items produce fine-grained field diffs
+// 1. Align line items by `sku` via linear-space Myers LCS so surviving items produce fine-grained field diffs
 val diffs = clientCart.diff(
     serverCart,
     listMode = ListDiffMode.LCS,
@@ -63,7 +63,7 @@ for (d in diffs) {
 //   [INSERTED] items[0]: null -> {sku=PROMO-STICKER, ...}
 //   [CHANGED]  items[1].qty: 1 -> 2
 
-// 2. Patch the local cache in place and verify exact parity (including JsonNumber tokens)
+// 2. Patch the local cache atomically (all-or-nothing) and verify exact parity
 val syncedCart = clientCart.deepCopy().applyDiff(diffs)
 check(syncedCart == serverCart)
 
@@ -167,7 +167,40 @@ println(revenueByTier.toJsonString(pretty = true))
 
 ---
 
-## 3. Multi-Environment Kubernetes Config Merging & Drift Detection
+## 3. Handling Polymorphic & Root-Array Responses with `withJson` (`JsonScope`)
+
+**Problem:** A legacy endpoint returns a JSON array (`[...]`) on success, a JSON object (`{"error": ...}`) on failure, or `null` when empty. Because `parseJsonAny` returns `Any?`, we want seamless path queries without polluting global IDE autocomplete on every `Any?` in the codebase.
+
+```kotlin
+fun inspectLegacyResponse(rawBody: String): String {
+    val parsed: Any? = parseJsonAny(rawBody)
+
+    return withJson {
+        val errorMessage = parsed.str("error.message")
+        if (errorMessage != null) {
+            return@withJson "Error: $errorMessage"
+        }
+
+        val firstTitle = parsed.str("[0].title")
+        val allIds = parsed.pick("[*].id")
+        if (firstTitle != null) {
+            "First='$firstTitle', ids=$allIds"
+        } else {
+            "Empty or unrecognized payload"
+        }
+    }
+}
+
+println(inspectLegacyResponse("""[{"id": 1, "title": "Launch"}, {"id": 2, "title": "Scale"}]"""))
+// -> First='Launch', ids=[1, 2]
+
+println(inspectLegacyResponse("""{"error": {"code": 429, "message": "Rate limit exceeded"}}"""))
+// -> Error: Rate limit exceeded
+```
+
+---
+
+## 4. Multi-Environment Kubernetes Config Merging & Drift Detection
 
 **Problem:** Platform configs layer `base` -> `production` overrides, contain keys with literal dots and slashes (like `kubernetes.io/ingress.class`), and must be audited for drift against the live cluster state before applying.
 
@@ -192,7 +225,7 @@ val prodOverride = shape {
     "spec.containers[0].image" to "registry.internal/payments:1.5.0"
 }
 
-// 1. Deep-merge base + prod without mutating either template
+// 1. Iterative deep-merge base + prod without mutating either template
 val desiredProd = baseDeployment.mergeWith(prodOverride)
 desiredProd.putAt("spec.containers[0].env[0].value", "WARN")
 
@@ -211,17 +244,17 @@ drift.forEach { d ->
 //   [REMOVED] metadata.annotations."manual.hotfix/by": oncall-sre -> null
 //   [CHANGED] spec.replicas: 4 -> 6
 
-// 3. Reconcile live state to match desiredProd
+// 3. Reconcile live state atomically to match desiredProd
 val reconciled = liveCluster.deepCopy().applyDiff(drift)
 check(reconciled == desiredProd)
 ```
 
 ---
 
-## 4. Observability Telemetry Auditing & PII Redaction Pipeline
+## 5. Observability Telemetry Auditing & PII Redaction Pipeline
 
 **Problem:** A microservice gateway receives deeply nested telemetry payloads containing IP-keyed node stats, HTTP headers with dots/hyphens, and sensitive user fields. Before shipping the event to an external analytics sink, we want to:
-1. Extract key metrics using wildcards, slices, and `findAll`.
+1. Extract key metrics using wildcards, slices, and iterative `findAll`.
 2. Strip or mask PII fields safely on a cloned payload.
 
 ```kotlin
@@ -276,7 +309,7 @@ check(sanitized.str("""request.user["contact.email"]""") == "[REDACTED]")
 
 ---
 
-## 5. Webhook Normalization & Reshaping (`pick` + `shape`)
+## 6. Webhook Normalization & Reshaping (`pick` + `shape`)
 
 **Problem:** A third-party payment webhook delivers a noisy, deeply nested payload. Instead of writing 6 intermediate `@Serializable` classes just to forward a clean internal event to your message bus, extract and reshape it directly.
 
@@ -319,7 +352,7 @@ println(internalEvent.toJsonString(pretty = true))
 
 ---
 
-## 6. Snapshot Testing & Golden-File Assertions
+## 7. Snapshot Testing & Golden-File Assertions
 
 **Problem:** When an integration test fails on a large JSON response, `assertEquals(expected, actual)` dumps two massive strings and forces you to hunt for the difference. Use `diff()` to print only the exact paths that broke.
 

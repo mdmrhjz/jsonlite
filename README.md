@@ -35,7 +35,7 @@ val names = parseJsonObject(rawJson).pick("""users[*]."first.name"""")
 | Schemaless / dynamic / evolving JSON | **Best fit** | Verbose (`JsonObject` wrappers) |
 | Deep path queries, wildcards, slices (`[*]`, `[0..2]`) | **Built-in** | Manual traversal |
 | SQL-like `query`, `innerJoin`/`leftJoin`, `groupBy`, `having` | **Built-in** | Not included |
-| Structural diffing & patching (`INDEX` / Myers `LCS` + `matchBy`) | **Built-in** | Not included |
+| Structural diffing & atomic patching (`INDEX` / Myers `LCS` + `matchBy`) | **Built-in** | Not included |
 | Layered config merging with deep-copy isolation | **Built-in** | Manual |
 | Strictly typed DTOs & compile-time schema enforcement | Use `kotlinx.serialization` | **Best fit** |
 | Zero-dependency / no compiler plugin required | **Yes** | Requires Gradle plugin |
@@ -44,13 +44,15 @@ val names = parseJsonObject(rawJson).pick("""users[*]."first.name"""")
 
 ## Core Features
 
-- **Pure Kotlin Multiplatform (`commonMain`):** Zero external dependencies and zero `java.*` imports.
-- **Strict RFC 8259 Parser & Iterative Serializer:** Accepts optional UTF-8 BOM, enforces valid number grammar, preserves `-0` and decimal underflows/overflows without silent loss, validates UTF-16 surrogate pairs (`strictSurrogates`), escapes lone surrogates on output, and uses iterative heap-stack traversal with cycle detection and nesting depth guards (`maxDepth`).
-- **Lossless `JsonNumber` Arithmetic:** Exact O(N) numeric comparison (`compareTo`, `numericallyEquals`) and drift-free `+`, `-`, and unary `-` arithmetic across integers, decimals, and scientific notation—with built-in OOM guards.
-- **Expressive Path Engine (`pick`) & Strict Accessors:** Dot notation, negative indices (`[-1]`), wildcards (`[*]`), inclusive slices (`[0..2]`, `[-2..-1]`), multi-index lookups (`[0, 2]`), root-level lists (`[0].id`), and quoted/escaped keys (`hosts."192.168.1.1".port`). Typed `int()`/`long()` accessors never silently wrap or saturate.
-- **SQL-Like Query, Join & Aggregation DSL (`query`, `groupBy`, `groupQuery`):** Composable `where`/`anyOf`/`allOf` filters, O(N+M) hash `innerJoin`/`leftJoin` (with alias collision checks and value-based numeric key matching), nulls-last `orderBy`/`orderByDesc`, `distinctBy`, `offset`/`limit`, `select` projections, `having`, and overflow-checked aggregates (`sumInt`, `sumLong`, `sumDouble`, `sumExact`, `avgOf`, `minOf`, `maxOf`, `collect`).
-- **Concise Builder DSL (`shape`) & Atomic Mutation (`putAt`, `removeAt`, `mergeWith`, `deepCopy`):** `putAt` validates the entire path before mutating (strict container conflict checks, negative-index underflow checks, and list-padding caps); `deepCopy` and `mergeWith` are iterative, cycle-safe, and fully isolated.
-- **Structural Diff & Patch (`diff` / `applyDiff`):** Compares numbers by mathematical value, supports `ListDiffMode.INDEX` and Myers-accelerated `ListDiffMode.LCS` (with optional `matchBy` identity matching for lists of objects), and applies patches in place to reproduce the target state.
+- **Pure Kotlin Multiplatform (`commonMain`):** Zero external dependencies and zero `java.*` imports, tested across JVM, Linux Native, and Kotlin/JS (Node.js).
+- **100% Iterative, Stack-Safe & Cycle-Safe Engine:** Parsing, serialization, `deepCopy`, `mergeWith`, `diff`, `findAll`, and key normalization all run on explicit heap stacks—never throwing `StackOverflowError` on deep structures, rejecting circular references cleanly, and sharing a unified `4096` nesting-depth ceiling.
+- **Strict RFC 8259 Parser & Portable Serializer:** Accepts optional UTF-8 BOM, enforces valid number grammar, preserves `-0` and decimal underflows/overflows without silent loss, validates UTF-16 surrogate pairs (`strictSurrogates`), escapes lone surrogates on output, and preserves `-0.0` even on Kotlin/JS.
+- **Lossless `JsonNumber` Arithmetic:** Exact $O(N)$ numeric comparison (`compareTo`, `numericallyEquals`), drift-free `+`, `-`, and unary `-` arithmetic across integers, decimals, and scientific notation, plus cross-platform canonical handling of `NaN` and `±Infinity`.
+- **Clean Autocomplete (`Map`/`List` Top-Level + Opt-In `JsonScope`):** Path and query extensions live directly on `Map<*, *>` and `List<*>` without polluting global `Any?` autocomplete. Wrap untyped `Any?` values (such as `parseJsonAny` results) in `withJson { ... }` whenever needed.
+- **Expressive Path Engine (`pick`) & Strict Accessors:** Dot notation, negative indices (`[-1]`), wildcards (`[*]`), inclusive slices (`[0..2]`, `[-2..-1]`), multi-index lookups (`[0, 2]`), root-level lists (`[0].id`), and quoted/escaped keys (`hosts."192.168.1.1".port`). Typed `int()`/`long()` accessors never wrap or saturate.
+- **SQL-Like Query, Join & Aggregation DSL (`query`, `groupBy`, `groupQuery`):** Composable `where`/`anyOf`/`allOf` filters, $O(N+M)$ hash `innerJoin`/`leftJoin` (with alias collision checks and value-based numeric key matching), nulls-last `orderBy`/`orderByDesc`, `distinctBy`, `offset`/`limit`, `select` projections, `having`, and overflow-checked aggregates (`sumInt`, `sumLong`, `sumDouble`, `sumExact`, `avgOf`, `minOf`, `maxOf`, `collect`).
+- **Concise Builder DSL (`shape`) & Atomic Mutation (`putAt`, `removeAt`, `mergeWith`, `deepCopy`):** `putAt` validates the entire path before mutating (strict container conflict checks, negative-index underflow checks, and list-padding caps); `deepCopy` deeply clones maps, lists, sets/iterables, `Array<*>`, and all Kotlin primitive arrays so mutations never alias back.
+- **Linear-Space Myers LCS Diff & All-or-Nothing `applyDiff`:** Compares numbers by mathematical value, aligns large lists in $O(N+M)$ space at any edit distance with optional `matchBy` object identity, and stages `applyDiff` on a working copy so failed patches leave documents completely untouched.
 
 ---
 
@@ -74,7 +76,7 @@ dependencyResolutionManagement {
 **JVM / Android:**
 ```kotlin
 dependencies {
-    implementation("com.github.mdmrhjz:jsonlite:v0.4.0")
+    implementation("com.github.mdmrhjz:jsonlite:v0.5.0")
 }
 ```
 
@@ -83,7 +85,7 @@ dependencies {
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.mdmrhjz:jsonlite:v0.4.0")
+            implementation("com.github.mdmrhjz:jsonlite:v0.5.0")
         }
     }
 }
@@ -119,7 +121,19 @@ val tag       = doc.str("""hosts['192.168.1.1']["tag[0]"]""") // "primary"
 val allRoles  = doc.findAll("roles")                          // [["admin", "dev"], ["ops"]]
 ```
 
-### 2. SQL-Like Query, Join & Group-By (`query`, `groupBy`)
+### 2. Navigating Untyped `Any?` Values (`withJson` / `JsonScope`)
+
+Path and query extensions are top-level on `Map<*, *>` and `List<*>` so global `Any?` autocomplete stays clean. When working with untyped `Any?` values (like `parseJsonAny` results), opt in with `withJson { ... }`:
+
+```kotlin
+val raw: Any? = parseJsonAny("""[{"user": {"name": "Ada"}}]""")
+
+val name = withJson {
+    raw.str("[0].user.name") // "Ada"
+}
+```
+
+### 3. SQL-Like Query, Join & Group-By (`query`, `groupBy`)
 
 ```kotlin
 val report = db.groupBy("orders", { it.str("customer.tier") ?: "unknown" }) {
@@ -141,7 +155,7 @@ val report = db.groupBy("orders", { it.str("customer.tier") ?: "unknown" }) {
 }
 ```
 
-### 3. Build, Mutate & Merge (`shape`, `putAt`, `mergeWith`)
+### 4. Build, Mutate & Merge (`shape`, `putAt`, `mergeWith`)
 
 ```kotlin
 val config = shape {
@@ -162,7 +176,7 @@ val finalConfig = config.mergeWith(
 println(finalConfig.toJsonString(pretty = true))
 ```
 
-### 4. Structural Diff & Patch (`diff` / `applyDiff`)
+### 5. Structural Diff & Atomic Patch (`diff` / `applyDiff`)
 
 ```kotlin
 val diffs = before.diff(
@@ -175,11 +189,12 @@ diffs.forEach { d ->
     println("[${d.kind}] ${d.path}: ${d.oldValue} -> ${d.newValue}")
 }
 
+// All-or-nothing in-place patch (staged on a working copy before commit)
 val patched = before.deepCopy().applyDiff(diffs)
 check(patched == after)
 ```
 
-### 5. Exact Numeric Precision & Arithmetic (`NumberMode.EXACT`, `JsonNumber`)
+### 6. Exact Numeric Precision & Arithmetic (`NumberMode.EXACT`, `JsonNumber`)
 
 ```kotlin
 val invoice = parseJsonObject(
@@ -192,7 +207,7 @@ val txId  = invoice.num("txId")                              // JsonNumber("9999
 println(invoice.toJsonString())                              // Exact lexical tokens preserved
 ```
 
-> Looking for full-scale production recipes? See **[docs/EXAMPLES.md](docs/EXAMPLES.md)** for real-world walkthroughs covering e-commerce cart syncing, relational JSON reporting with joins and `groupBy`, Kubernetes config drift, PII log redaction, webhook normalization, and snapshot testing.
+> Looking for full-scale production recipes? See **[docs/EXAMPLES.md](docs/EXAMPLES.md)** for real-world walkthroughs covering e-commerce cart syncing, relational JSON reporting with joins and `groupBy`, polymorphic `withJson` payload handling, Kubernetes config drift, PII log redaction, webhook normalization, and snapshot testing.
 
 ---
 
@@ -220,7 +235,7 @@ All path-accepting functions (`pick`, typed readers, `putAt`, `removeAt`, `shape
 
 ```kotlin
 val options = JsonParseOptions(
-    maxDepth = 512,                     // Prevents StackOverflowError on hostile payloads
+    maxDepth = 512,                     // Default 512; internally capped at 4096 (fully iterative)
     numberMode = NumberMode.STANDARD,   // STANDARD (Int/Long/Double + JsonNumber fallback) or EXACT (JsonNumber)
     strictSurrogates = true             // true = throw on unpaired \uD800..\uDFFF, false = emit \uFFFD
 )
@@ -234,39 +249,41 @@ Syntax errors throw `JsonParseException(message, position)` with the exact zero-
 
 | Function / Type | Description |
 | :--- | :--- |
-| `parseJsonObject(json, options)` | Parses a JSON object into a mutable `LinkedHashMap<String, Any?>` (`JMMap`). |
-| `parseJsonAny(json, options)` | Parses any valid JSON root value (object, array, string, number, boolean, `null`). |
-| `Any?.toJsonString(pretty, indent)` | Iterative, cycle-safe JSON serializer supporting primitive arrays and `JsonNumber`. |
+| `parseJsonObject(json, options)` | Iteratively parses a JSON object into a mutable `LinkedHashMap<String, Any?>` (`JMMap`). |
+| `parseJsonAny(json, options)` | Iteratively parses any valid JSON root value (object, array, string, number, boolean, `null`). |
+| `Any?.toJsonString(pretty, indent)` | Iterative, cycle-safe JSON serializer supporting primitive arrays, lone-surrogate escaping, and `JsonNumber`. |
 | `JsonNumber` | Lossless KMP number token with exact `compareTo`, `numericallyEquals`, `+`, `-`, and unary `-`. |
-| `Any?.pick(path)` | Evaluates a read path supporting wildcards, slices, negative indices, and quoted keys. |
-| `str` / `int` / `long` / `dbl` / `num` / `bool` / `objs` | Strict, non-wrapping, null-safe typed path extractors. |
-| `Any?.findAll(key)` | Recursively collects all values matching `key` across the entire tree. |
-| `Any?.query(path) { ... }` / `List<*>.query { ... }` | Row-level SQL-like query DSL with `innerJoin`, `leftJoin`, `where`/`anyOf`/`allOf`, `orderBy`, `distinctBy`, `offset`/`limit`, and `select`. |
-| `Any?.groupBy(path, key) { ... }` / `List<*>.groupQuery(key) { ... }` | Group-by & aggregation DSL with `having`, `sumInt`, `sumLong`, `sumDouble`, `sumExact`, `avgOf`, `minOf`, `maxOf`, and `collect`. |
+| `Map<*, *>.pick(path)` / `List<*>.pick(path)` | Evaluates a read path supporting wildcards, slices, negative indices, and quoted keys. |
+| `str` / `int` / `long` / `dbl` / `num` / `bool` / `objs` | Strict, non-wrapping, null-safe typed path extractors on `Map<*, *>` and `List<*>`. |
+| `Map<*, *>.findAll(key)` / `List<*>.findAll(key)` | Iteratively collects all values matching `key` across the entire tree (cycle- and depth-safe). |
+| `withJson { ... }` / `JsonScope` | Opt-in scope exposing `pick`, typed getters, `findAll`, `query`, and `groupBy` on nullable `Any?`. |
+| `query(path) { ... }` / `List<*>.query { ... }` | Row-level SQL-like query DSL with `innerJoin`, `leftJoin`, `where`/`anyOf`/`allOf`, `orderBy`, `distinctBy`, `offset`/`limit`, and `select`. |
+| `groupBy(path, key) { ... }` / `List<*>.groupQuery(key) { ... }` | Group-by & aggregation DSL with `having`, `sumInt`, `sumLong`, `sumDouble`, `sumExact`, `avgOf`, `minOf`, `maxOf`, and `collect`. |
 | `shape { ... }` | Path-based DSL for constructing nested JSON objects and arrays. |
-| `JMMap.putAt(path, value)` / `removeAt(path)` | Atomic in-place mutation with container conflict checks and padding limits. |
-| `JMap.mergeWith(override)` / `deepCopy()` | Iterative, cycle-safe deep merge and deep clone with full isolation. |
-| `JMap.diff(other, listMode, matchBy)` | Structural diffing (`INDEX` or Myers `LCS` with `matchBy` and value-based numeric equality). |
-| `JMMap.applyDiff(diffs)` | Applies `MapDiff` operations in place to reproduce the target JSON structure. |
+| `JMMap.putAt(path, value)` / `removeAt(path)` | Atomic in-place mutation with container conflict checks and list-padding limits. |
+| `JMap.mergeWith(override)` / `Any?.deepCopy()` | Iterative, cycle-safe deep merge and deep clone (including arrays and sets) with full isolation. |
+| `JMap.diff(other, listMode, matchBy)` | Iterative structural diffing (`INDEX` or linear-space Myers `LCS` with `matchBy` and value-based numeric equality). |
+| `JMMap.applyDiff(diffs)` | All-or-nothing in-place patch application to reproduce the target JSON structure. |
 
 ---
 
 ## Architecture
 
-The entire library consists of 12 small, focused `commonMain` files under `jsonlite/`:
+The entire library consists of 13 small, focused `commonMain` files under `jsonlite/`:
 
-- `JsonTypes.kt` — `JMap`, `JMMap`, `NumberMode`, `JsonParseOptions`, `JsonParseException`
-- `JsonNumber.kt` — `JsonNumber`, RFC 8259 validator, exact decimal arithmetic, and canonical numeric equality
+- `JsonTypes.kt` — `JMap`, `JMMap`, `MAX_TRAVERSAL_DEPTH`, `NumberMode`, `JsonParseOptions`, `JsonParseException`
+- `JsonNumber.kt` — `JsonNumber`, RFC 8259 validator, exact decimal arithmetic, and iterative canonical numeric equality
 - `JsonPath.kt` — Character-level path lexer, key quoting/escaping, and index resolution
-- `JsonParser.kt` — Zero-dependency RFC 8259 recursive-descent parser with UTF-8 BOM and surrogate validation
+- `JsonParser.kt` — Zero-dependency RFC 8259 iterative heap-stack parser with UTF-8 BOM and surrogate validation
 - `JsonSerializer.kt` — Iterative, cycle-safe serializer with primitive array and lone-surrogate escaping
-- `JsonQuery.kt` — `pick`, strict typed readers, and recursive `findAll`
+- `JsonQuery.kt` — `Map`/`List` `pick`, strict typed readers, and iterative cycle-safe `findAll`
+- `JsonScope.kt` — Opt-in `JsonScope` interface and `withJson { ... }` helper for nullable `Any?` receivers
 - `JsonQueryScopes.kt` — Shared `FilterScope` (`where`/`anyOf`/`allOf`), `RelationalScope` (`innerJoin`/`leftJoin`), and nulls-last comparators
 - `JsonQueryBuilder.kt` — Row-level `query`, `QueryBuilder`, and `ProjectionScope`
-- `JsonGroupQuery.kt` — `groupBy`, `groupQuery`, `QueryGroup` aggregates, `GroupQueryBuilder`, and `GroupProjectionScope`
-- `JsonMutate.kt` — Iterative `deepCopy`, atomic `putAt`, `removeAt`, and `mergeWith`
+- `JsonGroupQuery.kt` — `groupBy`, `groupQuery`, `QueryGroup` overflow-safe aggregates, `GroupQueryBuilder`, and `GroupProjectionScope`
+- `JsonMutate.kt` — Iterative `deepCopy` (maps, lists, sets, arrays), atomic `putAt`, `removeAt`, and iterative `mergeWith`
 - `JsonBuilder.kt` — `shape { ... }` DSL
-- `JsonDiff.kt` — `diff` (`INDEX` & Myers `LCS` with `matchBy`) and `applyDiff`
+- `JsonDiff.kt` — Iterative `diff` (`INDEX` & linear-space Myers `LCS` with `matchBy`) and all-or-nothing `applyDiff`
 
 ---
 
