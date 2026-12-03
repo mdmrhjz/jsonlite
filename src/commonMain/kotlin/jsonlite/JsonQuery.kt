@@ -135,15 +135,25 @@ private fun sliceList(list: List<*>, rawStart: Int?, rawEnd: Int?): List<Any?> {
  */
 internal fun evalObjSequence(root: Any?, path: String): Sequence<JMap> {
     if (root == null) return emptySequence()
+    if (path.isEmpty() || path == "[*]") {
+        return (root as? List<*>)?.asSequence()?.filterIsInstance<JMap>() ?: emptySequence()
+    }
     if (isSimpleKey(path)) {
         val list = (root as? Map<*, *>)?.get(path) as? List<*> ?: return emptySequence()
         return list.asSequence().filterIsInstance<JMap>()
     }
+    if (path.endsWith("[*]") && path.length > 3) {
+        val key = path.substring(0, path.length - 3)
+        if (isSimpleKey(key)) {
+            val list = (root as? Map<*, *>)?.get(key) as? List<*> ?: return emptySequence()
+            return list.asSequence().filterIsInstance<JMap>()
+        }
+    }
+
     val steps = parseReadPath(path) ?: return emptySequence()
     val hasProjection = steps.any {
         it is ReadStep.Wildcard || it is ReadStep.Slice || it is ReadStep.MultiIndex
     }
-
     if (!hasProjection) {
         val target = evalSteps(root, steps, stepIndex = 0)
         return (target as? List<*>)?.asSequence()?.filterIsInstance<JMap>() ?: emptySequence()
@@ -158,7 +168,7 @@ private fun evalProjectedSequence(
     stepIndex: Int
 ): Sequence<Any?> = sequence {
     if (stepIndex == steps.size) {
-        yield(node)
+        if (node is Map<*, *>) yield(node)
         return@sequence
     }
     if (node == null) return@sequence
@@ -176,12 +186,12 @@ private fun evalProjectedSequence(
         is ReadStep.Wildcard -> {
             val list = node as? List<*> ?: return@sequence
             val nextStep = steps.getOrNull(stepIndex + 1)
-            if (nextStep != null && nextStep !is ReadStep.Key) {
-                yieldAll(evalProjectedSequence(list, steps, stepIndex + 1))
-            } else {
-                for (item in list) {
-                    yieldAll(evalProjectedSequence(item, steps, stepIndex + 1))
+            when {
+                nextStep == null -> for (item in list) {
+                    if (item is Map<*, *>) yield(item)
                 }
+                nextStep !is ReadStep.Key -> yieldAll(evalProjectedSequence(list, steps, stepIndex + 1))
+                else -> for (item in list) yieldAll(evalProjectedSequence(item, steps, stepIndex + 1))
             }
         }
         is ReadStep.Slice -> {
@@ -194,26 +204,37 @@ private fun evalProjectedSequence(
             if (start > end) return@sequence
 
             val nextStep = steps.getOrNull(stepIndex + 1)
-            if (nextStep != null && nextStep !is ReadStep.Key) {
-                yieldAll(evalProjectedSequence(list.subList(start, end + 1), steps, stepIndex + 1))
-            } else {
-                for (i in start..end) {
-                    yieldAll(evalProjectedSequence(list[i], steps, stepIndex + 1))
+            when {
+                nextStep == null -> for (i in start..end) {
+                    val item = list[i]
+                    if (item is Map<*, *>) yield(item)
                 }
+                nextStep !is ReadStep.Key -> yieldAll(evalProjectedSequence(list.subList(start, end + 1), steps, stepIndex + 1))
+                else -> for (i in start..end) yieldAll(evalProjectedSequence(list[i], steps, stepIndex + 1))
             }
         }
         is ReadStep.MultiIndex -> {
             val list = node as? List<*> ?: return@sequence
             val nextStep = steps.getOrNull(stepIndex + 1)
-            if (nextStep != null && nextStep !is ReadStep.Key) {
-                val selected = step.indices.mapNotNull { idx ->
-                    resolveExistingIndex(list.size, idx)?.let { list[it] }
+            when {
+                nextStep == null -> {
+                    for (idx in step.indices) {
+                        val resolved = resolveExistingIndex(list.size, idx) ?: continue
+                        val item = list[resolved]
+                        if (item is Map<*, *>) yield(item)
+                    }
                 }
-                yieldAll(evalProjectedSequence(selected, steps, stepIndex + 1))
-            } else {
-                for (idx in step.indices) {
-                    val resolved = resolveExistingIndex(list.size, idx) ?: continue
-                    yieldAll(evalProjectedSequence(list[resolved], steps, stepIndex + 1))
+                nextStep !is ReadStep.Key -> {
+                    val selected = step.indices.mapNotNull { idx ->
+                        resolveExistingIndex(list.size, idx)?.let { list[it] }
+                    }
+                    yieldAll(evalProjectedSequence(selected, steps, stepIndex + 1))
+                }
+                else -> {
+                    for (idx in step.indices) {
+                        val resolved = resolveExistingIndex(list.size, idx) ?: continue
+                        yieldAll(evalProjectedSequence(list[resolved], steps, stepIndex + 1))
+                    }
                 }
             }
         }

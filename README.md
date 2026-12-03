@@ -16,7 +16,7 @@ Designed for **Android, JVM, iOS, macOS, Linux, JS, and Wasm** with zero reflect
 
 When an API has a fixed, static contract, `kotlinx.serialization` is the right tool. When you are inspecting third-party webhooks, merging layered configs, redacting telemetry logs, joining dynamic JSON arrays, writing test fixtures, or diffing runtime state, maintaining dozens of `@Serializable` data classes gets in the way.
 
-`jsonlite` owns the JSON-specific problems Kotlin's standard library does not solve RFC 8259 parsing, path navigation, deep mutation, exact decimal math, joins, and Myers LCS diffing and hands plain `Map`, `List`, and `Sequence` straight back to Kotlin's own `filter`, `map`, `groupBy`, `sortedBy`, and `take`.
+`jsonlite` owns the JSON-specific problems Kotlin's standard library does not solve—RFC 8259 parsing, path navigation, deep mutation, exact decimal math, joins, and Myers LCS diffing—and hands plain `Map`, `List`, and `Sequence` straight back to Kotlin's own `filter`, `map`, `groupBy`, `sortedBy`, and `take`.
 
 ```kotlin
 // Before (manual JSONObject / casting)
@@ -80,7 +80,7 @@ dependencyResolutionManagement {
 **JVM / Android:**
 ```kotlin
 dependencies {
-    implementation("com.github.mdmrhjz:jsonlite:v0.7.0")
+    implementation("com.github.mdmrhjz:jsonlite:v0.7.1")
 }
 ```
 
@@ -89,7 +89,7 @@ dependencies {
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.mdmrhjz:jsonlite:v0.7.0")
+            implementation("com.github.mdmrhjz:jsonlite:v0.7.1")
         }
     }
 }
