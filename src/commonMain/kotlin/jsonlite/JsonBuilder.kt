@@ -4,7 +4,7 @@ package jsonlite
  * Builds a mutable JSON object using a concise path-based DSL.
  *
  * [ShapeBuilder] implements [JsonScope], so untyped `Any?` accessors (`pick`, `str`, `int`,
- * `objs`, `objsSeq`, `walk`, etc.) work directly inside `shape { ... }` without wrapping in [withJson].
+ * `list`, `objs`, `walk`, etc.) work directly inside `shape { ... }` without wrapping in [withJson].
  *
  * Example:
  * ```kotlin

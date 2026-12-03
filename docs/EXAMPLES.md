@@ -115,7 +115,7 @@ val activeFeed = orders
     .innerJoin(customers, leftPath = "customerId", rightPath = "id", asKey = "customer")
     .filter {
         it.str("status") == "paid" ||
-            (it.str("status") == "pending" && it.str("customer.tier") == "free")
+                (it.str("status") == "pending" && it.str("customer.tier") == "free")
     }
     .sortedByDescending { it.num("amount") }
     .map { order ->
@@ -294,7 +294,7 @@ check(sanitized.str("""request.user["contact.email"]""") == "[REDACTED]")
 
 ---
 
-## 6. Webhook Normalization & Reshaping (`pick` + `shape(deepCopy = true)`)
+## 6. Webhook Normalization & Reshaping (`list` + `shape(deepCopy = true)`)
 
 **Scenario:** A third-party payment webhook delivers a verbose, deeply nested payload. Instead of maintaining 6 intermediate `@Serializable` DTOs just to publish a clean internal event, extract and reshape it directly with `shape(deepCopy = true)` so nested lists/maps never alias the original webhook.
 
@@ -330,7 +330,7 @@ val internalEvent = shape(deepCopy = true) {
     "payment.cents" to webhook.int("data.object.amount_paid")
     "payment.currency" to webhook.str("data.object.currency")?.uppercase()
     "payment.coupon" toIfNotNull webhook.str("data.object.discount.coupon.id")
-    "plans" to webhook.pick("data.object.lines.data[*].plan.id")
+    "plans" to webhook.list("data.object.lines.data[*].plan.id")
 }
 
 println(internalEvent.toJsonString(pretty = true))
@@ -359,9 +359,9 @@ fun assertJsonMatches(expectedJson: String, actualJson: String) {
 
 ---
 
-## 8. High-Throughput Lazy Pipelines, Joins & Zero-Copy Serialization (`objsSeq` + `Sequence`)
+## 8. High-Throughput Lazy Pipelines, Joins & Zero-Copy Serialization (`objs` + `Sequence`)
 
-**Scenario:** A large payload contains thousands of `customers` and `orders`. We want to filter `customers` lazily, join `orders` against that filtered `Sequence`, and serialize or short-circuit with `.take(n)`-without allocating intermediate `List` buffers or deep-copying filtered-out rows.
+**Scenario:** A large payload contains thousands of `customers` and `orders`. We want to filter `customers` lazily, join `orders` against that filtered `Sequence`, and serialize or short-circuit with `.take(n)`—without allocating intermediate `List` buffers or deep-copying filtered-out rows.
 
 ```kotlin
 val db = Json.parseObject(
@@ -383,12 +383,12 @@ val db = Json.parseObject(
     JsonParseOptions(numberMode = NumberMode.EXACT)
 )
 
-// 1. Lazy Sequence of pro customers (zero intermediate list allocated)
-val proCustomers = db.objsSeq("customers")
+// 1. Lazy Sequence of pro customers (zero intermediate list copied)
+val proCustomers = db.objs("customers").asSequence()
     .filter { it.str("tier") == "pro" }
 
-// 2. Lazy zero-copy join (JoinedRowView overlays) - nothing runs until a terminal executes
-val proPaidOrders = db.objsSeq("orders")
+// 2. Lazy zero-copy join (JoinedRowView overlays) — nothing runs until a terminal executes
+val proPaidOrders = db.objs("orders").asSequence()
     .filter { it.str("status") == "paid" }
     .innerJoin(proCustomers, leftPath = "cid", rightPath = "id", asKey = "cust")
 
@@ -411,9 +411,9 @@ val summaryJson = proPaidOrders
 
 ---
 
-## 9. Lazy Tree Walking & Short-Circuiting Log Triage (`walk`, `findAllSeq`, `objsSeq`)
+## 9. Lazy Tree Walking & Short-Circuiting Log Triage (`walk`, `findAllSeq`, `objs`)
 
-**Scenario:** A deeply nested diagnostic dump contains `logs` arrays scattered across dozens of services. We want to find the first `"error"` entry and its exact JSON path and stop walking immediately without scanning the rest of the tree or allocating paths for skipped nodes.
+**Scenario:** A deeply nested diagnostic dump contains `logs` arrays scattered across dozens of services. We want to find the first `"error"` entry—and its exact JSON path—and stop walking immediately without scanning the rest of the tree or allocating paths for skipped nodes.
 
 ```kotlin
 val dump = Json.parseObject(
@@ -437,24 +437,26 @@ val dump = Json.parseObject(
     """.trimIndent()
 )
 
-// 1. Lazy DFS walk - `.path` is formatted on demand only for the matched node
+// 1. Lazy DFS walk — `.path` is formatted on demand only for the matched node
 val firstErrNode = dump.walk().firstOrNull { it.key == "level" && it.value == "error" }
 println("First error at: ${firstErrNode?.path}")
 // -> services."auth.v2".logs[1].level
 
-// 2. Compose lazy `findAllSeq` with standard Kotlin Sequence operators to short-circuit on match #1
-val firstErrEntry = dump.findAllSeq("logs")
-    .flatMap { (it as? List<*>)?.asSequence() ?: emptySequence() }
-    .filterIsInstance<JMap>()
-    .firstOrNull { it.str("level") == "error" }
+// 2. Compose lazy `findAllSeq` with `withJson` and standard Sequence operators to short-circuit on match #1
+val firstErrEntry = withJson {
+    dump.findAllSeq("logs")
+        .flatMap { it.objs("").asSequence() }
+        .firstOrNull { it.str("level") == "error" }
+}
 println("First error message: ${firstErrEntry?.str("msg")}")
 // -> token expired
 
-// 3. Lazy wildcard projection with `objsSeq` stops before visiting untouched branches
+// 3. Flatten across nested arrays lazily with `flatMap` — stops before visiting untouched branches
 val org = Json.parseObject(
     """{"depts":[{"employees":[{"id":1,"lead":false},{"id":2,"lead":true}]},{"employees":[{"id":3,"lead":true},{"id":4,"lead":true}]}]}"""
 )
-val firstTwoLeads = org.objsSeq("depts[*].employees[*]")
+val firstTwoLeads = org.objs("depts").asSequence()
+    .flatMap { it.objs("employees").asSequence() }
     .filter { it.bool("lead") == true }
     .take(2)
     .map { it.int("id") }

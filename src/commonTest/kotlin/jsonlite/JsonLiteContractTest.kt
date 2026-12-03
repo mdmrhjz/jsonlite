@@ -575,6 +575,9 @@ class JsonLiteContractTest {
         assertEquals(true, doc.bool("b"))
         assertNull(doc.str("n"))
         assertNull(doc.num("s"))
+        assertNull(doc.list("s"))
+        assertNull(doc.list("n"))
+        assertNull(doc.list("missing"))
 
         assertTrue(doc.num("d")!!.numericallyEquals(JsonNumber("100000000000000000000")))
         assertEquals(JsonNumber("5"), doc.num("ok"))
@@ -606,6 +609,9 @@ class JsonLiteContractTest {
         assertEquals(listOf(10), doc.pick("a[0,99]"))
         assertEquals(listOf(10, 20, 30, 40), doc.pick("a[*]"))
         assertEquals(listOf(3, 4), doc.pick("m[1]"))
+        assertEquals(listOf(3, 4), doc.list("m[1]"))
+        assertEquals(emptyList<Any?>(), doc.list("e"))
+        assertNull(doc.list("o"))
         assertEquals(4, doc.pick("m[1][1]"))
 
         assertNull(doc.pick("n.x"))
@@ -1119,9 +1125,9 @@ class JsonLiteContractTest {
     @Test
     fun chainedLazyJoinsMultiplyRowsLikeSql() {
         val doc = company()
-        val rows = doc.objsSeq("users")
-            .leftJoin(doc.objsSeq("profiles"), "id", "userId", "p")
-            .leftJoin(doc.objsSeq("orders"), "id", "userId", "o")
+        val rows = doc.objs("users").asSequence()
+            .leftJoin(doc.objs("profiles").asSequence(), "id", "userId", "p")
+            .leftJoin(doc.objs("orders").asSequence(), "id", "userId", "o")
             .toList()
         assertEquals(8, rows.size)
         assertEquals(listOf(1, 1, 2, 3, 3, 4, 5, 6), ids(rows))
@@ -1188,7 +1194,7 @@ class JsonLiteContractTest {
         val totalPayroll = doc.objs("users").sumExact("salary")
         assertTrue(totalPayroll.numericallyEquals(JsonNumber("695001.6")), "got ${totalPayroll.raw}")
 
-        val orderTotalSeq = doc.objsSeq("orders").sumExactOf { it.num("amount") }
+        val orderTotalSeq = doc.objs("orders").asSequence().sumExactOf { it.num("amount") }
         assertTrue(orderTotalSeq.numericallyEquals(JsonNumber("42.6")), "got ${orderTotalSeq.raw}")
 
         val tenths = List<JMap>(10) { mapOf("v" to 0.1) }

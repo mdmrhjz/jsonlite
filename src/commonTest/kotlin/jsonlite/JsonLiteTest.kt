@@ -119,9 +119,9 @@ class JsonLiteTest {
                 "10.0.0.1": {"port": 443}
               },
               "users": [
-                {"first.name": "Ada",   "role": "admin"},
-                {"first.name": "Grace", "role": "staff"},
-                {"first.name": "Linus", "role": "staff"}
+                {"first.name": "Ada",   "role": "admin", "roles": ["admin", "dev"]},
+                {"first.name": "Grace", "role": "staff", "roles": ["ops"]},
+                {"first.name": "Linus", "role": "staff", "roles": ["staff"]}
               ],
               "": {"secret": "empty-key-works"}
             }
@@ -140,8 +140,17 @@ class JsonLiteTest {
         assertEquals(listOf("admin", "staff"), doc.pick("users[0,2].role"))
         assertEquals("Grace", doc.pick("users[1..2][0]['first.name']"))
 
-        val rootList = parseJsonAny("""[{"a.b": "hello"}]""")
+        assertEquals(listOf("admin", "dev"), doc.list("users[0].roles"))
+        assertNull(doc.list("users[0].missing"))
+        assertNull(doc.list("users[0].role"))
+        val allRolesFlat = doc.list("users[*].roles")
+            ?.flatMap { (it as? List<*>).orEmpty() }
+            .orEmpty()
+        assertEquals(listOf("admin", "dev", "ops", "staff"), allRolesFlat)
+
+        val rootList = parseJsonAny("""[{"a.b": "hello", "tags": [1, 2]}]""")
         assertEquals("hello", withJson { rootList.str("[0].\"a.b\"") })
+        assertEquals(listOf(1, 2), withJson { rootList.list("[0].tags") })
         assertEquals(3, doc.objs("users").size)
         assertEquals(listOf(8080, 443), doc.findAll("port"))
         assertNull(doc.pick("hosts..port"))
@@ -277,7 +286,7 @@ class JsonLiteTest {
     fun portableNumberFormatting() {
         for (d in listOf(0.1, 1.0, 1e21, 1e-7, Double.MAX_VALUE, Double.MIN_VALUE)) {
             val s = Json.stringify(d)
-            JsonNumber(s) // must be valid RFC 8259 number text on every platform
+            JsonNumber(s)
             assertEquals(d, (parseJsonAny(s) as Number).toDouble(), "Double $d serialized as $s")
         }
         val negZero = (parseJsonAny(Json.stringify(-0.0)) as Number).toDouble()
@@ -378,7 +387,7 @@ class JsonLiteTest {
             val parsed = try {
                 parseJsonAny(nested(n), maxDepth = n)
             } catch (e: JsonParseException) {
-                continue // capping maxDepth is fine; what the parser accepts must stay usable
+                continue
             }
             assertEquals(nested(n), Json.stringify(parsed), "serialize at depth $n")
             assertEquals(nested(n), Json.stringify(Json.copy(parsed)), "deepCopy at depth $n")
@@ -406,7 +415,7 @@ class JsonLiteTest {
         val diffs = listOf(
             MapDiff("a", DiffKind.CHANGED, 1, 2),
             MapDiff("l[1]", DiffKind.REMOVED, 2, null),
-            MapDiff("b.c", DiffKind.ADDED, null, 1) // b is a scalar: path conflict
+            MapDiff("b.c", DiffKind.ADDED, null, 1)
         )
         assertFailsWith<IllegalStateException> { doc.applyDiff(diffs) }
         assertEquals(before, doc.toJsonString(), "applyDiff left the document half-patched")

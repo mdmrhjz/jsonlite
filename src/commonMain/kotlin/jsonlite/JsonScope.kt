@@ -48,14 +48,14 @@ interface JsonScope {
     /** Returns the [Boolean] at [path], or `null` if missing, `null`, or not a boolean. */
     fun Any?.bool(path: String): Boolean? = pick(path) as? Boolean
 
-    /** Returns all JSON object maps contained in the list at [path], ignoring non-map elements. */
-    fun Any?.objs(path: String): List<JMap> = evalObjs(this, path)
+    /** Returns the JSON array at [path] as a [List], or `null` if missing, `null`, or not a list. */
+    fun Any?.list(path: String): List<Any?>? = pick(path) as? List<*>
 
     /**
-     * Lazily streams JSON object maps at [path] (including nested wildcards/slices like
-     * `depts[*].employees[*]`) directly into a Kotlin [Sequence].
+     * Returns a lightweight read-only [List] view of all JSON object maps in the list at [path],
+     * ignoring non-map elements. Chain `.asSequence()` for zero-allocation lazy pipelines.
      */
-    fun Any?.objsSeq(path: String): Sequence<JMap> = evalObjSequence(this, path)
+    fun Any?.objs(path: String): List<JMap> = evalObjs(this, path)
 
     /**
      * Lazily walks every node in this JSON tree in iterative pre-order DFS.

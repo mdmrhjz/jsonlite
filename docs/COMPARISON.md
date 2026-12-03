@@ -171,7 +171,7 @@ val total = root.path("orders")
 ### `jsonlite` (KMP `commonMain`, Zero Dependencies)
 ```kotlin
 val doc = Json.parseObject(raw, JsonParseOptions(numberMode = NumberMode.EXACT))
-val total = doc.objsSeq("orders")
+val total = doc.objs("orders").asSequence()
     .filter { it.str("status") == "paid" }
     .sumExact("amount") // JsonNumber("20.00") — exact across JVM, Native, JS, Wasm
 ```
@@ -206,8 +206,8 @@ No built-in join support; requires manual indexing, `JsonElement`/`JsonNode` cop
 
 ### `jsonlite` (Fluent + Native Kotlin `Sequence`)
 ```kotlin
-val top5 = doc.objsSeq("orders")
-    .innerJoin(doc.objsSeq("customers"), leftPath = "customerId", rightPath = "id", asKey = "customer")
+val top5 = doc.objs("orders").asSequence()
+    .innerJoin(doc.objs("customers").asSequence(), leftPath = "customerId", rightPath = "id", asKey = "customer")
     .filter { it.bool("active") == true }
     .take(5)
     .toJsonString() // Streams zero-copy JoinedRowView overlays directly to JSON
@@ -233,15 +233,15 @@ check(patched == after)
 
 ## Feature & Ergonomics Summary
 
-| Capability | Pure Kotlin (`Map`/`List`) | `kotlinx.serialization` | Jackson (`JsonNode`) | `jsonlite` |
-| :--- | :---: | :---: | :---: | :---: |
-| **Kotlin Multiplatform (`commonMain`)** | Yes | Yes | JVM only | **Yes** |
-| **Zero external dependencies / no plugin** | Yes | Gradle plugin + runtime | Multiple JARs | **Yes** |
-| **Uses plain `Map` / `List` / `Sequence`** | Yes | No (`JsonObject` wrappers) | No (`JsonNode` wrappers) | **Yes** |
-| **Quoted/escaped path queries & wildcards** | Manual | Manual | Partial (JSON Pointer) | **Built-in** |
-| **Path-based builder (`shape`)** | Manual | `buildJsonObject` | `ObjectNode` | **Built-in** |
-| **Iterative, cycle-safe `deepCopy` & `mergeWith`** | Manual | Manual | Partial (`deepCopy` only) | **Built-in** |
-| **KMP exact decimals (`JsonNumber`)** | No | No | JVM `BigDecimal` only | **Built-in** |
-| **Lazy `Sequence` joins & tree `walk()`** | Manual | No | No | **Built-in** |
-| **Linear-space Myers LCS `diff` & atomic `applyDiff`** | Manual | No | Separate library | **Built-in** |
-| **Static DTO codegen / schema validation** | No | **Best fit** | **Best fit** | Out of scope |
+| Capability                                             | Pure Kotlin (`Map`/`List`) |  `kotlinx.serialization`   |   Jackson (`JsonNode`)    |  `jsonlite`  |
+|:-------------------------------------------------------|:--------------------------:|:--------------------------:|:-------------------------:|:------------:|
+| **Kotlin Multiplatform (`commonMain`)**                |            Yes             |            Yes             |         JVM only          |   **Yes**    |
+| **Zero external dependencies / no plugin**             |            Yes             |  Gradle plugin + runtime   |       Multiple JARs       |   **Yes**    |
+| **Uses plain `Map` / `List` / `Sequence`**             |            Yes             | No (`JsonObject` wrappers) | No (`JsonNode` wrappers)  |   **Yes**    |
+| **Quoted/escaped path queries & wildcards**            |           Manual           |           Manual           |  Partial (JSON Pointer)   | **Built-in** |
+| **Path-based builder (`shape`)**                       |           Manual           |     `buildJsonObject`      |       `ObjectNode`        | **Built-in** |
+| **Iterative, cycle-safe `deepCopy` & `mergeWith`**     |           Manual           |           Manual           | Partial (`deepCopy` only) | **Built-in** |
+| **KMP exact decimals (`JsonNumber`)**                  |             No             |             No             |   JVM `BigDecimal` only   | **Built-in** |
+| **Lazy `Sequence` joins & tree `walk()`**              |           Manual           |             No             |            No             | **Built-in** |
+| **Linear-space Myers LCS `diff` & atomic `applyDiff`** |           Manual           |             No             |     Separate library      | **Built-in** |
+| **Static DTO codegen / schema validation**             |             No             |        **Best fit**        |       **Best fit**        | Out of scope |

@@ -35,21 +35,22 @@ class JsonJoinAndLazyTest {
 
         val built = shape(deepCopy = true) {
             "source" to untypedRoot.str("meta.source")
-            "tags" to untypedRoot.pick("tags")
+            "tags" to untypedRoot.list("tags")
             "missing" toIfNotNull untypedRoot.str("nope")
-            "hotIds" to untypedRoot.objsSeq("items")
+            "hotIds" to untypedRoot.objs("items").asSequence()
                 .filter { it.bool("hot") == true }
                 .map { it.int("id") }
                 .toList()
         }
 
         assertEquals("webhook", built.str("source"))
-        assertEquals(listOf(1), built.pick("hotIds"))
+        assertEquals(listOf("a", "b"), built.list("tags"))
+        assertEquals(listOf(1), built.list("hotIds"))
         assertFalse(built.containsKey("missing"))
 
         // Mutating built["tags"] must not mutate untypedRoot["tags"]
         (built["tags"] as MutableList<Any?>).add("c")
-        assertEquals(listOf("a", "b"), withJson { untypedRoot.pick("tags") })
+        assertEquals(listOf("a", "b"), withJson { untypedRoot.list("tags") })
 
         // Default deepCopy = false keeps zero-overhead reference sharing when desired
         val sharedList = arrayListOf<Any?>("x")
@@ -58,7 +59,7 @@ class JsonJoinAndLazyTest {
     }
 
     @Test
-    fun lazyObjsSeqAndSequenceJoinsShortCircuitWithoutCopying() {
+    fun lazyObjsSequenceAndJoinsShortCircuitWithoutCopying() {
         val users = (1..10_000).map { i ->
             linkedMapOf<String, Any?>("id" to i, "active" to (i % 2 == 0))
         }
@@ -68,8 +69,8 @@ class JsonJoinAndLazyTest {
         val doc = linkedMapOf<String, Any?>("users" to users, "profiles" to profiles)
 
         var filterChecks = 0
-        val top3 = doc.objsSeq("users")
-            .innerJoin(doc.objsSeq("profiles"), leftPath = "id", rightPath = "userId", asKey = "profile")
+        val top3 = doc.objs("users").asSequence()
+            .innerJoin(doc.objs("profiles").asSequence(), leftPath = "id", rightPath = "userId", asKey = "profile")
             .filter {
                 filterChecks++
                 it.bool("active") == true
@@ -83,28 +84,34 @@ class JsonJoinAndLazyTest {
         assertEquals(6, filterChecks) // Stopped at id == 6 out of 10,000 rows!
 
         // Direct Sequence<JMap>.toJsonString() streams without intermediate list or deepCopy
-        val json = doc.objsSeq("users")
+        val json = doc.objs("users").asSequence()
             .filter { it.int("id") == 2 }
-            .innerJoin(doc.objsSeq("profiles"), "id", "userId", "p")
+            .innerJoin(doc.objs("profiles").asSequence(), "id", "userId", "p")
             .toJsonString()
         assertEquals("""[{"id":2,"active":true,"p":{"userId":2,"badge":"b-2"}}]""", json)
     }
 
     @Test
-    fun wildcardObjsSeqShortCircuitsAcrossNestedBranches() {
+    fun nestedArraysMatchPickParityAndFlattenLazilyViaFlatMap() {
         val doc = Json.parseObject(
             """
             {
               "depts": [
                 { "employees": [{ "id": 1, "lead": false }, { "id": 2, "lead": true }] },
                 { "employees": [{ "id": 3, "lead": true  }, { "id": 4, "lead": true }] }
-              ]
+              ],
+              "mixed": [null, {"id": 1}, "skip", {"id": 2}, 42]
             }
             """.trimIndent()
         )
 
+        // Strict pick parity: depts[*].employees[*] resolves to List<List<JMap>>, so direct elements are Lists, not JMaps
+        assertEquals(emptyList(), doc.objs("depts[*].employees[*]"))
+
+        // Flatten across nested arrays lazily using standard Kotlin flatMap
         var visited = 0
-        val leads = doc.objsSeq("depts[*].employees[*]")
+        val leads = doc.objs("depts").asSequence()
+            .flatMap { it.objs("employees").asSequence() }
             .filter {
                 visited++
                 it.bool("lead") == true
@@ -115,6 +122,34 @@ class JsonJoinAndLazyTest {
 
         assertEquals(listOf(2, 3), leads)
         assertEquals(3, visited) // Employee 4 was never touched!
+
+        // FilteredObjList indexed & sequential parity on mixed arrays
+        val mixedObjs = doc.objs("mixed")
+        assertFalse(mixedObjs.isEmpty())
+        assertEquals(2, mixedObjs.size)
+        assertEquals(1, mixedObjs[0].int("id"))
+        assertEquals(2, mixedObjs[1].int("id"))
+        assertEquals(listOf(1, 2), mixedObjs.asSequence().map { it.int("id") }.toList())
+        assertFailsWith<IndexOutOfBoundsException> { mixedObjs[-1] }
+        assertFailsWith<IndexOutOfBoundsException> { mixedObjs[2] }
+        assertFailsWith<IndexOutOfBoundsException> { doc.objs("depts")[-1] }
+        assertFailsWith<IndexOutOfBoundsException> { doc.objs("depts")[2] }
+
+        val nonMapOnly = mapOf<String, Any?>("onlyScalars" to listOf(1, "two", null, true))
+        assertTrue(nonMapOnly.objs("onlyScalars").isEmpty())
+        assertEquals(0, nonMapOnly.objs("onlyScalars").size)
+
+        // Root list "" / "[*]" / slices and simple wildcard "depts[*]" fast paths
+        val rootList = Json.parseAny("""[{"id":10},{"id":20}]""")
+        withJson {
+            assertEquals(listOf(10, 20), rootList.objs("").map { it.int("id") })
+            assertEquals(listOf(10, 20), rootList.objs("").asSequence().map { it.int("id") }.toList())
+            assertEquals(listOf(10, 20), rootList.objs("[*]").map { it.int("id") })
+            assertEquals(listOf(10), rootList.objs("[0..0]").map { it.int("id") })
+            assertEquals(listOf(20, 10), rootList.objs("[1, 0]").map { it.int("id") })
+        }
+        assertEquals(2, doc.objs("depts[*]").size)
+        assertEquals(emptyList(), doc.objs(""))
     }
 
     @Test
@@ -188,7 +223,7 @@ class JsonJoinAndLazyTest {
         assertEquals(listOf(13), orphans)
 
         // 3. sumExactOf & Iterable<JsonNumber>.sum()
-        val exactTotal = db.objsSeq("orders")
+        val exactTotal = db.objs("orders").asSequence()
             .filter { it.str("status") == "paid" }
             .sumExactOf { it.num("amount") }
         assertTrue(exactTotal.numericallyEquals(JsonNumber("77")))
@@ -207,6 +242,6 @@ class JsonJoinAndLazyTest {
         assertFailsWith<IllegalArgumentException> {
             db.objs("orders").innerJoin(db.objs("customers"), "cid", "id", "status")
         }
-        assertNull(db.objsSeq("missing").firstOrNull())
+        assertNull(db.objs("missing").asSequence().firstOrNull())
     }
 }

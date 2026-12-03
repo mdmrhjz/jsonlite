@@ -6,9 +6,9 @@
 [![KMP](https://img.shields.io/badge/Kotlin%20Multiplatform-commonMain-blue.svg)](https://kotlinlang.org/docs/multiplatform.html)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-A lean, **zero-dependency Kotlin Multiplatform** JSON toolkit for parsing, navigating, joining, shaping, mutating, and structurally diffing schemaless JSON-built directly on standard Kotlin `Map`, `List`, and `Sequence` collections.
+A lean, **zero-dependency Kotlin Multiplatform** JSON toolkit for parsing, navigating, joining, shaping, mutating, and structurally diffing schemaless JSON—built directly on standard Kotlin `Map`, `List`, and `Sequence` collections.
 
-Designed for **Android, JVM, iOS, macOS, Linux, JS, and Wasm** with zero reflection, zero code generation, or other boilerplate.
+Designed for **Android, JVM, iOS, macOS, Linux, JS, and Wasm** with zero reflection, zero code generation, and zero boilerplate.
 
 ---
 
@@ -32,15 +32,15 @@ val names = Json.parseObject(rawJson).pick("""users[*]."first.name"""")
 
 ### When to use `jsonlite` vs. `kotlinx.serialization`
 
-| Use Case | `jsonlite` | `kotlinx.serialization` |
-| :--- | :---: | :---: |
-| Schemaless, dynamic, or evolving JSON | **Best fit** | Verbose (`JsonObject` wrappers) |
-| Deep paths, quoted keys, wildcards & slices (`[*]`, `[0..2]`) | **Built-in** | Manual traversal |
-| Native lazy `Sequence` extraction, tree walks & joins | **Built-in** | Not included |
-| Structural diffing & atomic patching (`INDEX` / Myers `LCS` + `matchBy`) | **Built-in** | Not included |
-| Layered config merging with isolated deep copies | **Built-in** | Manual |
-| Strictly typed DTOs & compile-time schema enforcement | Use `kotlinx.serialization` | **Best fit** |
-| Zero dependencies / no compiler plugin required | **Yes** | Requires Gradle plugin |
+| Use Case                                                                 |         `jsonlite`          |     `kotlinx.serialization`     |
+|:-------------------------------------------------------------------------|:---------------------------:|:-------------------------------:|
+| Schemaless, dynamic, or evolving JSON                                    |        **Best fit**         | Verbose (`JsonObject` wrappers) |
+| Deep paths, quoted keys, wildcards & slices (`[*]`, `[0..2]`)            |        **Built-in**         |        Manual traversal         |
+| Native lazy `Sequence` extraction, tree walks & joins                    |        **Built-in**         |          Not included           |
+| Structural diffing & atomic patching (`INDEX` / Myers `LCS` + `matchBy`) |        **Built-in**         |          Not included           |
+| Layered config merging with isolated deep copies                         |        **Built-in**         |             Manual              |
+| Strictly typed DTOs & compile-time schema enforcement                    | Use `kotlinx.serialization` |          **Best fit**           |
+| Zero dependencies / no compiler plugin required                          |           **Yes**           |     Requires Gradle plugin      |
 
 > Want to see side-by-side code? See **[docs/COMPARISON.md](docs/COMPARISON.md)** comparing pure Kotlin (`org.json`), `kotlinx.serialization`, Jackson, and `jsonlite` across deep path extraction, exact financial math, lazy joins, config merging, and Myers LCS diffing.
 
@@ -53,7 +53,7 @@ val names = Json.parseObject(rawJson).pick("""users[*]."first.name"""")
 - **Strict RFC 8259 Parser & Portable Serializer:** Accepts an optional leading UTF-8 BOM, enforces RFC 8259 number grammar, preserves `-0` and decimal overflows/underflows without silent data loss, validates UTF-16 surrogate pairs (`strictSurrogates`), escapes lone surrogates on output, preserves `-0.0` on Kotlin/JS, and streams `Sequence<JMap>` directly to JSON text.
 - **Zero Autocomplete Pollution:** Universal `Any?` helpers live cleanly under the `Json` namespace (`Json.parseObject`, `Json.parseAny`, `Json.stringify`, `Json.copy`, `Json.equals`, `Json.key`). Top-level extensions attach strictly to JSON types (`JMap`, `JMMap`, `List<JMap>`, `Sequence<JMap>`), while `withJson { ... }` provides opt-in `Any?` accessors when needed.
 - **Expressive Paths & Fast Single-Key Lookups:** Dot notation, quoted/escaped keys (`hosts."192.168.1.1".port`), negative indices (`[-1]`), wildcards (`[*]`), inclusive slices (`[0..2]`), and multi-index selections (`[0, 2]`), backed by an $O(1)$ zero-allocation fast path for simple keys. Typed `int()` and `long()` readers never silently wrap or saturate.
-- **Native Kotlin `Sequence` Laziness & Fluent Joins:** `objsSeq`, `walk`, `findAllSeq`, and `Sequence<JMap>.innerJoin` / `leftJoin` compose directly with Kotlin's `filter`, `map`, `take`, and `firstOrNull`. Joins use $O(1)$ zero-copy overlays, build right-side hash indexes on demand, enforce `NULL != NULL`, match numeric keys by value, and reject alias collisions.
+- **Native Kotlin `Sequence` Laziness & Fluent Joins:** `objs(...).asSequence()`, `walk()`, `findAllSeq()`, and `Sequence<JMap>.innerJoin` / `leftJoin` compose directly with Kotlin's `filter`, `map`, `take`, and `firstOrNull`. Joins use $O(1)$ zero-copy overlays, build right-side hash indexes on demand, enforce `NULL != NULL`, match numeric keys by value, and reject alias collisions.
 - **Lossless `JsonNumber` Arithmetic:** Exact $O(N)$ comparison (`compareTo`, `numericallyEquals`), drift-free `+`, `-`, unary `-`, and `sumExact` / `sumExactOf` / `sum()` helpers across integers, decimals, and scientific notation.
 - **Concise Shaping & Atomic Mutation:** `shape(deepCopy = false) { ... }` inherits `JsonScope` automatically and supports `to` / `toIfNotNull`; `putAt` validates the entire path before mutating (container conflict checks, negative-index underflow guards, list-padding caps); `deepCopy` / `Json.copy` deeply clone maps, lists, sets, sequences, and object/primitive arrays.
 - **Linear-Space Myers LCS Diff & All-or-Nothing `applyDiff`:** Compares numbers by mathematical value, aligns large lists in $O(N+M)$ memory at any edit distance with optional `matchBy` identity matching, and stages `applyDiff` on a working copy so failed patches leave documents untouched.
@@ -80,7 +80,7 @@ dependencyResolutionManagement {
 **JVM / Android:**
 ```kotlin
 dependencies {
-    implementation("com.github.mdmrhjz:jsonlite:v0.7.1")
+    implementation("com.github.mdmrhjz:jsonlite:v0.7.2")
 }
 ```
 
@@ -89,7 +89,7 @@ dependencies {
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.mdmrhjz:jsonlite:v0.7.1")
+            implementation("com.github.mdmrhjz:jsonlite:v0.7.2")
         }
     }
 }
@@ -122,6 +122,7 @@ val allNames  = doc.pick("""users[*]."first.name"""")         // ["Ada", "Grace"
 val sliced    = doc.pick("users[0..1].id")                    // [1, 2]
 val port      = doc.int("""hosts."192.168.1.1".port""")       // 8080
 val tag       = doc.str("""hosts['192.168.1.1']["tag[0]"]""") // "primary"
+val userRoles = doc.list("users[0].roles")                    // ["admin", "dev"]
 val allRoles  = doc.findAll("roles")                          // [["admin", "dev"], ["ops"]]
 ```
 
@@ -141,7 +142,7 @@ val json = Json.stringify(copy)
 
 ### 3. Idiomatic Filtering, Grouping, Lazy Sequences & Joins
 
-Combine `objs` / `objsSeq`, fluent `innerJoin` / `leftJoin`, and `sumExact` directly with Kotlin's standard collection and `Sequence` functions:
+Combine `objs`, fluent `innerJoin` / `leftJoin`, and `sumExact` directly with Kotlin's standard collection and `Sequence` functions:
 
 ```kotlin
 // Eager join + Kotlin stdlib groupBy + lossless sumExact
@@ -159,8 +160,8 @@ val revenueByTier = db.objs("orders")
     .sortedByDescending { it.num("revenue") }
 
 // Lazy zero-copy pipeline: short-circuits at 3 matches and streams directly to JSON
-val top3Json = db.objsSeq("users")
-    .innerJoin(db.objsSeq("profiles"), leftPath = "id", rightPath = "userId", asKey = "profile")
+val top3Json = db.objs("users").asSequence()
+    .innerJoin(db.objs("profiles").asSequence(), leftPath = "id", rightPath = "userId", asKey = "profile")
     .filter { it.bool("active") == true }
     .take(3)
     .toJsonString()
@@ -181,7 +182,7 @@ val config = shape {
 config.putAt("tls.enabled", true)
 config.removeAt("routes['/api/v1.0'].methods[0]")
 
-// Deep-merged copy - mutating `finalConfig` never affects `config`
+// Deep-merged copy — mutating `finalConfig` never affects `config`
 val finalConfig = config.mergeWith(
     shape { "tls.minVersion" to "1.3" }
 )
@@ -226,22 +227,26 @@ println(invoice.toJsonString())                              // Exact lexical to
 
 ## Path Syntax Reference
 
-All path-accepting APIs (`pick`, typed readers, `objs`, `objsSeq`, `putAt`, `removeAt`, `shape`, and `applyDiff`) share a single character-level lexer:
+All path-accepting APIs (`pick`, typed readers, `list`, `objs`, `putAt`, `removeAt`, `shape`, and `applyDiff`) share a single character-level lexer:
 
-| Syntax | Example | Read (`pick` / `objsSeq`) | Write (`putAt` / `removeAt`) |
-| :--- | :--- | :---: | :---: |
-| Simple key ($O(1)$ fast path) | `name` | Yes | Yes |
-| Nested unquoted key | `org.users[0].name` | Yes | Yes |
-| Dot-quoted key | `hosts."192.168.1.1".port` | Yes | Yes |
-| Bracket-quoted key | `hosts['192.168.1.1']["tag[0]"]` | Yes | Yes |
-| Backslash-escaped key | `hosts.192\.168\.1\.1.port` | Yes | Yes |
-| Empty string key | `"".secret` | Yes | Yes |
-| Negative index | `users[-1].email` | Yes | Yes (throws on underflow) |
-| Multi-dimensional array | `matrix[1][2]` | Yes | Yes |
-| Wildcard fan-out | `depts[*].employees[*]` | Yes (lazy in `objsSeq`) | — |
-| Inclusive slice | `users[0..2].id`, `users[-2..-1]` | Yes (lazy in `objsSeq`) | — |
-| Multi-index | `users[0, 2, -1].id` | Yes (lazy in `objsSeq`) | — |
-| Root-level list | `[0].title` (via `withJson`) | Yes | — |
+| Syntax                        | Example                                | Read (`pick` / `objs`) | Write (`putAt` / `removeAt`) |
+|:------------------------------|:---------------------------------------|:----------------------:|:----------------------------:|
+| Simple key ($O(1)$ fast path) | `name`                                 |          Yes           |             Yes              |
+| Nested unquoted key           | `org.users[0].name`                    |          Yes           |             Yes              |
+| Dot-quoted key                | `hosts."192.168.1.1".port`             |          Yes           |             Yes              |
+| Bracket-quoted key            | `hosts['192.168.1.1']["tag[0]"]`       |          Yes           |             Yes              |
+| Backslash-escaped key         | `hosts.192\.168\.1\.1.port`            |          Yes           |             Yes              |
+| Empty string key              | `"".secret`, `''`                      |          Yes           |             Yes              |
+| Negative index                | `users[-1].email`                      |          Yes           |  Yes (throws on underflow)   |
+| Multi-dimensional array       | `matrix[1][2]`                         |          Yes           |             Yes              |
+| Wildcard projection           | `users[*].name`                        |  Yes (preserves nest)  |              —               |
+| Inclusive slice               | `users[0..2].id`, `users[-2..-1]`      |          Yes           |              —               |
+| Multi-index                   | `users[0, 2, -1].id`                   |          Yes           |              —               |
+| Root-level list               | `objs("")` or `[0].title` (`withJson`) |          Yes           |              —               |
+
+> **Note:** `objs("")` is the **only** method where `""` means *"this root list"* (when called on a `List`); every other read method (`pick("")`, `list("")`, `str("")`, etc.) returns `null` for `""`. To read a literal `""` map key, quote it (`"\"\""` or `"''"`). To flatten nested arrays, chain Kotlin's `.flatMap` (`doc.objs("depts").asSequence().flatMap { it.objs("employees").asSequence() }`).
+>
+> See **[docs/PATH_SYNTAX.md](docs/PATH_SYNTAX.md)** for a complete visual walkthrough on root objects, root lists, nested arrays, and mutation paths.
 
 ---
 
@@ -261,24 +266,24 @@ Malformed inputs throw `JsonParseException(message, position)` with the exact ze
 
 ## API Overview
 
-| API | Receiver / Scope | Description |
-| :--- | :--- | :--- |
-| `Json.parseObject` / `Json.parseAny` | `Json` *(+ top-level aliases)* | Iterative RFC 8259 parsing with UTF-8 BOM, depth cap, and `NumberMode` control. |
-| `Json.stringify(value, pretty, indent)` | `Json` | Iterative, cycle-safe serialization for any `Any?` (including `Sequence`, primitive arrays, `JsonNumber`). |
-| `Json.copy(value)` | `Json` | Iterative, cycle-safe deep clone for any `Any?` (maps, lists, sets, sequences, object & primitive arrays). |
-| `Json.equals(left, right)` / `Json.key(value)` | `Json` | Value-based structural equality and canonical hashable key (`1 == 1L == 1.0 == JsonNumber("1.00")`, cross-platform `NaN`). |
-| `pick(path)` | `JMap` | Evaluates a read path supporting wildcards, slices, negative indices, and quoted keys. |
-| `str` / `int` / `long` / `dbl` / `num` / `bool` | `JMap` | Strict, non-wrapping, null-safe typed path extractors. |
-| `objs(path)` / `objsSeq(path)` | `JMap` | Eager `List<JMap>` or lazy `Sequence<JMap>` extraction (lazy across wildcards/slices). |
-| `walk()` / `findAllSeq(key)` / `findAll(key)` | `JMap` | Iterative, cycle-safe DFS tree walk (`JsonNode` with lazy `.path`) and recursive key search. |
-| `toJsonString(pretty, indent)` | `JMap`, `List<JMap>`, `Sequence<JMap>` | Direct JSON serialization (`Sequence<JMap>` streams without intermediate list or `deepCopy`). |
-| `deepCopy()` / `mergeWith(override)` | `JMap` *(+ `List<JMap>.deepCopy`)* | Iterative, cycle-safe deep clone and recursive map merge with full isolation. |
-| `putAt(path, value)` / `removeAt(path)` | `JMMap` | Atomic in-place mutation with container conflict checks and list-padding limits. |
-| `diff(other, listMode, matchBy)` / `applyDiff(diffs)` | `JMap` / `JMMap` | Iterative structural diffing (`INDEX` or linear-space Myers `LCS`) and all-or-nothing patching. |
-| `innerJoin(...)` / `leftJoin(...)` | `Sequence<JMap>`, `Iterable<JMap>` | Lazy zero-copy (`Sequence`) or eager isolated (`Iterable`) hash joins with path shorthands or `JsonScope` lambdas. |
-| `sumExact(path)` / `sumExactOf { ... }` / `sum()` | `Iterable<JMap>`, `Sequence<JMap>`, `JsonNumber` collections | Lossless exact decimal summation with zero floating-point drift. |
-| `shape(deepCopy = false) { ... }` | Top-level (`ShapeBuilder : JsonScope`) | Path-based builder DSL with `to`, `toIfNotNull`, optional deep-copy isolation, and implicit `JsonScope`. |
-| `withJson { ... }` / `JsonScope` | Opt-in scope | Exposes `pick`, typed readers, `objs`, `objsSeq`, `walk`, and `findAll`/`findAllSeq` on nullable `Any?`. |
+| API                                                      | Receiver / Scope                                             | Description                                                                                                                |
+|:---------------------------------------------------------|:-------------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------------|
+| `Json.parseObject` / `Json.parseAny`                     | `Json` *(+ top-level aliases)*                               | Iterative RFC 8259 parsing with UTF-8 BOM, depth cap, and `NumberMode` control.                                            |
+| `Json.stringify(value, pretty, indent)`                  | `Json`                                                       | Iterative, cycle-safe serialization for any `Any?` (including `Sequence`, primitive arrays, `JsonNumber`).                 |
+| `Json.copy(value)`                                       | `Json`                                                       | Iterative, cycle-safe deep clone for any `Any?` (maps, lists, sets, sequences, object & primitive arrays).                 |
+| `Json.equals(left, right)` / `Json.key(value)`           | `Json`                                                       | Value-based structural equality and canonical hashable key (`1 == 1L == 1.0 == JsonNumber("1.00")`, cross-platform `NaN`). |
+| `pick(path)`                                             | `JMap`                                                       | Evaluates a read path supporting wildcards, slices, negative indices, and quoted keys.                                     |
+| `str` / `int` / `long` / `dbl` / `num` / `bool` / `list` | `JMap`                                                       | Strict, non-wrapping, null-safe typed path extractors (`list` returns `List<Any?>?`).                                      |
+| `objs(path)`                                             | `JMap`                                                       | Zero-copy read-only `List<JMap>` view of objects in the array at `path`; chain `.asSequence()` for lazy pipelines.         |
+| `walk()` / `findAllSeq(key)` / `findAll(key)`            | `JMap`                                                       | Iterative, cycle-safe DFS tree walk (`JsonNode` with lazy `.path`) and recursive key search.                               |
+| `toJsonString(pretty, indent)`                           | `JMap`, `List<JMap>`, `Sequence<JMap>`                       | Direct JSON serialization (`Sequence<JMap>` streams without intermediate list or `deepCopy`).                              |
+| `deepCopy()` / `mergeWith(override)`                     | `JMap` *(+ `List<JMap>.deepCopy`)*                           | Iterative, cycle-safe deep clone and recursive map merge with full isolation.                                              |
+| `putAt(path, value)` / `removeAt(path)`                  | `JMMap`                                                      | Atomic in-place mutation with container conflict checks and list-padding limits.                                           |
+| `diff(other, listMode, matchBy)` / `applyDiff(diffs)`    | `JMap` / `JMMap`                                             | Iterative structural diffing (`INDEX` or linear-space Myers `LCS`) and all-or-nothing patching.                            |
+| `innerJoin(...)` / `leftJoin(...)`                       | `Sequence<JMap>`, `Iterable<JMap>`                           | Lazy zero-copy (`Sequence`) or eager isolated (`Iterable`) hash joins with path shorthands or `JsonScope` lambdas.         |
+| `sumExact(path)` / `sumExactOf { ... }` / `sum()`        | `Iterable<JMap>`, `Sequence<JMap>`, `JsonNumber` collections | Lossless exact decimal summation with zero floating-point drift.                                                           |
+| `shape(deepCopy = false) { ... }`                        | Top-level (`ShapeBuilder : JsonScope`)                       | Path-based builder DSL with `to`, `toIfNotNull`, optional deep-copy isolation, and implicit `JsonScope`.                   |
+| `withJson { ... }` / `JsonScope`                         | Opt-in scope                                                 | Exposes `pick`, typed readers (`str`..`list`), `objs`, `walk`, and `findAll`/`findAllSeq` on nullable `Any?`.              |
 
 ---
 
@@ -293,7 +298,7 @@ Malformed inputs throw `JsonParseException(message, position)` with the exact ze
 - `JsonParser.kt` — Iterative heap-stack RFC 8259 parser with UTF-8 BOM and surrogate validation
 - `JsonSerializer.kt` — Iterative, cycle-safe serializer with direct `Sequence` streaming, primitive arrays, and lone-surrogate escaping
 - `JsonWalk.kt` — Lazy iterative `walk(): Sequence<JsonNode>`, `findAllSeq(key)`, and `findAll(key)`
-- `JsonQuery.kt` — `JMap` path `pick`, strict typed readers, `objs`, and lazy `objsSeq`
+- `JsonQuery.kt` — `JMap` path `pick`, strict typed readers (`str`..`list`), and zero-copy `FilteredObjList`-backed `objs`
 - `JsonJoin.kt` — Fluent `innerJoin` / `leftJoin` on `Sequence<JMap>` and `Iterable<JMap>` with zero-copy `JoinedRowView` overlays
 - `JsonBuilder.kt` — `shape(deepCopy = false) { ... }` DSL (`ShapeBuilder : JsonScope`)
 - `JsonMutate.kt` — Iterative `deepCopy` (maps, lists, sets, sequences, arrays), atomic `putAt`, `removeAt`, and iterative `mergeWith`
