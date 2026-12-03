@@ -1,20 +1,22 @@
 # jsonlite Examples
 
-Production-scale recipes demonstrating how `jsonlite` handles messy real-world JSON without boilerplate data classes. All examples are pure Kotlin Multiplatform (`commonMain`).
+Production-grade recipes showing how `jsonlite` pairs schemaless JSON operations with idiomatic Kotlin standard library collections (`filter`, `map`, `groupBy`, `sortedByDescending`, and `Sequence`). Every example is pure Kotlin Multiplatform (`commonMain`).
 
 ---
 
-## 1. Real-Time E-Commerce Cart Sync & Financial Ledger (`NumberMode.EXACT` + `LCS` + `matchBy`)
+## 1. Real-Time E-Commerce Cart Sync & Financial Ledger (`NumberMode.EXACT` + Myers `LCS` + `matchBy`)
 
-**Problem:** A mobile client caches a shopping cart with exact decimal prices and 128-bit transaction IDs. The server returns an updated cart where a promo item was prepended, an item's quantity changed, and out-of-stock items were removed. We need:
-1. Zero floating-point drift on currency values.
-2. Minimal, human-readable change events (not a cascade of index-shifted diffs), even on large carts.
-3. An atomic in-place patch that brings the client cache into exact parity with the server—or leaves it untouched on conflict.
+**Scenario:** A mobile client caches a shopping cart with exact decimal prices and 128-bit transaction IDs. The server returns an updated cart where a promo item was prepended, an item's quantity changed, and out-of-stock items were removed.
+
+**Goals:**
+1. Preserve exact currency precision and 128-bit integers with zero `Double` drift.
+2. Emit minimal, field-level change events instead of cascading index-shifted diffs.
+3. Patch the local cache atomically (all-or-nothing) to match the server state.
 
 ```kotlin
-val parseOpts = JsonParseOptions(numberMode = NumberMode.EXACT)
+val exactOpts = JsonParseOptions(numberMode = NumberMode.EXACT)
 
-val clientCart = parseJsonObject(
+val clientCart = Json.parseObject(
     """
     {
       "cartId": 999999999999999999999999999104,
@@ -27,10 +29,10 @@ val clientCart = parseJsonObject(
       ]
     }
     """.trimIndent(),
-    parseOpts
+    exactOpts
 )
 
-val serverCart = parseJsonObject(
+val serverCart = Json.parseObject(
     """
     {
       "cartId": 999999999999999999999999999104,
@@ -42,10 +44,10 @@ val serverCart = parseJsonObject(
       ]
     }
     """.trimIndent(),
-    parseOpts
+    exactOpts
 )
 
-// 1. Align line items by `sku` via linear-space Myers LCS so surviving items produce fine-grained field diffs
+// 1. Align line items by `sku` via linear-space Myers LCS for minimal diffs at any cart size
 val diffs = clientCart.diff(
     serverCart,
     listMode = ListDiffMode.LCS,
@@ -63,11 +65,11 @@ for (d in diffs) {
 //   [INSERTED] items[0]: null -> {sku=PROMO-STICKER, ...}
 //   [CHANGED]  items[1].qty: 1 -> 2
 
-// 2. Patch the local cache atomically (all-or-nothing) and verify exact parity
+// 2. Apply the patch atomically (staged on a working copy before commit)
 val syncedCart = clientCart.deepCopy().applyDiff(diffs)
 check(syncedCart == serverCart)
 
-// 3. Exact decimal arithmetic with zero Double drift
+// 3. Exact decimal arithmetic with zero floating-point drift
 val delta = syncedCart.num("subtotal")!! - clientCart.num("subtotal")!! // JsonNumber("50.00")
 val exactCartId = syncedCart.num("cartId")?.raw                         // "999999999999999999999999999104"
 println("Subtotal delta=$delta, cartId=$exactCartId")
@@ -75,15 +77,17 @@ println("Subtotal delta=$delta, cartId=$exactCartId")
 
 ---
 
-## 2. Relational JSON Analytics: Joins, Filtering & Exact Revenue Rollups (`query` + `groupBy`)
+## 2. Relational JSON Analytics: Fluent Joins, Stdlib Grouping & Exact Revenue Rollups
 
-**Problem:** A BFF endpoint receives raw `customers` and `orders` arrays in a single JSON payload. We need to:
-1. Build a prioritized order feed joining customer metadata, filtering with `anyOf`/`allOf`, and sorting descending with nulls last.
-2. Detect orphan orders whose `customerId` has no matching customer (`LEFT JOIN` anti-join).
-3. Aggregate exact revenue per customer tier using `groupBy`, `having`, and lossless `sumExact`.
+**Scenario:** A backend-for-frontend (BFF) endpoint receives raw `customers` and `orders` arrays in one payload.
+
+**Goals:**
+1. Build a prioritized order feed joining customer metadata, filtering with standard Kotlin, and sorting descending with nulls last.
+2. Detect orphan orders whose `customerId` has no matching customer (`leftJoin` anti-join).
+3. Roll up exact decimal revenue per customer tier using Kotlin's `groupBy` and `sumExact`.
 
 ```kotlin
-val payload = parseJsonObject(
+val payload = Json.parseObject(
     """
     {
       "customers": [
@@ -103,77 +107,60 @@ val payload = parseJsonObject(
     JsonParseOptions(numberMode = NumberMode.EXACT)
 )
 
-// 1. Joined order feed with composable AND/OR filtering and clean projection
-val activeFeed = payload.query("orders") {
-    innerJoin(
-        doc = payload,
-        rightPath = "customers",
-        onLeft = { it.int("customerId") },
-        onRight = { it.int("id") },
-        asKey = "customer"
-    )
-    anyOf {
-        where { it.str("status") == "paid" }
-        allOf {
-            where { it.str("status") == "pending" }
-            where { it.str("customer.tier") == "free" }
+val customers = payload.objs("customers")
+val orders = payload.objs("orders")
+
+// 1. Joined order feed using fluent innerJoin + standard Kotlin filter / sortedByDescending / shape
+val activeFeed = orders
+    .innerJoin(customers, leftPath = "customerId", rightPath = "id", asKey = "customer")
+    .filter {
+        it.str("status") == "paid" ||
+            (it.str("status") == "pending" && it.str("customer.tier") == "free")
+    }
+    .sortedByDescending { it.num("amount") }
+    .map { order ->
+        shape(deepCopy = true) {
+            "id" to order.int("orderId")
+            "buyer" to order.str("customer.name")
+            "amount" to order.num("amount")
+            "vip" toIfNotNull if (order.str("customer.tier") == "pro") true else null
         }
     }
-    orderByDesc { it.num("amount") }
-    select {
-        "id" alias "orderId"
-        "buyer" alias "customer.name"
-        "amount" alias "amount"
-        "vip" toIfNotNull if (item.str("customer.tier") == "pro") true else null
-    }
-}
 
-// 2. LEFT JOIN anti-join to find orphan orders
-val orphanOrders = payload.query("orders") {
-    leftJoin(
-        doc = payload,
-        rightPath = "customers",
-        onLeft = { it.int("customerId") },
-        onRight = { it.int("id") },
-        asKey = "customer"
-    )
-    where { it.pick("customer") == null }
-    select { "orphanOrderId" alias "orderId" }
-}
+// 2. Anti-join via leftJoin to find orphan orders
+val orphanOrders = orders
+    .leftJoin(customers, leftPath = "customerId", rightPath = "id", asKey = "customer")
+    .filter { it["customer"] == null }
+    .map { order -> shape { "orphanOrderId" to order.int("orderId") } }
 // -> [{"orphanOrderId": 104}]
 
-// 3. Revenue rollup by tier with lossless exact decimal totals
-val revenueByTier = payload.groupBy("orders", { it.str("customer.tier") ?: "unknown" }) {
-    innerJoin(
-        doc = payload,
-        rightPath = "customers",
-        onLeft = { it.int("customerId") },
-        onRight = { it.int("id") },
-        asKey = "customer"
-    )
-    where { it.str("status") != "refunded" }
-    having { it.count >= 1 }
-    orderByDesc { it.sumExact("amount") }
-    select {
-        "tier" to group.key
-        "orderCount" to group.count
-        "totalExact" to group.sumExact("amount") // 19.95 + 0.05 = 20.00 (no float drift)
-        "maxOrder" to group.maxOf { it.num("amount") }
+// 3. Exact revenue rollup by tier (19.95 + 0.05 == 20.00 with zero float drift)
+val revenueByTier = orders
+    .filter { it.str("status") != "refunded" }
+    .innerJoin(customers, leftPath = "customerId", rightPath = "id", asKey = "customer")
+    .groupBy { it.str("customer.tier") ?: "unknown" }
+    .map { (tier, rows) ->
+        shape {
+            "tier" to tier
+            "orderCount" to rows.size
+            "totalExact" to rows.sumExact("amount")
+            "maxOrder" to rows.mapNotNull { it.num("amount") }.maxOrNull()
+        }
     }
-}
+    .sortedByDescending { it.num("totalExact") }
 
 println(revenueByTier.toJsonString(pretty = true))
 ```
 
 ---
 
-## 3. Handling Polymorphic & Root-Array Responses with `withJson` (`JsonScope`)
+## 3. Handling Polymorphic & Root-Array Responses (`Json.parseAny` + `withJson`)
 
-**Problem:** A legacy endpoint returns a JSON array (`[...]`) on success, a JSON object (`{"error": ...}`) on failure, or `null` when empty. Because `parseJsonAny` returns `Any?`, we want seamless path queries without polluting global IDE autocomplete on every `Any?` in the codebase.
+**Scenario:** A legacy endpoint returns a JSON array (`[...]`) on success, an error object (`{"error": ...}`) on failure, or `null` when empty. Because `Json.parseAny` returns `Any?`, we opt into `withJson { ... }` locally without polluting global IDE autocomplete.
 
 ```kotlin
 fun inspectLegacyResponse(rawBody: String): String {
-    val parsed: Any? = parseJsonAny(rawBody)
+    val parsed: Any? = Json.parseAny(rawBody)
 
     return withJson {
         val errorMessage = parsed.str("error.message")
@@ -202,7 +189,7 @@ println(inspectLegacyResponse("""{"error": {"code": 429, "message": "Rate limit 
 
 ## 4. Multi-Environment Kubernetes Config Merging & Drift Detection
 
-**Problem:** Platform configs layer `base` -> `production` overrides, contain keys with literal dots and slashes (like `kubernetes.io/ingress.class`), and must be audited for drift against the live cluster state before applying.
+**Scenario:** Platform manifests layer `base` and `production` overrides, use annotation keys containing dots and slashes (such as `kubernetes.io/ingress.class`), and must be audited for live cluster drift before reconciliation.
 
 ```kotlin
 val baseDeployment = shape {
@@ -229,9 +216,9 @@ val prodOverride = shape {
 val desiredProd = baseDeployment.mergeWith(prodOverride)
 desiredProd.putAt("spec.containers[0].env[0].value", "WARN")
 
-// 2. Compare against what is currently running in the cluster
+// 2. Compare live cluster state against desired manifest
 val liveCluster = desiredProd.deepCopy().apply {
-    putAt("spec.replicas", 4) // Someone manually scaled replicas down!
+    putAt("spec.replicas", 4) // Manual hotfix drift
     putAt("""metadata.annotations."manual.hotfix/by"""", "oncall-sre")
 }
 
@@ -253,12 +240,10 @@ check(reconciled == desiredProd)
 
 ## 5. Observability Telemetry Auditing & PII Redaction Pipeline
 
-**Problem:** A microservice gateway receives deeply nested telemetry payloads containing IP-keyed node stats, HTTP headers with dots/hyphens, and sensitive user fields. Before shipping the event to an external analytics sink, we want to:
-1. Extract key metrics using wildcards, slices, and iterative `findAll`.
-2. Strip or mask PII fields safely on a cloned payload.
+**Scenario:** A microservice gateway receives deeply nested telemetry events with IP-keyed node metrics, hyphenated HTTP headers, and sensitive user PII. Before forwarding to an analytics sink, we extract summary metrics and redact PII on an isolated clone.
 
 ```kotlin
-val rawEvent = parseJsonObject(
+val rawEvent = Json.parseObject(
     """
     {
       "traceId": "tr-99812a",
@@ -309,12 +294,12 @@ check(sanitized.str("""request.user["contact.email"]""") == "[REDACTED]")
 
 ---
 
-## 6. Webhook Normalization & Reshaping (`pick` + `shape`)
+## 6. Webhook Normalization & Reshaping (`pick` + `shape(deepCopy = true)`)
 
-**Problem:** A third-party payment webhook delivers a noisy, deeply nested payload. Instead of writing 6 intermediate `@Serializable` classes just to forward a clean internal event to your message bus, extract and reshape it directly.
+**Scenario:** A third-party payment webhook delivers a verbose, deeply nested payload. Instead of maintaining 6 intermediate `@Serializable` DTOs just to publish a clean internal event, extract and reshape it directly with `shape(deepCopy = true)` so nested lists/maps never alias the original webhook.
 
 ```kotlin
-val webhook = parseJsonObject(
+val webhook = Json.parseObject(
     """
     {
       "id": "evt_1092",
@@ -337,13 +322,14 @@ val webhook = parseJsonObject(
     """.trimIndent()
 )
 
-val internalEvent = shape {
+val internalEvent = shape(deepCopy = true) {
     "eventId" to webhook.str("id")
     "kind" to "BILLING_PAID"
     "customer.id" to webhook.str("data.object.customer")
     "customer.email" to webhook.str("data.object.customer_email")
     "payment.cents" to webhook.int("data.object.amount_paid")
     "payment.currency" to webhook.str("data.object.currency")?.uppercase()
+    "payment.coupon" toIfNotNull webhook.str("data.object.discount.coupon.id")
     "plans" to webhook.pick("data.object.lines.data[*].plan.id")
 }
 
@@ -354,12 +340,12 @@ println(internalEvent.toJsonString(pretty = true))
 
 ## 7. Snapshot Testing & Golden-File Assertions
 
-**Problem:** When an integration test fails on a large JSON response, `assertEquals(expected, actual)` dumps two massive strings and forces you to hunt for the difference. Use `diff()` to print only the exact paths that broke.
+**Scenario:** When an integration test fails on a large JSON response, `assertEquals(expected, actual)` dumps two massive strings and forces manual inspection. Use `diff` with `ListDiffMode.LCS` to pinpoint only the paths that changed.
 
 ```kotlin
 fun assertJsonMatches(expectedJson: String, actualJson: String) {
-    val expected = parseJsonObject(expectedJson)
-    val actual = parseJsonObject(actualJson)
+    val expected = Json.parseObject(expectedJson)
+    val actual = Json.parseObject(actualJson)
     val diffs = expected.diff(actual, listMode = ListDiffMode.LCS)
 
     if (diffs.isNotEmpty()) {
@@ -373,12 +359,12 @@ fun assertJsonMatches(expectedJson: String, actualJson: String) {
 
 ---
 
-## 8. Fused Lazy Streaming, Stream-to-Stream Joins & Zero-Copy Serialization (`JsonStream`)
+## 8. High-Throughput Lazy Pipelines, Joins & Zero-Copy Serialization (`objsSeq` + `Sequence`)
 
-**Problem:** A large JSON payload contains thousands of `customers` and `orders`. We want to filter `customers` lazily, join `orders` against that filtered stream, aggregate by customer name, and serialize directly to JSON—without allocating intermediate `List<JMMap>` buffers or deep-copying rows that get filtered out.
+**Scenario:** A large payload contains thousands of `customers` and `orders`. We want to filter `customers` lazily, join `orders` against that filtered `Sequence`, and serialize or short-circuit with `.take(n)`-without allocating intermediate `List` buffers or deep-copying filtered-out rows.
 
 ```kotlin
-val db = parseJsonObject(
+val db = Json.parseObject(
     """
     {
       "customers": [
@@ -397,42 +383,40 @@ val db = parseJsonObject(
     JsonParseOptions(numberMode = NumberMode.EXACT)
 )
 
-// 1. Lazy stream of pro customers (no list allocated)
-val proCustomers = db.stream("customers") {
-    where { it.str("tier") == "pro" }
-}
+// 1. Lazy Sequence of pro customers (zero intermediate list allocated)
+val proCustomers = db.objsSeq("customers")
+    .filter { it.str("tier") == "pro" }
 
-// 2. Join orders against the lazy stream and group — still zero work done until a terminal runs
-val summaryStream = db.stream("orders") {
-    where { it.str("status") == "paid" }
-    innerJoin(proCustomers, { it.int("cid") }, { it.int("id") }, "cust")
-}.groupBy({ it.str("cust.name")!! }) {
-    select {
-        "name" to group.key
-        "count" to group.count
-        "total" to group.sumExact("amount")
+// 2. Lazy zero-copy join (JoinedRowView overlays) - nothing runs until a terminal executes
+val proPaidOrders = db.objsSeq("orders")
+    .filter { it.str("status") == "paid" }
+    .innerJoin(proCustomers, leftPath = "cid", rightPath = "id", asKey = "cust")
+
+// 3. Stream directly to JSON text without allocating a List or deep-copying rows
+println(proPaidOrders.take(2).toJsonString())
+
+// 4. Or aggregate into exact totals per customer
+val summaryJson = proPaidOrders
+    .groupBy { it.str("cust.name")!! }
+    .map { (name, rows) ->
+        shape {
+            "name" to name
+            "count" to rows.size
+            "total" to rows.sumExact("amount")
+        }
     }
-}
-
-// 3. Stream directly to JSON text with zero intermediate List or deepCopy allocations
-println(summaryStream.toJsonString())
+    .toJsonString()
 // -> [{"name":"Ada","count":2,"total":20.00}]
-
-// Or short-circuit on the first 2 matching rows across nested wildcards
-val topPaid = db.stream("orders") {
-    where { it.str("status") == "paid" }
-    limit(2)
-}.toList()
 ```
 
 ---
 
-## 9. Lazy Tree Walking & Short-Circuiting Log Triage (`walk`, `findAllSeq`, `streamAll`)
+## 9. Lazy Tree Walking & Short-Circuiting Log Triage (`walk`, `findAllSeq`, `objsSeq`)
 
-**Problem:** A deeply nested diagnostic dump contains `logs` arrays scattered across dozens of services. We want to locate the first `"error"` entry (and its exact JSON path) and stop walking the tree immediately—without scanning the rest of the document or pre-computing paths for skipped nodes.
+**Scenario:** A deeply nested diagnostic dump contains `logs` arrays scattered across dozens of services. We want to find the first `"error"` entry and its exact JSON path and stop walking immediately without scanning the rest of the tree or allocating paths for skipped nodes.
 
 ```kotlin
-val dump = parseJsonObject(
+val dump = Json.parseObject(
     """
     {
       "services": {
@@ -453,19 +437,27 @@ val dump = parseJsonObject(
     """.trimIndent()
 )
 
-// 1. Lazy DFS walk — `.path` is only formatted for the matched node
+// 1. Lazy DFS walk - `.path` is formatted on demand only for the matched node
 val firstErrNode = dump.walk().firstOrNull { it.key == "level" && it.value == "error" }
 println("First error at: ${firstErrNode?.path}")
 // -> services."auth.v2".logs[1].level
 
-// 2. Fuse recursive key search (`streamAll`) with relational filtering + short-circuiting `limit(1)`
-val firstErrEntry = dump.streamAll("logs") {
-    where { it.str("level") == "error" }
-    limit(1)
-}.firstOrNull()
+// 2. Compose lazy `findAllSeq` with standard Kotlin Sequence operators to short-circuit on match #1
+val firstErrEntry = dump.findAllSeq("logs")
+    .flatMap { (it as? List<*>)?.asSequence() ?: emptySequence() }
+    .filterIsInstance<JMap>()
+    .firstOrNull { it.str("level") == "error" }
 println("First error message: ${firstErrEntry?.str("msg")}")
 // -> token expired
 
-// 3. Lazy sequence of values for a key without building a full List
-val firstMessage = dump.findAllSeq("msg").firstOrNull() // "started"
+// 3. Lazy wildcard projection with `objsSeq` stops before visiting untouched branches
+val org = Json.parseObject(
+    """{"depts":[{"employees":[{"id":1,"lead":false},{"id":2,"lead":true}]},{"employees":[{"id":3,"lead":true},{"id":4,"lead":true}]}]}"""
+)
+val firstTwoLeads = org.objsSeq("depts[*].employees[*]")
+    .filter { it.bool("lead") == true }
+    .take(2)
+    .map { it.int("id") }
+    .toList()
+// -> [2, 3] (employee 4 is never visited)
 ```

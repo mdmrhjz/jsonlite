@@ -260,7 +260,8 @@ private fun parseListExpr(expr: String): ReadStep? = when {
     else -> expr.toIntOrNull()?.let { ReadStep.Index(it) }
 }
 
-private fun isSimpleKey(key: String): Boolean {
+/** Returns `true` if [key] is a non-empty single unquoted path segment needing no lexing or quoting. */
+internal fun isSimpleKey(key: String): Boolean {
     if (key.isEmpty()) return false
     for (ch in key) {
         if (

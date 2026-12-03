@@ -1,5 +1,36 @@
 package jsonlite
 
+// -----------------------------------------------------------------------------
+// Top-level serialization extensions strictly on JMap, List<JMap>, Sequence<JMap>
+// (Use Json.stringify(any) for primitives, root arrays, or untyped Any?)
+// -----------------------------------------------------------------------------
+
+/**
+ * Serializes this JSON object into a JSON string using an iterative, cycle-safe traversal.
+ *
+ * @param pretty When `true`, formats output with newlines and indentation.
+ * @param indent Indentation unit used per nesting level when [pretty] is `true`.
+ * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
+ * or excessive nesting depth is encountered.
+ */
+fun JMap.toJsonString(pretty: Boolean = false, indent: String = "  "): String =
+    serializeJson(this, pretty, indent)
+
+/** Serializes this list of JSON objects into a JSON array string. */
+fun List<JMap>.toJsonString(pretty: Boolean = false, indent: String = "  "): String =
+    serializeJson(this, pretty, indent)
+
+/**
+ * Streams this sequence of JSON objects directly into a JSON array string without allocating
+ * an intermediate list or calling `deepCopy()`.
+ */
+fun Sequence<JMap>.toJsonString(pretty: Boolean = false, indent: String = "  "): String =
+    serializeJson(this, pretty, indent)
+
+// -----------------------------------------------------------------------------
+// Iterative Serializer Engine
+// -----------------------------------------------------------------------------
+
 private sealed interface SerializeFrame {
     val container: Any
 
@@ -15,29 +46,22 @@ private sealed interface SerializeFrame {
         var index: Int = 0
     ) : SerializeFrame
 
-    class StreamFrame(
+    class SequenceFrame(
         override val container: Any,
-        val iterator: Iterator<JMap>,
+        val iterator: Iterator<*>,
         var count: Int = 0
     ) : SerializeFrame
 }
 
 /**
- * Serializes any JSON-compatible value (maps, lists, [JsonStream]s, arrays, primitives,
- * [JsonNumber], or `null`) into a JSON string using an iterative traversal with cycle
- * detection and nesting depth guards.
+ * Internal serialization engine backing [Json.stringify] and `toJsonString()` extensions.
  *
- * - [JsonStream] instances stream elements directly into the output buffer without allocating
- *   an intermediate list or deep-copying rows.
+ * - Streams [Sequence] elements directly into the output buffer without intermediate lists.
+ * - Preserves `-0.0` across JVM, Native, and Kotlin/JS.
+ * - Escapes unpaired UTF-16 surrogates as `\uXXXX` so raw invalid surrogates never leak.
  * - Unknown object types fall back to their [toString] representation as JSON strings.
- * - Unpaired UTF-16 surrogates are escaped as `\uXXXX` so raw invalid surrogates never leak into output.
- *
- * @param pretty When `true`, formats output with newlines and indentation.
- * @param indent Indentation unit used per nesting level when [pretty] is `true`.
- * @throws IllegalArgumentException if a non-finite [Double]/[Float], a circular container reference,
- * or excessive nesting depth is encountered.
  */
-fun Any?.toJsonString(pretty: Boolean = false, indent: String = "  "): String {
+internal fun serializeJson(root: Any?, pretty: Boolean = false, indent: String = "  "): String {
     val sb = StringBuilder()
     val stack = ArrayList<SerializeFrame>()
 
@@ -70,16 +94,6 @@ fun Any?.toJsonString(pretty: Boolean = false, indent: String = "  "): String {
             }
             is Number -> sb.append(value)
             is String -> appendEscapedString(value, sb)
-            is JsonStream -> {
-                checkEnterContainer(value)
-                val iter = value.openSequence(isolate = false).iterator()
-                if (!iter.hasNext()) {
-                    sb.append("[]")
-                } else {
-                    sb.append('[')
-                    stack += SerializeFrame.StreamFrame(value, iter)
-                }
-            }
             is Map<*, *> -> {
                 checkEnterContainer(value)
                 val entries = value.entries.filter { it.key != null }
@@ -88,6 +102,16 @@ fun Any?.toJsonString(pretty: Boolean = false, indent: String = "  "): String {
                 } else {
                     sb.append('{')
                     stack += SerializeFrame.ObjectFrame(value, entries)
+                }
+            }
+            is Sequence<*> -> {
+                checkEnterContainer(value)
+                val iter = value.iterator()
+                if (!iter.hasNext()) {
+                    sb.append("[]")
+                } else {
+                    sb.append('[')
+                    stack += SerializeFrame.SequenceFrame(value, iter)
                 }
             }
             is Iterable<*> -> {
@@ -122,7 +146,7 @@ fun Any?.toJsonString(pretty: Boolean = false, indent: String = "  "): String {
         }
     }
 
-    writeOrPush(this)
+    writeOrPush(root)
 
     while (stack.isNotEmpty()) {
         val depth = stack.size
@@ -167,7 +191,7 @@ fun Any?.toJsonString(pretty: Boolean = false, indent: String = "  "): String {
                     writeOrPush(item)
                 }
             }
-            is SerializeFrame.StreamFrame -> {
+            is SerializeFrame.SequenceFrame -> {
                 if (!frame.iterator.hasNext()) {
                     stack.removeAt(stack.lastIndex)
                     if (pretty) {

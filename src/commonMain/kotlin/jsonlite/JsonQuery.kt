@@ -1,7 +1,7 @@
 package jsonlite
 
 // -----------------------------------------------------------------------------
-// Top-level path & typed accessors on Map and List (use withJson { } for Any?)
+// Top-level path & typed accessors strictly on JMap (use withJson { } for Any?)
 // -----------------------------------------------------------------------------
 
 /**
@@ -16,81 +16,47 @@ package jsonlite
  * - `doc.pick("hosts['192.168.1.1'].port")`
  * - `doc.pick("hosts.192\\.168\\.1\\.1.port")`
  *
- * @param path Path expression to evaluate against this map.
+ * @param path Path expression to evaluate against this JSON object.
  * @return The resolved value, or `null` if any path segment is missing or invalid.
  */
-fun Map<*, *>.pick(path: String): Any? = evalPick(this, path)
+fun JMap.pick(path: String): Any? = evalPick(this, path)
+
+/** Returns the [String] at [path], or `null` if missing or not a string. */
+fun JMap.str(path: String): String? = evalPick(this, path) as? String
 
 /**
- * Safely navigates this JSON array using bracket and dot notation.
- *
- * Examples:
- * - `list.pick("[0].title")`
- * - `list.pick("[-1].name")`
- * - `list.pick("[*].id")`
- * - `list.pick("[0..2].name")`
- *
- * @param path Path expression to evaluate against this list.
- * @return The resolved value, or `null` if any path segment is missing or invalid.
+ * Returns the exact [Int] at [path], or `null` if missing, non-integral, or outside
+ * `Int.MIN_VALUE..Int.MAX_VALUE` (never wraps or saturates).
  */
-fun List<*>.pick(path: String): Any? = evalPick(this, path)
-
-/** Returns the [String] at [path] in this map, or `null` if missing or not a string. */
-fun Map<*, *>.str(path: String): String? = evalPick(this, path) as? String
-
-/** Returns the [String] at [path] in this list, or `null` if missing or not a string. */
-fun List<*>.str(path: String): String? = evalPick(this, path) as? String
+fun JMap.int(path: String): Int? = evalInt(evalPick(this, path))
 
 /**
- * Returns the exact [Int] at [path] in this map, or `null` if missing, non-integral,
- * or outside `Int.MIN_VALUE..Int.MAX_VALUE` (never wraps or saturates).
+ * Returns the exact [Long] at [path], or `null` if missing, non-integral, or outside
+ * `Long.MIN_VALUE..Long.MAX_VALUE` (never wraps or saturates).
  */
-fun Map<*, *>.int(path: String): Int? = evalInt(evalPick(this, path))
+fun JMap.long(path: String): Long? = evalLong(evalPick(this, path))
+
+/** Returns the finite [Double] at [path], or `null` if missing, non-numeric, or non-finite. */
+fun JMap.dbl(path: String): Double? = evalDbl(evalPick(this, path))
+
+/** Returns a lossless [JsonNumber] at [path], or `null` if missing or not a finite number. */
+fun JMap.num(path: String): JsonNumber? = evalNum(evalPick(this, path))
+
+/** Returns the [Boolean] at [path], or `null` if missing or not a boolean. */
+fun JMap.bool(path: String): Boolean? = evalPick(this, path) as? Boolean
+
+/** Returns all JSON object maps in the list at [path], ignoring non-map elements. */
+fun JMap.objs(path: String): List<JMap> = evalObjs(this, path)
 
 /**
- * Returns the exact [Int] at [path] in this list, or `null` if missing, non-integral,
- * or outside `Int.MIN_VALUE..Int.MAX_VALUE` (never wraps or saturates).
+ * Lazily streams JSON object maps at [path] directly into a Kotlin [Sequence] without
+ * allocating intermediate lists. Supports nested wildcards and slices (e.g., `depts[*].employees[*]`)
+ * so standard Kotlin `.filter`, `.map`, and `.take` short-circuit immediately.
  */
-fun List<*>.int(path: String): Int? = evalInt(evalPick(this, path))
-
-/**
- * Returns the exact [Long] at [path] in this map, or `null` if missing, non-integral,
- * or outside `Long.MIN_VALUE..Long.MAX_VALUE` (never wraps or saturates).
- */
-fun Map<*, *>.long(path: String): Long? = evalLong(evalPick(this, path))
-
-/**
- * Returns the exact [Long] at [path] in this list, or `null` if missing, non-integral,
- * or outside `Long.MIN_VALUE..Long.MAX_VALUE` (never wraps or saturates).
- */
-fun List<*>.long(path: String): Long? = evalLong(evalPick(this, path))
-
-/** Returns the finite [Double] at [path] in this map, or `null` if missing, non-numeric, or non-finite. */
-fun Map<*, *>.dbl(path: String): Double? = evalDbl(evalPick(this, path))
-
-/** Returns the finite [Double] at [path] in this list, or `null` if missing, non-numeric, or non-finite. */
-fun List<*>.dbl(path: String): Double? = evalDbl(evalPick(this, path))
-
-/** Returns a lossless [JsonNumber] at [path] in this map, or `null` if missing or not a finite number. */
-fun Map<*, *>.num(path: String): JsonNumber? = evalNum(evalPick(this, path))
-
-/** Returns a lossless [JsonNumber] at [path] in this list, or `null` if missing or not a finite number. */
-fun List<*>.num(path: String): JsonNumber? = evalNum(evalPick(this, path))
-
-/** Returns the [Boolean] at [path] in this map, or `null` if missing or not a boolean. */
-fun Map<*, *>.bool(path: String): Boolean? = evalPick(this, path) as? Boolean
-
-/** Returns the [Boolean] at [path] in this list, or `null` if missing or not a boolean. */
-fun List<*>.bool(path: String): Boolean? = evalPick(this, path) as? Boolean
-
-/** Returns all JSON object maps in the list at [path] within this map, ignoring non-map elements. */
-fun Map<*, *>.objs(path: String): List<JMap> = evalObjs(this, path)
-
-/** Returns all JSON object maps in the list at [path] within this list, ignoring non-map elements. */
-fun List<*>.objs(path: String): List<JMap> = evalObjs(this, path)
+fun JMap.objsSeq(path: String): Sequence<JMap> = evalObjSequence(this, path)
 
 // -----------------------------------------------------------------------------
-// Internal evaluation engines (shared with JsonScope, JsonStream, RelationalScope)
+// Internal evaluation engines (shared with JsonScope & JsonJoin)
 // -----------------------------------------------------------------------------
 
 private const val LONG_MIN_DOUBLE = -9223372036854775808.0 // -2^63 (exact in IEEE 754)
@@ -98,6 +64,8 @@ private const val LONG_MAX_PLUS_ONE_DOUBLE = 9223372036854775808.0 // +2^63 (exa
 
 /** Evaluates a read [path] against [root], returning `null` if invalid or unresolved. */
 internal fun evalPick(root: Any?, path: String): Any? {
+    if (root == null) return null
+    if (isSimpleKey(path)) return (root as? Map<*, *>)?.get(path)
     val steps = parseReadPath(path) ?: return null
     return evalSteps(root, steps, stepIndex = 0)
 }
@@ -164,14 +132,13 @@ private fun sliceList(list: List<*>, rawStart: Int?, rawEnd: Int?): List<Any?> {
 
 /**
  * Lazily streams [JMap] objects located at [path] without allocating intermediate lists.
- *
- * - For direct paths without projections (e.g., `"users"`, `"data.orders"`), resolves the
- *   target list in O(depth) and streams its [JMap] elements directly.
- * - For paths containing projections (e.g., `"users[0..10]"`, `"depts[*].employees[*]"`),
- *   fans out lazily across slices/wildcards so downstream `limit`/`firstOrNull` short-circuits
- *   before visiting untouched branches.
  */
 internal fun evalObjSequence(root: Any?, path: String): Sequence<JMap> {
+    if (root == null) return emptySequence()
+    if (isSimpleKey(path)) {
+        val list = (root as? Map<*, *>)?.get(path) as? List<*> ?: return emptySequence()
+        return list.asSequence().filterIsInstance<JMap>()
+    }
     val steps = parseReadPath(path) ?: return emptySequence()
     val hasProjection = steps.any {
         it is ReadStep.Wildcard || it is ReadStep.Slice || it is ReadStep.MultiIndex
@@ -210,7 +177,6 @@ private fun evalProjectedSequence(
             val list = node as? List<*> ?: return@sequence
             val nextStep = steps.getOrNull(stepIndex + 1)
             if (nextStep != null && nextStep !is ReadStep.Key) {
-                // Chained bracket directly on projected list (e.g. users[*][0])
                 yieldAll(evalProjectedSequence(list, steps, stepIndex + 1))
             } else {
                 for (item in list) {

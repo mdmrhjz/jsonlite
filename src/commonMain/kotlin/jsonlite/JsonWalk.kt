@@ -1,7 +1,8 @@
 package jsonlite
 
 // -----------------------------------------------------------------------------
-// Top-level lazy tree walking & recursive search on Map and List
+// Top-level lazy tree walking & recursive search strictly on JMap
+// (Use withJson { } for root arrays or untyped Any?)
 // -----------------------------------------------------------------------------
 
 /**
@@ -12,49 +13,25 @@ package jsonlite
  *
  * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
  */
-fun Map<*, *>.walk(): Sequence<JsonNode> = evalWalkSequence(this)
+fun JMap.walk(): Sequence<JsonNode> = evalWalkSequence(this)
 
 /**
- * Lazily walks every node in this JSON array tree in iterative pre-order DFS.
- *
- * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
- */
-fun List<*>.walk(): Sequence<JsonNode> = evalWalkSequence(this)
-
-/**
- * Lazily yields all values associated with [key] anywhere in this map in pre-order DFS,
+ * Lazily yields all values associated with [key] anywhere in this JSON object in pre-order DFS,
  * stopping immediately when downstream stops pulling.
  *
  * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
  */
-fun Map<*, *>.findAllSeq(key: String): Sequence<Any?> = evalFindAllSequence(this, key)
+fun JMap.findAllSeq(key: String): Sequence<Any?> = evalFindAllSequence(this, key)
 
 /**
- * Lazily yields all values associated with [key] anywhere in this list in pre-order DFS.
+ * Recursively collects all values associated with [key] anywhere in this JSON object
+ * in pre-order depth-first order.
  *
+ * @param key Exact object key name to search for.
+ * @return All matched values (including explicit `null` values), or an empty list if none are found.
  * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
  */
-fun List<*>.findAllSeq(key: String): Sequence<Any?> = evalFindAllSequence(this, key)
-
-/**
- * Recursively collects all values associated with [key] anywhere in this map
- * in pre-order depth-first order.
- *
- * @param key Exact object key name to search for.
- * @return All matched values (including explicit `null` values), or an empty list if none are found.
- * @throws IllegalArgumentException if a circular reference or the maximum traversal depth is exceeded.
- */
-fun Map<*, *>.findAll(key: String): List<Any?> = evalFindAllSequence(this, key).toList()
-
-/**
- * Recursively collects all values associated with [key] anywhere in this list
- * in pre-order depth-first order.
- *
- * @param key Exact object key name to search for.
- * @return All matched values (including explicit `null` values), or an empty list if none are found.
- * @throws IllegalArgumentException if a circular reference or the maximum traversal depth is exceeded.
- */
-fun List<*>.findAll(key: String): List<Any?> = evalFindAllSequence(this, key).toList()
+fun JMap.findAll(key: String): List<Any?> = evalFindAllSequence(this, key).toList()
 
 // -----------------------------------------------------------------------------
 // Lightweight Node & Immutable Path Chain
@@ -113,7 +90,7 @@ class JsonNode internal constructor(
 }
 
 // -----------------------------------------------------------------------------
-// Unified Iterative Lazy Traversal Engine
+// Iterative Lazy Traversal Engine
 // -----------------------------------------------------------------------------
 
 private sealed interface WalkFrame {
@@ -288,24 +265,6 @@ internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> = sequ
                     stack.removeAt(stack.lastIndex)
                 } else {
                     pushContainer(frame.items[frame.index++])
-                }
-            }
-        }
-    }
-}
-
-/**
- * Lazily yields all [JMap] objects found under [key] anywhere in [root], automatically
- * unpacking lists stored under [key] so [streamAll] can fuse tree search with relational queries.
- */
-@Suppress("UNCHECKED_CAST")
-internal fun evalFindAllObjectsSequence(root: Any?, key: String): Sequence<JMap> = sequence {
-    for (found in evalFindAllSequence(root, key)) {
-        when (found) {
-            is Map<*, *> -> yield(found as JMap)
-            is List<*> -> {
-                for (item in found) {
-                    if (item is Map<*, *>) yield(item as JMap)
                 }
             }
         }

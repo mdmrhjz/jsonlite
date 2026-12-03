@@ -28,25 +28,30 @@ private sealed interface CopyFrame {
 }
 
 /**
- * Returns a deep mutable copy of any JSON-compatible value using an iterative traversal
+ * Returns an isolated deep mutable copy of this JSON object map using an iterative traversal
  * with cycle detection and nesting depth guards.
  *
- * - Maps copy into fresh [LinkedHashMap] instances.
- * - Lists, [JsonStream]s, and other [Iterable]s (such as [Set]s) copy into fresh [ArrayList] instances.
- * - Object arrays (`Array<*>`) and Kotlin primitive arrays (`IntArray`, `DoubleArray`, etc.)
- *   are copied deeply so mutations never alias back into the source.
+ * Maps copy into fresh [LinkedHashMap]s; lists, sets, and sequences copy into fresh [ArrayList]s;
+ * object arrays and primitive arrays are cloned deeply so mutations never alias back.
+ *
+ * For arbitrary `Any?` values, use [Json.copy].
  *
  * @throws IllegalArgumentException if a circular container reference or excessive nesting depth is detected.
  */
-fun Any?.deepCopy(): Any? = deepCopyBounded(this, MAX_TRAVERSAL_DEPTH)
-
-/** Returns a deep mutable copy of this JSON object map. */
 @Suppress("UNCHECKED_CAST")
 fun JMap.deepCopy(): JMMap = deepCopyBounded(this, MAX_TRAVERSAL_DEPTH) as JMMap
 
+/**
+ * Returns an isolated deep mutable copy of this list of JSON objects.
+ *
+ * @throws IllegalArgumentException if a circular container reference or excessive nesting depth is detected.
+ */
+@Suppress("UNCHECKED_CAST")
+fun List<JMap>.deepCopy(): MutableList<JMMap> =
+    deepCopyBounded(this, MAX_TRAVERSAL_DEPTH) as MutableList<JMMap>
+
 internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
     when (root) {
-        is JsonStream -> return root.toList()
         is ByteArray -> return root.copyOf()
         is ShortArray -> return root.copyOf()
         is IntArray -> return root.copyOf()
@@ -55,7 +60,7 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
         is DoubleArray -> return root.copyOf()
         is BooleanArray -> return root.copyOf()
         is CharArray -> return root.copyOf()
-        is Map<*, *>, is Iterable<*>, is Array<*> -> Unit
+        is Map<*, *>, is Iterable<*>, is Sequence<*>, is Array<*> -> Unit
         else -> return root
     }
 
@@ -75,15 +80,6 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
     }
 
     fun prepare(value: Any?): Any? = when (value) {
-        is JsonStream -> {
-            checkEnterContainer(value)
-            val items = value.openSequence(isolate = false).toList()
-            val copy = ArrayList<Any?>(items.size)
-            if (items.isNotEmpty()) {
-                stack += CopyFrame.ListFrame(value, copy, items)
-            }
-            copy
-        }
         is Map<*, *> -> {
             checkEnterContainer(value)
             val copy: JMMap = LinkedHashMap(value.size)
@@ -93,6 +89,15 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
             }
             if (entries.isNotEmpty()) {
                 stack += CopyFrame.MapFrame(value, copy, entries)
+            }
+            copy
+        }
+        is Sequence<*> -> {
+            checkEnterContainer(value)
+            val items = value.toList()
+            val copy = ArrayList<Any?>(items.size)
+            if (items.isNotEmpty()) {
+                stack += CopyFrame.ListFrame(value, copy, items)
             }
             copy
         }
@@ -170,6 +175,10 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
  * @throws IndexOutOfBoundsException if a negative list index underflows below `0`.
  */
 fun JMMap.putAt(path: String, value: Any?) {
+    if (isSimpleKey(path)) {
+        this[path] = value
+        return
+    }
     val steps = parseWritePath(path)
 
     // Phase 1: Dry-run validation (zero mutations until the entire path is verified)
@@ -278,6 +287,10 @@ private fun checkPaddingLimit(padCount: Int) {
  * @throws IllegalArgumentException if [path] is empty or syntactically invalid.
  */
 fun JMMap.removeAt(path: String) {
+    if (isSimpleKey(path)) {
+        remove(path)
+        return
+    }
     when (val target = resolveRemovalTarget(parseWritePath(path))) {
         is RemovalTarget.MapEntry -> target.map.remove(target.key)
         is RemovalTarget.ListItem -> target.list.removeAt(target.index)

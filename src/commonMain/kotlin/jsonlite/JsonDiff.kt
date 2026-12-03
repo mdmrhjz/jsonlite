@@ -492,7 +492,7 @@ fun JMMap.applyDiff(diffs: List<MapDiff>): JMMap {
         for ((diff, steps) in group) {
             if (diff.kind != DiffKind.INSERTED) continue
             val (list, idx) = working.resolveListParent(steps) ?: continue
-            listInsertions.getOrPut(list) { ArrayList() }.add(idx to diff.newValue.deepCopy())
+            listInsertions.getOrPut(list) { ArrayList() }.add(idx to Json.copy(diff.newValue))
         }
 
         listInsertions.forEach { list, entries ->
@@ -505,7 +505,7 @@ fun JMMap.applyDiff(diffs: List<MapDiff>): JMMap {
         // 3. Apply ADDED and CHANGED operations with deep-copied values
         for ((diff, _) in group) {
             if (diff.kind == DiffKind.ADDED || diff.kind == DiffKind.CHANGED) {
-                working.putAt(diff.path, diff.newValue.deepCopy())
+                working.putAt(diff.path, Json.copy(diff.newValue))
             }
         }
     }

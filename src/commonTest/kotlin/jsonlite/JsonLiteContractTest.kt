@@ -1,6 +1,5 @@
 package jsonlite
 
-import kotlin.math.abs
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -14,8 +13,9 @@ import kotlin.test.fail
 /**
  * Reusable contract + regression suite for jsonlite.
  *
- * - Complements JsonLiteTest (readable example tests); this file holds the fuzzers, oracles and policy-gated
- *   suites. Only the public API is used.
+ * - Complements JsonLiteTest (readable example tests) and JsonJoinAndLazyTest (joins, lazy sequences,
+ *   shape, and Json namespace); this file holds the fuzzers, oracles, and policy-gated suites.
+ *   Only the public API is used.
  * - Written against the *intended* behaviour, so it fails on versions that have the known bugs.
  * - Where a behaviour is a legitimate design decision, flip the switch in [ContractPolicy]
  *   (false = accept the legacy behaviour; the affected test is then skipped).
@@ -31,14 +31,11 @@ object ContractPolicy {
     /** putAt must not silently replace an existing scalar/list/map when the path needs another container type. */
     val STRICT_PUTAT_CONFLICTS = true
 
-    /** diff / join / groupBy treat 1, 1L, 1.0 and JsonNumber("1.00") as the same number. */
+    /** diff / join / Json.equals / Json.key treat 1, 1L, 1.0 and JsonNumber("1.00") as the same number. */
     val NUMERIC_EQUALITY_BY_VALUE = true
 
     /** A join alias that collides with an existing field of the left row is an error. */
     val JOIN_ALIAS_COLLISION_THROWS = true
-
-    /** sumInt / sumLong throw on overflow instead of wrapping. */
-    val AGGREGATE_OVERFLOW_THROWS = true
 
     /** STANDARD mode never turns "-0" into 0 or a non-zero decimal underflow into 0.0. */
     val NO_SILENT_NUMBER_LOSS = true
@@ -46,7 +43,7 @@ object ContractPolicy {
     /** A leading UTF-8 BOM (U+FEFF) is ignored by the parser (RFC 8259 allows this). */
     val ACCEPT_UTF8_BOM = true
 
-    /** deepCopy also copies arrays and non-List iterables (Set) instead of sharing them with the source. */
+    /** deepCopy / Json.copy also copies arrays and non-List iterables (Set) instead of sharing them with the source. */
     val DEEPCOPY_COPIES_ARRAYS_AND_SETS = true
 
     /** applyDiff either applies every operation or leaves the document untouched. */
@@ -99,28 +96,28 @@ class JsonLiteContractTest {
 
     @Test
     fun numberClassificationBoundaries() {
-        assertEquals(0, parseJsonAny("0"))
-        assertEquals(Int.MAX_VALUE, parseJsonAny("2147483647"))
-        assertEquals(Int.MAX_VALUE.toLong() + 1, parseJsonAny("2147483648"))
-        assertEquals(Int.MIN_VALUE, parseJsonAny("-2147483648"))
-        assertEquals(Int.MIN_VALUE.toLong() - 1, parseJsonAny("-2147483649"))
-        assertEquals(Long.MAX_VALUE, parseJsonAny("9223372036854775807"))
-        assertEquals(JsonNumber("9223372036854775808"), parseJsonAny("9223372036854775808"))
-        assertEquals(Long.MIN_VALUE, parseJsonAny("-9223372036854775808"))
-        assertEquals(JsonNumber("-9223372036854775809"), parseJsonAny("-9223372036854775809"))
+        assertEquals(0, Json.parseAny("0"))
+        assertEquals(Int.MAX_VALUE, Json.parseAny("2147483647"))
+        assertEquals(Int.MAX_VALUE.toLong() + 1, Json.parseAny("2147483648"))
+        assertEquals(Int.MIN_VALUE, Json.parseAny("-2147483648"))
+        assertEquals(Int.MIN_VALUE.toLong() - 1, Json.parseAny("-2147483649"))
+        assertEquals(Long.MAX_VALUE, Json.parseAny("9223372036854775807"))
+        assertEquals(JsonNumber("9223372036854775808"), Json.parseAny("9223372036854775808"))
+        assertEquals(Long.MIN_VALUE, Json.parseAny("-9223372036854775808"))
+        assertEquals(JsonNumber("-9223372036854775809"), Json.parseAny("-9223372036854775809"))
 
-        assertEquals(100.0, parseJsonAny("1e2"))
-        assertEquals(0.5, parseJsonAny("5E-1"))
-        assertEquals(-1.5, parseJsonAny("-1.5"))
-        assertEquals(JsonNumber("1e2"), parseJsonAny("1e2", exact))
-        assertEquals(JsonNumber("1e999"), parseJsonAny("1e999"))
-        assertEquals(JsonNumber("-1e999"), parseJsonAny("-1e999"))
+        assertEquals(100.0, Json.parseAny("1e2"))
+        assertEquals(0.5, Json.parseAny("5E-1"))
+        assertEquals(-1.5, Json.parseAny("-1.5"))
+        assertEquals(JsonNumber("1e2"), Json.parseAny("1e2", exact))
+        assertEquals(JsonNumber("1e999"), Json.parseAny("1e999"))
+        assertEquals(JsonNumber("-1e999"), Json.parseAny("-1e999"))
     }
 
     @Test
     fun negativeZeroAndUnderflowAreNotSilentlyLost() {
         if (!ContractPolicy.NO_SILENT_NUMBER_LOSS) return
-        val negZero = parseJsonAny("-0").toJsonString()
+        val negZero = Json.stringify(parseJsonAny("-0"))
         assertTrue(negZero == "-0" || negZero == "-0.0", "-0 must keep its sign when re-serialized, got $negZero")
 
         for (token in listOf("1e-999", "-1e-999", "123e-999", "0.000001e-400")) {
@@ -145,8 +142,8 @@ class JsonLiteContractTest {
         )
         for (s in valid) {
             val v = parseJsonAny(s, exact)
-            val t = v.toJsonString()
-            assertEquals(t, parseJsonAny(t, exact).toJsonString(), "not idempotent for '$s'")
+            val t = Json.stringify(v)
+            assertEquals(t, Json.stringify(parseJsonAny(t, exact)), "not idempotent for '$s'")
         }
     }
 
@@ -219,7 +216,7 @@ class JsonLiteContractTest {
         assertEquals(100_000, parseJsonObject(bigObject).size)
 
         val longStr = "x".repeat(2_000_000)
-        assertEquals(longStr, parseJsonAny(longStr.toJsonString()))
+        assertEquals(longStr, parseJsonAny(Json.stringify(longStr)))
     }
 
     // ---- random JSON generators --------------------------------------------
@@ -277,13 +274,13 @@ class JsonLiteContractTest {
     fun parserFuzzOnlyEverThrowsJsonParseException() {
         val r = rng(1)
         repeat(4000) {
-            val base = randomJson(r, 3).toJsonString(pretty = r.nextBoolean())
+            val base = Json.stringify(randomJson(r, 3), pretty = r.nextBoolean())
             var m = base
             repeat(r.nextInt(1, 4)) { m = mutateText(m, r) }
             try {
                 val v = parseJsonAny(m, exact)
-                val t = v.toJsonString()
-                assertEquals(t, parseJsonAny(t, exact).toJsonString(), "accepted mutant is not stable: ${m.take(80)}")
+                val t = Json.stringify(v)
+                assertEquals(t, Json.stringify(parseJsonAny(t, exact)), "accepted mutant is not stable: ${m.take(80)}")
             } catch (e: JsonParseException) {
                 assertTrue(e.position in 0..m.length, "bad position ${e.position} for ${m.take(80)}")
             }
@@ -295,15 +292,15 @@ class JsonLiteContractTest {
         val r = rng(2)
         repeat(1500) {
             val v = randomJson(r, 4)
-            val s1 = v.toJsonString()
-            assertEquals(s1, parseJsonAny(s1, exact).toJsonString(), "compact EXACT round trip")
+            val s1 = Json.stringify(v)
+            assertEquals(s1, Json.stringify(parseJsonAny(s1, exact)), "compact EXACT round trip")
             assertEquals(
                 s1,
-                parseJsonAny(v.toJsonString(pretty = true, indent = "\t"), exact).toJsonString(),
+                Json.stringify(parseJsonAny(Json.stringify(v, pretty = true, indent = "\t"), exact)),
                 "pretty EXACT round trip"
             )
-            val std = parseJsonAny(s1).toJsonString()
-            assertEquals(std, parseJsonAny(std).toJsonString(), "STANDARD mode must be stable after one pass")
+            val std = Json.stringify(parseJsonAny(s1))
+            assertEquals(std, Json.stringify(parseJsonAny(std)), "STANDARD mode must be stable after one pass")
         }
     }
 
@@ -313,14 +310,16 @@ class JsonLiteContractTest {
 
     @Test
     fun serializerShapesAndNumbers() {
-        assertEquals("""{"1":"a"}""", mapOf(1 to "a").toJsonString())
-        assertEquals("[1,2]", setOf(1, 2).toJsonString())
+        assertEquals("""{"1":"a"}""", Json.stringify(mapOf(1 to "a")))
+        assertEquals("[1,2]", Json.stringify(setOf(1, 2)))
         assertEquals("{}", emptyMap<String, Any?>().toJsonString())
-        assertEquals("[]", emptyList<Any?>().toJsonString())
-        assertEquals("\"X\"", object { override fun toString() = "X" }.toJsonString())
-        assertEquals("-9223372036854775808", Long.MIN_VALUE.toJsonString())
-        assertEquals(1.1f.toString(), 1.1f.toJsonString())
-        assertEquals(1.1f, (parseJsonAny(1.1f.toJsonString()) as Number).toFloat())
+        assertEquals("[]", Json.stringify(emptyList<Any?>()))
+        assertEquals("[]", emptyList<JMap>().toJsonString())
+        assertEquals("[]", emptySequence<JMap>().toJsonString())
+        assertEquals("\"X\"", Json.stringify(object { override fun toString() = "X" }))
+        assertEquals("-9223372036854775808", Json.stringify(Long.MIN_VALUE))
+        assertEquals(1.1f.toString(), Json.stringify(1.1f))
+        assertEquals(1.1f, (parseJsonAny(Json.stringify(1.1f)) as Number).toFloat())
 
         val doc = linkedMapOf<String, Any?>(
             "a" to listOf(1, 2), "b" to emptyMap<String, Any?>(), "c" to emptyList<Any?>()
@@ -331,20 +330,20 @@ class JsonLiteContractTest {
         )
 
         for (d in listOf(0.1, 1e21, 1e-7, Double.MAX_VALUE, Double.MIN_VALUE, 123456.789)) {
-            assertEquals(d, parseJsonAny(d.toJsonString()), "Double $d must round-trip bit-exactly")
+            assertEquals(d, parseJsonAny(Json.stringify(d)), "Double $d must round-trip bit-exactly")
         }
     }
 
     @Test
     fun everyControlCharacterAndSpecialCharacterRoundTrips() {
         for (c in 0..0x1f) {
-            val s = c.toChar().toString()
-            val json = s.toJsonString()
+            val s = Char(c).toString()
+            val json = Json.stringify(s)
             assertTrue(json.all { it.code >= 0x20 }, "raw control char 0x${c.toString(16)} leaked into output")
             assertEquals(s, parseJsonAny(json), "control char 0x${c.toString(16)}")
         }
         for (s in listOf("\"", "\\", "/", "\u007f", "\u2028", "\u2029", "\uD83D\uDE00", "é", "漢")) {
-            assertEquals(s, parseJsonAny(s.toJsonString()))
+            assertEquals(s, parseJsonAny(Json.stringify(s)))
         }
     }
 
@@ -358,7 +357,7 @@ class JsonLiteContractTest {
     fun loneSurrogatesNeverProduceRawInvalidOutput() {
         for (lone in loneSurrogateSamples()) {
             val out = try {
-                lone.toJsonString()
+                Json.stringify(lone)
             } catch (e: Exception) {
                 continue // rejecting is acceptable
             }
@@ -385,7 +384,7 @@ class JsonLiteContractTest {
 
         val l = ArrayList<Any?>()
         l.add(l)
-        expectException("serialize cyclic list") { l.toJsonString() }
+        expectException("serialize cyclic list") { Json.stringify(l) }
         expectException("deepCopy cyclic list") { mapOf("l" to l).deepCopy() }
     }
 
@@ -395,8 +394,8 @@ class JsonLiteContractTest {
         var deep: Any? = 1
         repeat(100_000) { deep = arrayListOf(deep) }
         val d = deep
-        neverErrors("serialize 100k-deep structure") { d.toJsonString() }
-        neverErrors("deepCopy 100k-deep structure") { d.deepCopy() }
+        neverErrors("serialize 100k-deep structure") { Json.stringify(d) }
+        neverErrors("deepCopy 100k-deep structure") { Json.copy(d) }
     }
 
     // =========================================================================
@@ -552,7 +551,7 @@ class JsonLiteContractTest {
     }
 
     // =========================================================================
-    // 4. TYPED ACCESSORS, PATHS, FIND
+    // 4. TYPED ACCESSORS, PATHS, WALK & FIND
     // =========================================================================
 
     @Test
@@ -583,8 +582,11 @@ class JsonLiteContractTest {
     }
 
     @Test
-    fun pathReadSemantics() {
-        val doc = parseJsonObject("""{"a":[10,20,30,40],"m":[[1,2],[3,4]],"n":null,"e":[],"o":{"k":"v"}}""")
+    fun pathReadSemanticsAndFastPathParity() {
+        val doc = parseJsonObject("""{"a":[10,20,30,40],"m":[[1,2],[3,4]],"n":null,"e":[],"o":{"k":"v"},"simple":42}""")
+        assertEquals(42, doc.pick("simple"))
+        assertEquals(42, doc.int("simple"))
+        assertNull(doc.pick("missingSimple"))
         assertEquals(40, doc.pick("a[-1]"))
         assertEquals(10, doc.pick("a[-4]"))
         assertNull(doc.pick("a[-5]"))
@@ -621,12 +623,20 @@ class JsonLiteContractTest {
     }
 
     @Test
-    fun findAllSemantics() {
+    fun findAllAndWalkSemantics() {
         val d = parseJsonObject("""{"a":{"a":1},"l":[{"a":2},[{"a":3}]],"x":null}""")
         assertEquals(listOf<Any?>(mapOf("a" to 1), 1, 2, 3), d.findAll("a"))
+        assertEquals(listOf<Any?>(mapOf("a" to 1), 1, 2, 3), d.findAllSeq("a").toList())
         assertEquals(listOf<Any?>(null), d.findAll("x"))
         assertEquals(emptyList<Any?>(), d.findAll("zzz"))
         assertEquals(emptyList<Any?>(), withJson { (5 as Any?).findAll("a") })
+
+        val nodes = d.walk().toList()
+        assertEquals(0, nodes.first().depth)
+        assertEquals("", nodes.first().path)
+        val leaf3 = nodes.first { it.value == 3 }
+        assertEquals("l[1][0].a", leaf3.path)
+        assertEquals(3, d.pick(leaf3.path))
     }
 
     @Test
@@ -641,7 +651,7 @@ class JsonLiteContractTest {
         repeat(600) {
             val k1 = key()
             val k2 = key()
-            val ctx = "k1=${k1.toJsonString()} k2=${k2.toJsonString()}"
+            val ctx = "k1=${Json.stringify(k1)} k2=${Json.stringify(k2)}"
             val before = linkedMapOf<String, Any?>(k1 to arrayListOf<Any?>(LinkedHashMap<String, Any?>()))
             val after = linkedMapOf<String, Any?>(k1 to arrayListOf<Any?>(linkedMapOf<String, Any?>(k2 to 1)))
 
@@ -727,6 +737,7 @@ class JsonLiteContractTest {
     fun removeAtEdgeCases() {
         val doc = parseJsonObject("""{"a":[1,2,3],"n":null,"o":{"k":1},"l":[{"x":1},{"x":2}]}""")
         doc.removeAt("missing.deep.path")
+        doc.removeAt("missingSimple")
         doc.removeAt("a[99]")
         doc.removeAt("o.k.z")
         doc.removeAt("a.b")
@@ -752,7 +763,7 @@ class JsonLiteContractTest {
         (c.pick("l[0]") as MutableList<Any?>).add(99)
         assertEquals(parseJsonObject("""{"m":{"k":[1,{"z":1}]},"l":[[1],[2]],"n":null}"""), src)
 
-        val fromImmutable = mapOf("a" to listOf(1)).deepCopy()
+        val fromImmutable = mapOf<String, Any?>("a" to listOf(1)).deepCopy()
         (fromImmutable["a"] as MutableList<Any?>).add(2)
         assertEquals(listOf(1, 2), fromImmutable["a"])
 
@@ -760,8 +771,16 @@ class JsonLiteContractTest {
             "a.b" to 1
             "a.c[1]" to 2
             "a.b" to 3
+            "skip" toIfNotNull null
+            "keep" toIfNotNull 9
         }
-        assertEquals(parseJsonObject("""{"a":{"b":3,"c":[null,2]}}"""), s)
+        assertEquals(parseJsonObject("""{"a":{"b":3,"c":[null,2]},"keep":9}"""), s)
+
+        val isolated = shape(deepCopy = true) {
+            "m" to src["m"]
+        }
+        (isolated.pick("m.k") as MutableList<Any?>).add(777)
+        assertEquals(listOf(1, mapOf("z" to 1)), src.pick("m.k"))
     }
 
     @Test
@@ -1008,8 +1027,9 @@ class JsonLiteContractTest {
         fun same(a: Any?, b: Any?) {
             val x = linkedMapOf<String, Any?>("a" to a, "l" to listOf(a))
             val y = linkedMapOf<String, Any?>("a" to b, "l" to listOf(b))
-            assertTrue(x.diff(y).isEmpty(), "INDEX: ${a} vs ${b}")
-            assertTrue(x.diff(y, ListDiffMode.LCS).isEmpty(), "LCS: ${a} vs ${b}")
+            assertTrue(x.diff(y).isEmpty(), "INDEX: $a vs $b")
+            assertTrue(x.diff(y, ListDiffMode.LCS).isEmpty(), "LCS: $a vs $b")
+            assertTrue(Json.equals(x, y), "Json.equals: $a vs $b")
         }
         same(1, 1L)
         same(1, 1.0)
@@ -1041,7 +1061,7 @@ class JsonLiteContractTest {
     }
 
     // =========================================================================
-    // 7. QUERY: filters, ordering, paging, projection
+    // 7. FLUENT JOINS (Iterable<JMap> & lazy Sequence<JMap>) & EXACT SUMS
     // =========================================================================
 
     private fun company(): JMMap = parseJsonObject(
@@ -1073,137 +1093,36 @@ class JsonLiteContractTest {
     )
 
     @Test
-    fun queryFiltersAndBooleanComposition() {
-        val doc = company()
-        assertEquals(listOf(1, 2, 3, 4, 5, 6), ids(doc.query("users") {}))
-
-        assertEquals(listOf(2), ids(doc.query("users") {
-            where { it.str("dept") == "eng" }
-            where { (it.int("age") ?: 0) > 40 }
-        }))
-        assertEquals(listOf(3, 4, 5), ids(doc.query("users") {
-            anyOf {
-                where { it.str("dept") == "ops" }
-                where { (it.int("age") ?: 0) > 50 }
-            }
-        }))
-        assertEquals(listOf(1, 5, 6), ids(doc.query("users") {
-            anyOf {
-                allOf {
-                    where { it.str("dept") == "eng" }
-                    where { it.int("age") == 36 }
-                }
-                where { it.int("id") == 5 }
-            }
-        }))
-        assertEquals(emptyList(), ids(doc.query("users") { anyOf { } ; where { false } }))
-    }
-
-    @Test
-    fun queryOrderingIsNullsLastStableAndChainable() {
-        val doc = company()
-        assertEquals(listOf(3, 1, 6, 2, 5, 4), ids(doc.query("users") { orderBy { it.int("age") } }))
-        assertEquals(listOf(5, 2, 1, 6, 3, 4), ids(doc.query("users") { orderByDesc { it.int("age") } }))
-        assertEquals(listOf(2, 1, 6, 3, 4, 5), ids(doc.query("users") {
-            orderBy { it.str("dept") }
-            orderByDesc { it.int("age") }
-        }))
-    }
-
-    @Test
-    fun queryDistinctOffsetLimit() {
-        val doc = company()
-        assertEquals(listOf(3, 1, 2, 5, 4), ids(doc.query("users") {
-            orderBy { it.int("age") }
-            distinctBy { it.int("age") }
-        }))
-        assertEquals(listOf(3, 4), ids(doc.query("users") { offset(2); limit(2) }))
-        assertEquals(listOf(5, 4), ids(doc.query("users") { orderByDesc { it.int("id") }; offset(1); limit(2) }))
-        assertEquals(emptyList(), ids(doc.query("users") { offset(10) }))
-        assertEquals(emptyList(), ids(doc.query("users") { limit(0) }))
-        assertFailsWith<IllegalArgumentException> { doc.query("users") { offset(-1) } }
-        assertFailsWith<IllegalArgumentException> { doc.query("users") { limit(-1) } }
-    }
-
-    @Test
-    fun queryProjectionAndIsolation() {
-        val doc = company()
-        val rows = doc.query("users") {
-            where { it.int("id") == 1 }
-            select {
-                "who" alias "name"
-                "meta.dept" alias "dept"
-                "n" to 1
-                "x" toIfNotNull null
-                "y" toIfNotNull 2
-            }
-        }
-        assertEquals(1, rows.size)
-        assertEquals(parseJsonObject("""{"who":"Ada","meta":{"dept":"eng"},"n":1,"y":2}"""), rows[0])
-
-        val src = parseJsonObject("""{"rows":[{"id":1,"tags":["a"],"o":{"k":1}}]}""")
-        val plainRows = src.query("rows") {}
-        (plainRows[0]["tags"] as MutableList<Any?>).add("z")
-        val tagRows = src.query("rows") { select { "copy" alias "tags" } }
-        (tagRows[0]["copy"] as MutableList<Any?>).add("z")
-        val objRows = src.query("rows") { select { "copy" alias "o" } }
-        (objRows[0]["copy"] as MutableMap<String, Any?>)["k"] = 2
-        assertEquals(parseJsonObject("""{"rows":[{"id":1,"tags":["a"],"o":{"k":1}}]}"""), src)
-    }
-
-    @Test
-    fun queryEdgeInputs() {
-        val doc = company()
-        assertEquals(emptyList(), doc.query("nope") {})
-        assertEquals(emptyList(), doc.query("users[0]") {})
-        assertEquals(1, parseJsonObject("""{"r":[1,{"a":1},"x",null,[2]]}""").query("r") {}.size)
-
-        val rootList = parseJsonAny("""[{"a":2},{"a":1},3]""") as List<*>
-        assertEquals(listOf(1, 2), rootList.query { orderBy { it.int("a") } }.map { it.int("a") })
-    }
-
-    // =========================================================================
-    // 8. JOINS
-    // =========================================================================
-
-    @Test
     fun innerAndLeftJoinSemantics() {
         val doc = company()
 
-        val inner = doc.query("users") {
-            innerJoin(doc, "orders", { it["id"] }, { it["userId"] }, "order")
-        }
+        val inner = doc.objs("users").innerJoin(doc.objs("orders"), "id", "userId", "order")
         assertEquals(listOf(1 to 100, 1 to 101, 2 to 102), inner.map { it.int("id") to it.int("order.id") })
 
-        val bosses = doc.query("users") {
-            leftJoin(doc, "users", { it["manager"] }, { it["id"] }, "boss")
-        }
+        val bosses = doc.objs("users").leftJoin(doc.objs("users"), "manager", "id", "boss")
         assertEquals(listOf(null, "Ada", "Ada", "Linus", "Grace", null), bosses.map { it.str("boss.name") })
         assertTrue(bosses.all { it.containsKey("boss") })
 
-        val fanOut = doc.query("users") {
-            innerJoin(doc, "profiles", { it["id"] }, { it["userId"] }, "p")
-        }
+        val fanOut = doc.objs("users").innerJoin(doc.objs("profiles"), { it["id"] }, { it["userId"] }, "p")
         assertEquals(listOf(1 to "first", 3 to "third", 3 to "third-b"), fanOut.map { it.int("id") to it.str("p.bio") })
 
-        val noProfile = doc.query("users") {
-            leftJoin(doc, "profiles", { it["id"] }, { it["userId"] }, "profile")
-            where { it.pick("profile") == null }
-        }
+        val noProfile = doc.objs("users")
+            .leftJoin(doc.objs("profiles"), "id", "userId", "profile")
+            .filter { it["profile"] == null }
         assertEquals(listOf(2, 4, 5, 6), ids(noProfile))
 
         assertFailsWith<IllegalArgumentException> {
-            doc.query("users") { innerJoin(doc, "orders", { it["id"] }, { it["userId"] }, "") }
+            doc.objs("users").innerJoin(doc.objs("orders"), "id", "userId", "")
         }
     }
 
     @Test
-    fun chainedJoinsMultiplyRowsLikeSql() {
+    fun chainedLazyJoinsMultiplyRowsLikeSql() {
         val doc = company()
-        val rows = doc.query("users") {
-            leftJoin(doc, "profiles", { it["id"] }, { it["userId"] }, "p")
-            leftJoin(doc, "orders", { it["id"] }, { it["userId"] }, "o")
-        }
+        val rows = doc.objsSeq("users")
+            .leftJoin(doc.objsSeq("profiles"), "id", "userId", "p")
+            .leftJoin(doc.objsSeq("orders"), "id", "userId", "o")
+            .toList()
         assertEquals(8, rows.size)
         assertEquals(listOf(1, 1, 2, 3, 3, 4, 5, 6), ids(rows))
     }
@@ -1212,8 +1131,8 @@ class JsonLiteContractTest {
     fun nullJoinKeysNeverMatch() {
         val l = listOf<JMap>(mapOf("k" to null, "n" to 1))
         val r = listOf<JMap>(mapOf("k" to null, "m" to 2))
-        assertEquals(0, l.query { innerJoin(r, { it["k"] }, { it["k"] }, "r") }.size)
-        val left = l.query { leftJoin(r, { it["k"] }, { it["k"] }, "r") }
+        assertEquals(0, l.innerJoin(r, "k", "k", "r").size)
+        val left = l.leftJoin(r, "k", "k", "r")
         assertEquals(1, left.size)
         assertNull(left[0]["r"])
     }
@@ -1225,26 +1144,36 @@ class JsonLiteContractTest {
             mapOf("k" to 1), mapOf("k" to 1L), mapOf("k" to 1.0), mapOf("k" to JsonNumber("1.00"))
         )
         val rights = listOf<JMap>(mapOf("k" to 1))
-        assertEquals(4, lefts.query { innerJoin(rights, { it["k"] }, { it["k"] }, "r") }.size)
+        assertEquals(4, lefts.innerJoin(rights, "k", "k", "r").size)
     }
 
     @Test
-    fun joinAliasCollisionIsAnError() {
+    fun joinAliasCollisionRules() {
         if (!ContractPolicy.JOIN_ALIAS_COLLISION_THROWS) return
-        val l = listOf<JMap>(mapOf("id" to 1, "r" to "keep"))
-        val r = listOf<JMap>(mapOf("id" to 1))
-        expectException("join alias 'r' collides with existing field") {
-            l.query { innerJoin(r, { it["id"] }, { it["id"] }, "r") }
+        val rights = listOf<JMap>(mapOf("id" to 1, "r" to "a right-side field is fine"))
+
+        val users = listOf<JMap>(mapOf("id" to 1), mapOf("id" to 2, "r" to null))
+        expectException("collision on one of two rows") {
+            users.leftJoin(rights, "id", "id", "r")
+        }
+
+        val ok = listOf<JMap>(mapOf("id" to 1)).innerJoin(rights, "id", "id", "r")
+        assertEquals(1, ok.size)
+        assertEquals("a right-side field is fine", ok[0].str("r.r"))
+
+        expectException("second join reuses the alias of the first") {
+            listOf<JMap>(mapOf("id" to 1)).asSequence()
+                .leftJoin(rights, "id", "id", "j")
+                .leftJoin(rights, "id", "id", "j")
+                .toList()
         }
     }
 
     @Test
-    fun joinsDoNotMutateOrAliasTheSource() {
+    fun eagerJoinsDoNotMutateOrAliasTheSource() {
         val doc = company()
         val before = doc.toJsonString()
-        val rows = doc.query("users") {
-            innerJoin(doc, "orders", { it["id"] }, { it["userId"] }, "order")
-        }
+        val rows = doc.objs("users").innerJoin(doc.objs("orders"), "id", "userId", "order")
         assertEquals(before, doc.toJsonString())
         assertNull(doc.pick("users[0].order"))
 
@@ -1253,164 +1182,28 @@ class JsonLiteContractTest {
         assertEquals(JsonNumber("20.20"), rows[1].num("order.amount"), "rows sharing a right row must not share state")
     }
 
-    // =========================================================================
-    // 9. GROUP BY / AGGREGATES
-    // =========================================================================
-
     @Test
-    fun groupByDefaultShapeAndOrder() {
+    fun exactSumsAreLosslessAndNullSafe() {
         val doc = company()
-        val g = doc.groupBy("users", { it.str("dept") }) {}
-        assertEquals(listOf("eng", "ops", null), g.map { it["key"] })
-        assertTrue(g[2].containsKey("key"))
-        assertEquals(listOf(3, 2, 1), g.map { it.int("count") })
-        assertEquals(listOf(1, 2, 6), g[0].pick("items[*].id"))
+        val totalPayroll = doc.objs("users").sumExact("salary")
+        assertTrue(totalPayroll.numericallyEquals(JsonNumber("695001.6")), "got ${totalPayroll.raw}")
 
-        (g[0].pick("items[0]") as MutableMap<String, Any?>)["name"] = "tampered"
-        assertEquals("Ada", doc.str("users[0].name"), "group items must be deep copies")
+        val orderTotalSeq = doc.objsSeq("orders").sumExactOf { it.num("amount") }
+        assertTrue(orderTotalSeq.numericallyEquals(JsonNumber("42.6")), "got ${orderTotalSeq.raw}")
 
-        assertEquals(emptyList(), doc.groupBy("nope", { it.str("x") }) {})
-        assertEquals(1, doc.objs("users").groupQuery({ it.str("dept") }) { having { it.count > 2 } }.size)
-    }
+        val tenths = List<JMap>(10) { mapOf("v" to 0.1) }
+        assertTrue(tenths.sumExact("v").numericallyEquals(JsonNumber("1")))
+        assertTrue(emptyList<JMap>().sumExact("v").numericallyEquals(JsonNumber.ZERO))
+        assertTrue(emptySequence<JsonNumber>().sum().numericallyEquals(JsonNumber.ZERO))
 
-    @Test
-    fun groupAggregatesAreNullAwareAndExact() {
-        val doc = company()
-        val g = doc.groupBy("users", { it.str("dept") }) {
-            select {
-                "dept" to group.key
-                "n" to group.count
-                "ageSum" to group.sumInt { it.int("age") }
-                "ageAvg" to group.avgOf { it.int("age") }
-                "oldest" to group.maxOf { it.int("age") }
-                "youngest" to group.minOf { it.int("age") }
-                "names" to group.collect { it.str("name") }
-                "payroll" to group.sumExact("salary")
-            }
-        }
-        assertEquals(3, g.size)
-
-        fun verify(row: JMap, dept: String?, n: Int, sum: Int, avg: Double, max: Int, min: Int, names: List<String>, payroll: String) {
-            assertEquals(dept, row["dept"])
-            assertEquals(n, row["n"])
-            assertEquals(sum, row["ageSum"])
-            assertEquals(avg, row["ageAvg"])
-            assertEquals(max, row["oldest"])
-            assertEquals(min, row["youngest"])
-            assertEquals(names, row["names"])
-            val total = row["payroll"] as JsonNumber
-            assertTrue(total.numericallyEquals(JsonNumber(payroll)), "payroll ${total.raw} != $payroll")
-        }
-        verify(g[0], "eng", 3, 117, 39.0, 45, 36, listOf("Ada", "Grace", "Barbara"), "380001.5")
-        verify(g[1], "ops", 2, 29, 29.0, 29, 29, listOf("Linus", "Ken"), "185000.1")
-        verify(g[2], null, 1, 51, 51.0, 51, 51, listOf("Dennis"), "130000")
-    }
-
-    @Test
-    fun groupHavingOrderingAndPaging() {
-        val doc = company()
-        fun depts(rows: List<JMap>) = rows.map { it["d"] }
-
-        assertEquals(listOf<Any?>("eng", "ops"), depts(doc.groupBy("users", { it.str("dept") }) {
-            having { it.count >= 2 }
-            orderByDesc { it.count }
-            select { "d" to group.key }
-        }))
-        assertEquals(listOf<Any?>("ops", null), depts(doc.groupBy("users", { it.str("dept") }) {
-            orderBy { it.key }
-            offset(1)
-            limit(2)
-            select { "d" to group.key }
-        }))
-        assertEquals(listOf<Any?>("eng"), depts(doc.groupBy("users", { it.str("dept") }) {
-            having { grp -> grp.sumInt { it.int("age") } > 100 }
-            select { "d" to group.key }
-        }))
-        assertEquals(listOf<Any?>("eng"), depts(doc.groupBy("users", { it.str("dept") }) {
-            having { it.count >= 2 }
-            having { it.key == "eng" }
-            select { "d" to group.key }
-        }))
-        assertFailsWith<IllegalArgumentException> { doc.groupBy("users", { it.str("dept") }) { limit(-1) } }
-    }
-
-    @Test
-    fun groupWithJoinFilterDistinctAndCompositeKeys() {
-        val doc = company()
-
-        val perUser = doc.groupBy("users", { it.int("id") }) {
-            innerJoin(doc, "orders", { it["id"] }, { it["userId"] }, "o")
-            select {
-                "uid" to group.key
-                "n" to group.count
-                "total" to group.sumExact { it.num("o.amount") }
-            }
-        }
-        assertEquals(listOf<Any?>(1, 2), perUser.map { it["uid"] })
-        assertEquals(listOf<Any?>(2, 1), perUser.map { it["n"] })
-        assertEquals("30.3", plain((perUser[0]["total"] as JsonNumber).raw), "10.10 + 20.20 must be exact")
-        assertEquals("0.3", plain((perUser[1]["total"] as JsonNumber).raw))
-
-        val distinctGroups = doc.groupBy("users", { it.str("dept") }) {
-            distinctBy { it.int("age") }
-            select { "d" to group.key; "n" to group.count }
-        }
-        assertEquals(listOf<Any?>(2, 2, 1), distinctGroups.map { it["n"] })
-
-        val composite = doc.groupBy("users", { listOf(it.str("dept"), it.int("age")) }) {}
-        assertEquals(
-            listOf<Any?>(
-                listOf("eng", 36), listOf("eng", 45), listOf("ops", 29), listOf("ops", null), listOf(null, 51)
-            ),
-            composite.map { it["key"] }
-        )
-        assertEquals(listOf<Any?>(2, 1, 1, 1, 1), composite.map { it["count"] })
-
-        val filtered = doc.groupBy("users", { it.str("dept") }) {
-            where { it.str("dept") == "eng" }
-            select { "n" to group.count }
-        }
-        assertEquals(listOf<Any?>(3), filtered.map { it["n"] })
-    }
-
-    @Test
-    fun groupKeysMatchNumbersByValue() {
-        if (!ContractPolicy.NUMERIC_EQUALITY_BY_VALUE) return
-        val rows = listOf<JMap>(
-            mapOf("g" to 1), mapOf("g" to 1L), mapOf("g" to 1.0), mapOf("g" to JsonNumber("1.00"))
-        )
-        val grouped = rows.groupQuery({ it["g"] }) {}
-        assertEquals(1, grouped.size, "1, 1L, 1.0 and 1.00 are one group")
-        assertEquals(4, grouped[0].int("count"))
-    }
-
-    @Test
-    fun aggregatesOverflowAndPrecision() {
-        if (ContractPolicy.AGGREGATE_OVERFLOW_THROWS) {
-            val ints = QueryGroup("k", listOf<JMap>(mapOf("v" to Int.MAX_VALUE), mapOf("v" to 1)))
-            expectException("sumInt overflow") { ints.sumInt { it["v"] as? Int } }
-            val longs = QueryGroup("k", listOf<JMap>(mapOf("v" to Long.MAX_VALUE), mapOf("v" to 1L)))
-            expectException("sumLong overflow") { longs.sumLong { it["v"] as? Long } }
-        }
-
-        val tenths = QueryGroup("k", List<JMap>(10) { mapOf("v" to 0.1) })
-        assertTrue(abs(tenths.sumDouble { it.dbl("v") } - 1.0) < 1e-9)
-        assertTrue(tenths.sumExact { it.num("v") }.numericallyEquals(JsonNumber("1")), "ten times 0.1 must be exactly 1")
-
-        val empty = QueryGroup("k", emptyList<JMap>())
-        assertEquals(0, empty.count)
-        assertEquals(0, empty.sumInt { it.int("a") })
-        assertEquals(0L, empty.sumLong { it.long("a") })
-        assertEquals(0.0, empty.sumDouble { it.dbl("a") })
-        assertTrue(empty.sumExact { it.num("a") }.numericallyEquals(JsonNumber.ZERO))
-        assertNull(empty.avgOf { it.int("a") })
-        assertNull(empty.minOf { it.int("a") })
-        assertNull(empty.maxOf { it.int("a") })
-        assertEquals(emptyList(), empty.collect { it.str("a") })
+        val mixed = listOf<JMap>(
+            mapOf("v" to 1), mapOf("v" to 0.5), mapOf("v" to JsonNumber("0.25")), mapOf("v" to null)
+        ).sumExact("v")
+        assertTrue(mixed.numericallyEquals(JsonNumber("1.75")), "got ${mixed.raw}")
     }
 
     // =========================================================================
-    // 10. KMP PORTABILITY
+    // 8. KMP PORTABILITY
     // =========================================================================
 
     @Test
@@ -1420,18 +1213,18 @@ class JsonLiteContractTest {
             Double.MAX_VALUE, -Double.MAX_VALUE, Double.MIN_VALUE
         )
         for (d in doubles) {
-            val s = d.toJsonString()
+            val s = Json.stringify(d)
             JsonNumber(s) // throws if the text is not RFC 8259 number grammar on this platform
             val back = (parseJsonAny(s) as Number).toDouble()
             assertEquals(d, back, "Double $d serialized as $s")
         }
         for (f in listOf(0.1f, 1.5f, -16777216f, 3.4028235E38f, 1.17549435E-38f)) {
-            val s = f.toJsonString()
+            val s = Json.stringify(f)
             JsonNumber(s)
             assertEquals(f, (parseJsonAny(s) as Number).toFloat(), "Float $f serialized as $s")
         }
         for (z in listOf<Number>(-0.0, -0.0f)) {
-            val s = z.toJsonString()
+            val s = Json.stringify(z)
             JsonNumber(s)
             val x = (parseJsonAny(s) as Number).toDouble()
             assertTrue(x == 0.0 && 1.0 / x < 0.0, "negative zero lost: $s")
@@ -1443,10 +1236,10 @@ class JsonLiteContractTest {
         for (v in listOf(9007199254740993L, -9007199254740993L, Long.MAX_VALUE, Long.MIN_VALUE, 4611686018427387905L)) {
             val text = v.toString()
             assertEquals(v, parseJsonAny(text), "parse $text")
-            assertEquals(text, v.toJsonString())
+            assertEquals(text, Json.stringify(v))
             assertEquals(v, linkedMapOf<String, Any?>("v" to v).long("v"))
         }
-        assertEquals("9007199254740993", parseJsonAny("9007199254740993").toJsonString())
+        assertEquals("9007199254740993", Json.stringify(parseJsonAny("9007199254740993")))
         val big = JsonNumber("9007199254740993")
         assertEquals(9007199254740993L, linkedMapOf<String, Any?>("v" to big).long("v"))
     }
@@ -1467,7 +1260,7 @@ class JsonLiteContractTest {
     fun loneSurrogateEscapesParseBackLeniently() {
         for (lone in loneSurrogateSamples()) {
             val out = try {
-                lone.toJsonString()
+                Json.stringify(lone)
             } catch (e: Exception) {
                 continue // rejecting is acceptable
             }
@@ -1475,11 +1268,11 @@ class JsonLiteContractTest {
             assertEquals(lone.length, back.length, "escape for ${lone.length}-char string must stay one unit per surrogate")
             assertTrue(back.none { it.isSurrogate() }, "lenient parse must replace lone surrogates")
         }
-        assertEquals("\uD83D\uDE00", parseJsonAny("\uD83D\uDE00".toJsonString()))
+        assertEquals("\uD83D\uDE00", parseJsonAny(Json.stringify("\uD83D\uDE00")))
     }
 
     // =========================================================================
-    // 11. LIMITS MUST BE CONSISTENT ACROSS PARSER / SERIALIZER / COPY
+    // 9. LIMITS MUST BE CONSISTENT ACROSS PARSER / SERIALIZER / COPY
     // =========================================================================
 
     @Test
@@ -1491,9 +1284,9 @@ class JsonLiteContractTest {
             } catch (e: JsonParseException) {
                 continue // the library may cap maxDepth; whatever it accepts must stay usable
             }
-            val json = parsed.toJsonString()
+            val json = Json.stringify(parsed)
             assertEquals(nested(n), json, "serialize at depth $n")
-            assertEquals(json, parsed.deepCopy().toJsonString(), "deepCopy at depth $n")
+            assertEquals(json, Json.stringify(Json.copy(parsed)), "deepCopy at depth $n")
         }
     }
 
@@ -1507,7 +1300,7 @@ class JsonLiteContractTest {
     }
 
     // =========================================================================
-    // 12. UNGUARDED RECURSION: deep and cyclic structures
+    // 10. UNGUARDED RECURSION: deep and cyclic structures
     // =========================================================================
 
     private fun deepMap(n: Int, leaf: Any?): JMMap {
@@ -1523,7 +1316,7 @@ class JsonLiteContractTest {
     }
 
     @Test
-    fun deepStructuresNeverCrashDiffFindAllMergeOrKeyNormalization() {
+    fun deepStructuresNeverCrashDiffFindAllWalkMergeOrKeyNormalization() {
         if (!ContractPolicy.STACK_HOSTILE_TESTS) return
         val n = 12_000
         val a = deepMap(n, 1)
@@ -1531,7 +1324,9 @@ class JsonLiteContractTest {
         neverErrors("diff of deep maps (INDEX)") { a.diff(b) }
         neverErrors("diff of deep maps (LCS)") { a.diff(b, ListDiffMode.LCS) }
         neverErrors("findAll on a deep map") { a.findAll("a") }
+        neverErrors("walk on a deep map") { a.walk().count() }
         neverErrors("mergeWith on deep maps") { a.mergeWith(b) }
+        neverErrors("Json.equals on deep maps") { Json.equals(a, b) }
 
         val la = deepList(n, 1)
         val lb = deepList(n, 2)
@@ -1539,11 +1334,10 @@ class JsonLiteContractTest {
         val rb = linkedMapOf<String, Any?>("l" to lb)
         neverErrors("diff of deep lists (INDEX)") { ra.diff(rb) }
         neverErrors("diff of deep lists (LCS)") { ra.diff(rb, ListDiffMode.LCS) }
+        neverErrors("Json.key on deep list") { Json.key(la) }
         val rows = listOf<JMap>(mapOf("k" to la), mapOf("k" to lb))
-        neverErrors("groupBy with a deep key") { rows.groupQuery({ it["k"] }) {} }
-        neverErrors("distinctBy with a deep key") { rows.query { distinctBy { it["k"] } } }
         neverErrors("join on a deep key") {
-            rows.query { innerJoin(rows, { it["k"] }, { it["k"] }, "r") }
+            rows.innerJoin(rows, "k", "k", "r")
         }
     }
 
@@ -1557,23 +1351,24 @@ class JsonLiteContractTest {
         expectException("diff of two cyclic maps") { a.diff(b) }
         expectException("LCS diff of two cyclic maps") { a.diff(b, ListDiffMode.LCS) }
         expectException("findAll on a cyclic map") { a.findAll("zzz") }
+        expectException("walk on a cyclic map") { a.walk().count() }
         expectException("mergeWith on cyclic maps") { a.mergeWith(b) }
+        expectException("Json.equals on cyclic maps") { Json.equals(a, b) }
 
         val la = ArrayList<Any?>()
         la.add(la)
         val lb = ArrayList<Any?>()
         lb.add(lb)
         expectException("LCS diff of cyclic lists") { mapOf("l" to la).diff(mapOf("l" to lb), ListDiffMode.LCS) }
-        val rows = listOf<JMap>(mapOf("k" to la))
-        expectException("groupBy with a cyclic key") { rows.groupQuery({ it["k"] }) {} }
+        expectException("Json.key on cyclic list") { Json.key(la) }
 
         val arr = arrayOfNulls<Any?>(1)
         arr[0] = arr
-        expectException("serialize a self-containing array") { arr.toJsonString() }
+        expectException("serialize a self-containing array") { Json.stringify(arr) }
     }
 
     // =========================================================================
-    // 13. LCS OPTIMALITY (reference DP oracle) AND LARGE LISTS
+    // 11. LCS OPTIMALITY (reference DP oracle) AND LARGE LISTS
     // =========================================================================
 
     private fun lcsLength(a: List<Int>, b: List<Int>): Int {
@@ -1639,7 +1434,7 @@ class JsonLiteContractTest {
     }
 
     // =========================================================================
-    // 14. deepCopy: arrays, sets, empties, odd keys, shared siblings
+    // 12. deepCopy / Json.copy: arrays, sets, empties, odd keys, shared siblings
     // =========================================================================
 
     @Test
@@ -1671,17 +1466,22 @@ class JsonLiteContractTest {
         assertTrue(c.containsKey("z"))
 
         val odd = mapOf<Any?, Any?>(1 to "a", null to "dropped", "k" to null)
-        assertEquals(mapOf<Any?, Any?>("1" to "a", "k" to null), odd.deepCopy() as Map<*, *>)
+        assertEquals(mapOf<Any?, Any?>("1" to "a", "k" to null), Json.copy(odd) as Map<*, *>)
 
-        val rootList = listOf(1, listOf(2)).deepCopy() as MutableList<Any?>
+        val rootList = Json.copy(listOf(1, listOf(2))) as MutableList<Any?>
         rootList.add(3)
         assertEquals(3, rootList.size)
-        assertEquals(5, (5 as Any?).deepCopy())
-        assertEquals("s", ("s" as Any?).deepCopy())
-        assertNull((null as Any?).deepCopy())
+        assertEquals(5, Json.copy(5))
+        assertEquals("s", Json.copy("s"))
+        assertNull(Json.copy(null))
         val emptyCopy = emptyMap<String, Any?>().deepCopy()
         emptyCopy["x"] = 1
         assertEquals(1, emptyCopy["x"])
+
+        val objList = listOf<JMap>(linkedMapOf("k" to mutableListOf(1)))
+        val copiedObjList = objList.deepCopy()
+        (copiedObjList[0]["k"] as MutableList<Any?>).add(2)
+        assertEquals(listOf(1), objList[0]["k"])
     }
 
     @Test
@@ -1704,7 +1504,7 @@ class JsonLiteContractTest {
     }
 
     // =========================================================================
-    // 15. applyDiff is all-or-nothing
+    // 13. applyDiff is all-or-nothing
     // =========================================================================
 
     @Test
@@ -1734,30 +1534,8 @@ class JsonLiteContractTest {
     }
 
     // =========================================================================
-    // 16. JOIN ALIAS RULES, CANONICAL NUMERIC KEYS
+    // 14. CANONICAL NUMERIC KEYS (Json.key, Json.equals, joins)
     // =========================================================================
-
-    @Test
-    fun joinAliasCollisionRules() {
-        if (!ContractPolicy.JOIN_ALIAS_COLLISION_THROWS) return
-        val rights = listOf<JMap>(mapOf("id" to 1, "r" to "a right-side field is fine"))
-
-        val users = listOf<JMap>(mapOf("id" to 1), mapOf("id" to 2, "r" to null))
-        expectException("collision on one of two rows") {
-            users.query { leftJoin(rights, { it["id"] }, { it["id"] }, "r") }
-        }
-
-        val ok = listOf<JMap>(mapOf("id" to 1)).query { innerJoin(rights, { it["id"] }, { it["id"] }, "r") }
-        assertEquals(1, ok.size)
-        assertEquals("a right-side field is fine", ok[0].str("r.r"))
-
-        expectException("second join reuses the alias of the first") {
-            listOf<JMap>(mapOf("id" to 1)).query {
-                leftJoin(rights, { it["id"] }, { it["id"] }, "j")
-                leftJoin(rights, { it["id"] }, { it["id"] }, "j")
-            }
-        }
-    }
 
     private fun row(v: Any?): JMap = mapOf("g" to v)
 
@@ -1766,28 +1544,24 @@ class JsonLiteContractTest {
             .map { row(it) }
 
     @Test
-    fun canonicalKeysKeepTypesApartAndPreserveFirstSeenKey() {
+    fun canonicalKeysKeepTypesApartAndWorkWithStdlibCollections() {
         if (!ContractPolicy.NUMERIC_EQUALITY_BY_VALUE) return
-        val grouped = numericMix().groupQuery({ it["g"] }) {}
+        val grouped = numericMix().groupBy { Json.key(it["g"]) }.values.toList()
         // {1L, 1, 1.0}  "1"  true  null  {0, -0.0, -0}  {NaN, NaN}
-        assertEquals(listOf(3, 1, 1, 1, 3, 2), grouped.map { it.int("count") })
-        assertEquals(1L, grouped[0]["key"], "the first-seen key instance is kept")
-        assertEquals("1", grouped[1]["key"])
-        assertEquals(true, grouped[2]["key"])
-        assertNull(grouped[3]["key"])
-    }
+        assertEquals(listOf(3, 1, 1, 1, 3, 2), grouped.map { it.size })
+        assertEquals(1L, grouped[0].first()["g"])
+        assertEquals("1", grouped[1].first()["g"])
+        assertEquals(true, grouped[2].first()["g"])
+        assertNull(grouped[3].first()["g"])
 
-    @Test
-    fun distinctByAndJoinsUseTheSameNumericRules() {
-        if (!ContractPolicy.NUMERIC_EQUALITY_BY_VALUE) return
-        assertEquals(6, numericMix().query { distinctBy { it["g"] } }.size)
+        assertEquals(6, numericMix().distinctBy { Json.key(it["g"]) }.size)
 
         val lefts = numericMix().filterNot { (it["g"] as? Double)?.isNaN() == true }
         val rights = listOf<JMap>(
             mapOf("k" to 1, "tag" to "one"),
             mapOf("k" to JsonNumber("0e7"), "tag" to "zero")
         )
-        val joined = lefts.query { innerJoin(rights, { it["g"] }, { it["k"] }, "r") }
+        val joined = lefts.innerJoin(rights, "g", "k", "r")
         assertEquals(6, joined.size)
         assertEquals(3, joined.count { it.str("r.tag") == "one" })
         assertEquals(3, joined.count { it.str("r.tag") == "zero" })
@@ -1802,10 +1576,9 @@ class JsonLiteContractTest {
             mapOf("k" to Double.NaN, "v" to 1),
             mapOf("k" to Float.NaN, "v" to 2)
         )
-        val nanGroups = nanRows.groupQuery({ it["k"] }) {}
-        assertEquals(1, nanGroups.size, "Double.NaN and Float.NaN must form a single group")
-        assertEquals(2, nanGroups[0].int("count"))
-        assertEquals(1, nanRows.query { distinctBy { it["k"] } }.size)
+        assertEquals(1, nanRows.groupBy { Json.key(it["k"]) }.size)
+        assertEquals(1, nanRows.distinctBy { Json.key(it["k"]) }.size)
+        assertTrue(Json.equals(Double.NaN, Float.NaN))
         assertTrue(mapOf("k" to Double.NaN).diff(mapOf("k" to Float.NaN)).isEmpty())
 
         // Positive and negative infinities must match across Float/Double without colliding with each other
@@ -1815,14 +1588,15 @@ class JsonLiteContractTest {
             mapOf("k" to Double.NEGATIVE_INFINITY),
             mapOf("k" to Float.NEGATIVE_INFINITY)
         )
-        val infGroups = infRows.groupQuery({ it["k"] }) {}
-        assertEquals(listOf(2, 2), infGroups.map { it.int("count") })
+        assertEquals(listOf(2, 2), infRows.groupBy { Json.key(it["k"]) }.values.map { it.size })
+        assertTrue(Json.equals(Double.POSITIVE_INFINITY, Float.POSITIVE_INFINITY))
+        assertFalse(Json.equals(Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY))
         assertTrue(mapOf("k" to Double.POSITIVE_INFINITY).diff(mapOf("k" to Float.POSITIVE_INFINITY)).isEmpty())
         assertEquals(1, mapOf("k" to Double.POSITIVE_INFINITY).diff(mapOf("k" to Double.NEGATIVE_INFINITY)).size)
     }
 
     // =========================================================================
-    // 17. EXACT CONVERSIONS, putAt BOUNDARIES, DEEP NUMERIC EQUALITY, AGGREGATES
+    // 15. EXACT CONVERSIONS, putAt BOUNDARIES, DEEP NUMERIC EQUALITY
     // =========================================================================
 
     @Test
@@ -1896,6 +1670,7 @@ class JsonLiteContractTest {
             "a" to listOf(linkedMapOf<String, Any?>("x" to 1.0, "y" to listOf(JsonNumber("1.0"), 2L))),
             "m" to linkedMapOf<String, Any?>("n" to JsonNumber("2e0"))
         )
+        assertTrue(Json.equals(a, b))
         assertTrue(a.diff(b).isEmpty(), "INDEX")
         assertTrue(a.diff(b, ListDiffMode.LCS).isEmpty(), "LCS")
         assertTrue(a.diff(b, ListDiffMode.LCS) { it["x"] }.isEmpty(), "LCS + matchBy")
@@ -1905,30 +1680,9 @@ class JsonLiteContractTest {
             1 to listOf(1), 1 to mapOf("a" to 1), 1 to Double.NaN
         )
         for ((l, r) in pairs) {
+            assertFalse(Json.equals(l, r), "$l vs $r must differ in Json.equals")
             val d = linkedMapOf<String, Any?>("v" to l).diff(linkedMapOf<String, Any?>("v" to r))
             assertEquals(1, d.size, "$l vs $r must differ")
         }
-    }
-
-    @Test
-    fun aggregateBoundaries() {
-        fun group(vararg v: Any?) = QueryGroup("k", v.map { mapOf<String, Any?>("v" to it) })
-
-        assertEquals(Int.MAX_VALUE, group(Int.MAX_VALUE, 0).sumInt { it["v"] as? Int })
-        assertEquals(Int.MAX_VALUE, group(Int.MAX_VALUE - 1, 1).sumInt { it["v"] as? Int })
-        assertEquals(Int.MIN_VALUE, group(Int.MIN_VALUE, 0).sumInt { it["v"] as? Int })
-        assertEquals(0, group(Int.MAX_VALUE, -Int.MAX_VALUE).sumInt { it["v"] as? Int })
-        assertEquals(Long.MAX_VALUE, group(Long.MAX_VALUE, 0L).sumLong { it["v"] as? Long })
-        assertEquals(Long.MIN_VALUE, group(Long.MIN_VALUE, 0L).sumLong { it["v"] as? Long })
-
-        if (ContractPolicy.AGGREGATE_OVERFLOW_THROWS) {
-            expectException("Int.MAX + 1") { group(Int.MAX_VALUE, 1).sumInt { it["v"] as? Int } }
-            expectException("Int.MIN - 1") { group(Int.MIN_VALUE, -1).sumInt { it["v"] as? Int } }
-            expectException("Long.MAX + 1") { group(Long.MAX_VALUE, 1L).sumLong { it["v"] as? Long } }
-            expectException("Long.MIN - 1") { group(Long.MIN_VALUE, -1L).sumLong { it["v"] as? Long } }
-        }
-
-        val mixed = group(1, 0.5, JsonNumber("0.25"), null).sumExact { it.num("v") }
-        assertTrue(mixed.numericallyEquals(JsonNumber("1.75")), "1 + 0.5 + 0.25 must be exactly 1.75, got ${mixed.raw}")
     }
 }

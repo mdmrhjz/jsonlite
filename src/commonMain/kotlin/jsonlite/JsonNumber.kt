@@ -683,3 +683,47 @@ private fun addSignedIntStrings(aRaw: String, bRaw: String): String {
         }
     }
 }
+
+// -----------------------------------------------------------------------------
+// Exact Decimal Summation Helpers (Strictly on JsonNumber & JMap collections)
+// -----------------------------------------------------------------------------
+
+/** Losslessly sums all [JsonNumber] elements in this collection without floating-point drift. */
+fun Iterable<JsonNumber>.sum(): JsonNumber {
+    var total = JsonNumber.ZERO
+    for (n in this) total += n
+    return total
+}
+
+/** Losslessly sums all [JsonNumber] elements in this sequence without floating-point drift. */
+fun Sequence<JsonNumber>.sum(): JsonNumber {
+    var total = JsonNumber.ZERO
+    for (n in this) total += n
+    return total
+}
+
+/** Losslessly sums finite numeric values at [path] across all JSON objects in this collection. */
+fun Iterable<JMap>.sumExact(path: String): JsonNumber = sumExactOf { it.num(path) }
+
+/** Losslessly sums finite numeric values at [path] across all JSON objects in this sequence. */
+fun Sequence<JMap>.sumExact(path: String): JsonNumber = sumExactOf { it.num(path) }
+
+/** Losslessly sums [JsonNumber] values extracted by [selector] across this collection (nulls count as `0`). */
+fun Iterable<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNumber {
+    var total = JsonNumber.ZERO
+    for (row in this) {
+        val n = JsonScope.Default.selector(row)
+        if (n != null) total += n
+    }
+    return total
+}
+
+/** Losslessly sums [JsonNumber] values extracted by [selector] across this sequence (nulls count as `0`). */
+fun Sequence<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNumber {
+    var total = JsonNumber.ZERO
+    for (row in this) {
+        val n = JsonScope.Default.selector(row)
+        if (n != null) total += n
+    }
+    return total
+}

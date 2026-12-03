@@ -42,7 +42,7 @@ class JsonLiteTest {
         assertEquals(19.95, stdObj["price"])
         assertEquals("\uD83D\uDE00", stdObj["emoji"])
 
-        val exactObj = parseJsonObject(raw, JsonParseOptions(numberMode = NumberMode.EXACT))
+        val exactObj = Json.parseObject(raw, JsonParseOptions(numberMode = NumberMode.EXACT))
         assertEquals(JsonNumber("19.95"), exactObj["price"])
         assertEquals(JsonNumber("19.95"), exactObj.num("price"))
         assertEquals(19.95, exactObj.dbl("price"))
@@ -90,7 +90,7 @@ class JsonLiteTest {
         val reparsed = parseJsonObject(pretty, JsonParseOptions(numberMode = NumberMode.EXACT))
         assertEquals(payload, reparsed)
 
-        val escaped = "Quote: \" | Slash: \\ | Tab:\t| Ctrl:\u0007".toJsonString()
+        val escaped = Json.stringify("Quote: \" | Slash: \\ | Tab:\t| Ctrl:\u0007")
         assertEquals("\"Quote: \\\" | Slash: \\\\ | Tab:\\t| Ctrl:\\u0007\"", escaped)
 
         val arraysDoc = linkedMapOf<String, Any?>(
@@ -105,7 +105,7 @@ class JsonLiteTest {
         )
 
         for (badNum in listOf<Any>(Double.NaN, Double.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
-            assertFailsWith<IllegalArgumentException> { badNum.toJsonString() }
+            assertFailsWith<IllegalArgumentException> { Json.stringify(badNum) }
         }
     }
 
@@ -242,7 +242,7 @@ class JsonLiteTest {
 
     @Test
     fun negativeZeroUnderflowBomAndExactAccessors() {
-        assertEquals("-0", parseJsonAny("-0").toJsonString())
+        assertEquals("-0", Json.stringify(parseJsonAny("-0")))
         assertTrue(parseJsonAny("1e-999") is JsonNumber, "underflow must fall back to JsonNumber")
         assertTrue(parseJsonAny("1e999") is JsonNumber, "overflow must fall back to JsonNumber")
         assertEquals(1, parseJsonObject("\uFEFF{\"a\":1}")["a"])
@@ -276,14 +276,14 @@ class JsonLiteTest {
     @Test
     fun portableNumberFormatting() {
         for (d in listOf(0.1, 1.0, 1e21, 1e-7, Double.MAX_VALUE, Double.MIN_VALUE)) {
-            val s = d.toJsonString()
+            val s = Json.stringify(d)
             JsonNumber(s) // must be valid RFC 8259 number text on every platform
             assertEquals(d, (parseJsonAny(s) as Number).toDouble(), "Double $d serialized as $s")
         }
-        val negZero = (parseJsonAny((-0.0).toJsonString()) as Number).toDouble()
+        val negZero = (parseJsonAny(Json.stringify(-0.0)) as Number).toDouble()
         assertTrue(negZero == 0.0 && 1.0 / negZero < 0.0, "negative zero must survive serialization")
         assertEquals(9007199254740993L, parseJsonAny("9007199254740993"))
-        assertEquals("9007199254740993", 9007199254740993L.toJsonString())
+        assertEquals("9007199254740993", Json.stringify(9007199254740993L))
     }
 
     @Test
@@ -317,14 +317,14 @@ class JsonLiteTest {
         assertEquals(listOf(1), copy["y"])
 
         val lone = charArrayOf('a', Char(0xD83D), 'b').concatToString()
-        val out = lone.toJsonString()
+        val out = Json.stringify(lone)
         assertTrue(out.none { it.isSurrogate() }, "lone surrogates must be escaped")
         assertEquals("a\uFFFDb", parseJsonAny(out, JsonParseOptions(strictSurrogates = false)))
-        assertEquals("\uD83D\uDE00", parseJsonAny("\uD83D\uDE00".toJsonString()))
+        assertEquals("\uD83D\uDE00", parseJsonAny(Json.stringify("\uD83D\uDE00")))
     }
 
     @Test
-    fun diffJoinGroupAndDistinctMatchNumbersByValue() {
+    fun diffJoinAndJsonKeyMatchNumbersByValue() {
         val a = parseJsonObject("""{"n":1,"l":[1,2],"m":{"x":[3]}}""")
         val b = linkedMapOf<String, Any?>(
             "n" to 1.0,
@@ -333,34 +333,24 @@ class JsonLiteTest {
         )
         assertTrue(a.diff(b).isEmpty())
         assertTrue(a.diff(b, ListDiffMode.LCS).isEmpty())
+        assertTrue(Json.equals(a, b))
         assertEquals(1, a.diff(parseJsonObject("""{"n":"1","l":[1,2],"m":{"x":[3]}}""")).size)
         assertEquals(1, a.diff(parseJsonObject("""{"n":true,"l":[1,2],"m":{"x":[3]}}""")).size)
 
         val lefts = listOf<JMap>(mapOf("k" to 1), mapOf("k" to 1L), mapOf("k" to 1.0))
         val rights = listOf<JMap>(mapOf("k" to JsonNumber("1.00")))
-        assertEquals(3, lefts.query { innerJoin(rights, { it["k"] }, { it["k"] }, "r") }.size)
-        assertEquals(1, lefts.groupQuery({ it["k"] }) {}.size)
-        assertEquals(1, lefts.query { distinctBy { it["k"] } }.size)
+        assertEquals(3, lefts.innerJoin(rights, leftPath = "k", rightPath = "k", asKey = "r").size)
+        assertEquals(1, lefts.groupBy { Json.key(it["k"]) }.size)
+        assertEquals(1, lefts.distinctBy { Json.key(it["k"]) }.size)
 
         val collides = listOf<JMap>(mapOf("k" to 1, "r" to 0))
         assertFailsWith<IllegalArgumentException> {
-            collides.query { innerJoin(rights, { it["k"] }, { it["k"] }, "r") }
+            collides.innerJoin(rights, leftPath = "k", rightPath = "k", asKey = "r")
         }
     }
 
     @Test
-    fun aggregatesAreOverflowSafeAndExact() {
-        val ints = QueryGroup("k", listOf<JMap>(mapOf("v" to Int.MAX_VALUE), mapOf("v" to 1)))
-        assertFailsWith<ArithmeticException> { ints.sumInt { it["v"] as? Int } }
-        val longs = QueryGroup("k", listOf<JMap>(mapOf("v" to Long.MAX_VALUE), mapOf("v" to 1L)))
-        assertFailsWith<ArithmeticException> { longs.sumLong { it["v"] as? Long } }
-
-        val tenths = QueryGroup("k", List<JMap>(10) { mapOf("v" to 0.1) })
-        assertTrue(tenths.sumExact { it.num("v") }.numericallyEquals(JsonNumber("1")))
-    }
-
-    @Test
-    fun lcsDiffUsesMyersForLargeListsAndStaysMinimal() {
+    fun lcsDiffUsesLinearMyersForLargeListsAndStaysMinimal() {
         val left = linkedMapOf<String, Any?>("l" to (0 until 400).toList())
         val right = linkedMapOf<String, Any?>("l" to (0 until 400).toMutableList().apply { add(200, 9999) })
         assertEquals(
@@ -390,8 +380,8 @@ class JsonLiteTest {
             } catch (e: JsonParseException) {
                 continue // capping maxDepth is fine; what the parser accepts must stay usable
             }
-            assertEquals(nested(n), parsed.toJsonString(), "serialize at depth $n")
-            assertEquals(nested(n), parsed.deepCopy().toJsonString(), "deepCopy at depth $n")
+            assertEquals(nested(n), Json.stringify(parsed), "serialize at depth $n")
+            assertEquals(nested(n), Json.stringify(Json.copy(parsed)), "deepCopy at depth $n")
         }
     }
 
@@ -431,10 +421,10 @@ class JsonLiteTest {
         neverErrors("diff of deep maps") { a.diff(b) }
         neverErrors("LCS diff of deep maps") { a.diff(b, ListDiffMode.LCS) }
         neverErrors("findAll on a deep map") { a.findAll("a") }
+        neverErrors("walk on a deep map") { a.walk().count() }
         neverErrors("mergeWith on deep maps") { a.mergeWith(b) }
-        val rows = listOf<JMap>(mapOf("k" to deepList(n, 1)), mapOf("k" to deepList(n, 2)))
-        neverErrors("groupBy with a deep key") { rows.groupQuery({ it["k"] }) {} }
-        neverErrors("distinctBy with a deep key") { rows.query { distinctBy { it["k"] } } }
+        neverErrors("Json.equals on deep maps") { Json.equals(a, b) }
+        neverErrors("Json.key on deep list") { Json.key(deepList(n, 1)) }
 
         val c1 = LinkedHashMap<String, Any?>()
         c1["x"] = c1
@@ -442,7 +432,10 @@ class JsonLiteTest {
         c2["x"] = c2
         expectException("diff of two cyclic maps") { c1.diff(c2) }
         expectException("findAll on a cyclic map") { c1.findAll("zzz") }
+        expectException("walk on a cyclic map") { c1.walk().count() }
         expectException("mergeWith on cyclic maps") { c1.mergeWith(c2) }
+        expectException("Json.equals on cyclic maps") { Json.equals(c1, c2) }
+        expectException("Json.key on cyclic map") { Json.key(c1) }
 
         neverErrors("parse 100k-deep arrays with maxDepth = Int.MAX_VALUE") {
             parseJsonAny("[".repeat(100_000) + "]".repeat(100_000), maxDepth = Int.MAX_VALUE)
