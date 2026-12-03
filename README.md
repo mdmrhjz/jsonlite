@@ -6,7 +6,7 @@
 [![KMP](https://img.shields.io/badge/Kotlin%20Multiplatform-commonMain-blue.svg)](https://kotlinlang.org/docs/multiplatform.html)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-A lightweight, **zero-dependency Kotlin Multiplatform** JSON toolkit for parsing, querying, joining, aggregating, shaping, mutating, and structurally diffing schemaless JSON—built directly on standard Kotlin `Map` and `List` collections.
+A lightweight, **zero-dependency Kotlin Multiplatform** JSON toolkit for parsing, walking, streaming, querying, joining, aggregating, shaping, mutating, and structurally diffing schemaless JSON—built directly on standard Kotlin `Map` and `List` collections.
 
 Designed for **Android, JVM, iOS, macOS, Linux, JS, and Wasm** with zero reflection, zero code generation, and zero `java.*` imports.
 
@@ -14,7 +14,7 @@ Designed for **Android, JVM, iOS, macOS, Linux, JS, and Wasm** with zero reflect
 
 ## Why `jsonlite`?
 
-When you have a strict, static API contract, `kotlinx.serialization` is great. When you are inspecting messy third-party webhooks, joining and aggregating JSON payloads, merging layered configs, redacting telemetry logs, writing test fixtures, or diffing dynamic JSON state, defining dozens of `@Serializable` data classes just gets in the way.
+When you have a strict, static API contract, `kotlinx.serialization` is great. When you are inspecting messy third-party webhooks, joining and aggregating JSON payloads, streaming deeply nested trees, merging layered configs, redacting telemetry logs, writing test fixtures, or diffing dynamic JSON state, defining dozens of `@Serializable` data classes just gets in the way.
 
 ```kotlin
 // Before (org.json / manual casting)
@@ -34,6 +34,7 @@ val names = parseJsonObject(rawJson).pick("""users[*]."first.name"""")
 | :--- | :---: | :---: |
 | Schemaless / dynamic / evolving JSON | **Best fit** | Verbose (`JsonObject` wrappers) |
 | Deep path queries, wildcards, slices (`[*]`, `[0..2]`) | **Built-in** | Manual traversal |
+| Fused lazy streaming & tree walking (`stream`, `streamAll`, `walk`) | **Built-in** | Not included |
 | SQL-like `query`, `innerJoin`/`leftJoin`, `groupBy`, `having` | **Built-in** | Not included |
 | Structural diffing & atomic patching (`INDEX` / Myers `LCS` + `matchBy`) | **Built-in** | Not included |
 | Layered config merging with deep-copy isolation | **Built-in** | Manual |
@@ -45,13 +46,14 @@ val names = parseJsonObject(rawJson).pick("""users[*]."first.name"""")
 ## Core Features
 
 - **Pure Kotlin Multiplatform (`commonMain`):** Zero external dependencies and zero `java.*` imports, tested across JVM, Linux Native, and Kotlin/JS (Node.js).
-- **100% Iterative, Stack-Safe & Cycle-Safe Engine:** Parsing, serialization, `deepCopy`, `mergeWith`, `diff`, `findAll`, and key normalization all run on explicit heap stacks—never throwing `StackOverflowError` on deep structures, rejecting circular references cleanly, and sharing a unified `4096` nesting-depth ceiling.
-- **Strict RFC 8259 Parser & Portable Serializer:** Accepts optional UTF-8 BOM, enforces valid number grammar, preserves `-0` and decimal underflows/overflows without silent loss, validates UTF-16 surrogate pairs (`strictSurrogates`), escapes lone surrogates on output, and preserves `-0.0` even on Kotlin/JS.
+- **100% Iterative, Stack-Safe & Cycle-Safe Engine:** Parsing, serialization, `deepCopy`, `mergeWith`, `diff`, `walk`, `findAll`, and key normalization all run on explicit heap stacks—never throwing `StackOverflowError` on deep structures, rejecting circular references cleanly, and sharing a unified `4096` nesting-depth ceiling.
+- **Fused Lazy Pipeline (`JsonStream`) & Zero-Copy Views:** Path projections (`depts[*].employees[*]`), recursive tree walks (`walk`, `findAllSeq`, `streamAll`), hash joins (`JoinedRowView` $O(1)$ overlays), filters, deduplication, pagination, grouping, and serialization fuse into a single pull-based pipeline. Unsorted pipelines short-circuit immediately on `limit` / `firstOrNull` / `any`, and non-materializing terminals (`count`, `any`, `forEach`, `toJsonString`) perform zero `deepCopy()` calls.
+- **Strict RFC 8259 Parser & Portable Serializer:** Accepts optional UTF-8 BOM, enforces valid number grammar, preserves `-0` and decimal underflows/overflows without silent loss, validates UTF-16 surrogate pairs (`strictSurrogates`), escapes lone surrogates on output, preserves `-0.0` even on Kotlin/JS, and streams `JsonStream` directly to JSON text.
 - **Lossless `JsonNumber` Arithmetic:** Exact $O(N)$ numeric comparison (`compareTo`, `numericallyEquals`), drift-free `+`, `-`, and unary `-` arithmetic across integers, decimals, and scientific notation, plus cross-platform canonical handling of `NaN` and `±Infinity`.
-- **Clean Autocomplete (`Map`/`List` Top-Level + Opt-In `JsonScope`):** Path and query extensions live directly on `Map<*, *>` and `List<*>` without polluting global `Any?` autocomplete. Wrap untyped `Any?` values (such as `parseJsonAny` results) in `withJson { ... }` whenever needed.
+- **Clean Autocomplete (`Map`/`List` Top-Level + Implicit DSL `JsonScope`):** Path and query extensions live directly on `Map<*, *>` and `List<*>` without polluting global `Any?` autocomplete. Every DSL receiver (`shape`, `query`, `stream`, `groupBy`, `where`, `select`, and `JsonStream` callbacks) automatically implements `JsonScope`, so `withJson { ... }` is only needed for untyped `Any?` values outside a DSL.
 - **Expressive Path Engine (`pick`) & Strict Accessors:** Dot notation, negative indices (`[-1]`), wildcards (`[*]`), inclusive slices (`[0..2]`, `[-2..-1]`), multi-index lookups (`[0, 2]`), root-level lists (`[0].id`), and quoted/escaped keys (`hosts."192.168.1.1".port`). Typed `int()`/`long()` accessors never wrap or saturate.
-- **SQL-Like Query, Join & Aggregation DSL (`query`, `groupBy`, `groupQuery`):** Composable `where`/`anyOf`/`allOf` filters, $O(N+M)$ hash `innerJoin`/`leftJoin` (with alias collision checks and value-based numeric key matching), nulls-last `orderBy`/`orderByDesc`, `distinctBy`, `offset`/`limit`, `select` projections, `having`, and overflow-checked aggregates (`sumInt`, `sumLong`, `sumDouble`, `sumExact`, `avgOf`, `minOf`, `maxOf`, `collect`).
-- **Concise Builder DSL (`shape`) & Atomic Mutation (`putAt`, `removeAt`, `mergeWith`, `deepCopy`):** `putAt` validates the entire path before mutating (strict container conflict checks, negative-index underflow checks, and list-padding caps); `deepCopy` deeply clones maps, lists, sets/iterables, `Array<*>`, and all Kotlin primitive arrays so mutations never alias back.
+- **SQL-Like Query, Join & Aggregation DSL (`query`, `stream`, `groupBy`, `groupQuery`, `groupStream`):** Composable `where`/`anyOf`/`allOf` filters, lazy $O(N+M)$ hash `innerJoin`/`leftJoin` (accepting lists, paths, or other `JsonStream`s, with alias collision checks and value-based numeric key matching), nulls-last `orderBy`/`orderByDesc`, `distinctBy`, `offset`/`limit`, `select` projections, `having`, and zero-allocation overflow-checked aggregates (`sumInt`, `sumLong`, `sumDouble`, `sumExact`, `avgOf`, `minOf`, `maxOf`, `collect`).
+- **Concise Builder DSL (`shape`) & Atomic Mutation (`putAt`, `removeAt`, `mergeWith`, `deepCopy`):** `shape` supports `to`, `toIfNotNull`, and automatic `JsonStream` materialization; `putAt` validates the entire path before mutating (strict container conflict checks, negative-index underflow checks, and list-padding caps); `deepCopy` deeply clones maps, lists, streams, sets/iterables, `Array<*>`, and all Kotlin primitive arrays so mutations never alias back.
 - **Linear-Space Myers LCS Diff & All-or-Nothing `applyDiff`:** Compares numbers by mathematical value, aligns large lists in $O(N+M)$ space at any edit distance with optional `matchBy` object identity, and stages `applyDiff` on a working copy so failed patches leave documents completely untouched.
 
 ---
@@ -76,7 +78,7 @@ dependencyResolutionManagement {
 **JVM / Android:**
 ```kotlin
 dependencies {
-    implementation("com.github.mdmrhjz:jsonlite:v0.5.0")
+    implementation("com.github.mdmrhjz:jsonlite:v0.6.0")
 }
 ```
 
@@ -85,7 +87,7 @@ dependencies {
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.mdmrhjz:jsonlite:v0.5.0")
+            implementation("com.github.mdmrhjz:jsonlite:v0.6.0")
         }
     }
 }
@@ -123,7 +125,7 @@ val allRoles  = doc.findAll("roles")                          // [["admin", "dev
 
 ### 2. Navigating Untyped `Any?` Values (`withJson` / `JsonScope`)
 
-Path and query extensions are top-level on `Map<*, *>` and `List<*>` so global `Any?` autocomplete stays clean. When working with untyped `Any?` values (like `parseJsonAny` results), opt in with `withJson { ... }`:
+Path and query extensions are top-level on `Map<*, *>` and `List<*>` so global `Any?` autocomplete stays clean. Inside any DSL (`shape`, `query`, `stream`, `groupBy`, `select`), `JsonScope` is already inherited automatically. Outside a DSL, opt in with `withJson { ... }`:
 
 ```kotlin
 val raw: Any? = parseJsonAny("""[{"user": {"name": "Ada"}}]""")
@@ -155,7 +157,37 @@ val report = db.groupBy("orders", { it.str("customer.tier") ?: "unknown" }) {
 }
 ```
 
-### 4. Build, Mutate & Merge (`shape`, `putAt`, `mergeWith`)
+### 4. Fused Lazy Streaming & Tree Walking (`stream`, `streamAll`, `groupStream`, `walk`)
+
+Use `stream`, `streamAll`, `groupStream`, and `walk` when you want lazy, pull-based execution that short-circuits on `limit`/`firstOrNull` and avoids intermediate allocations:
+
+```kotlin
+// Lazy stream-to-stream join + groupBy — nothing runs until a terminal is called
+val proCustomers = db.stream("customers") {
+    where { it.str("tier") == "pro" }
+}
+
+val summaryStream = db.stream("orders") {
+    where { it.str("status") == "paid" }
+    innerJoin(proCustomers, { it.int("customerId") }, { it.int("id") }, "customer")
+}.groupBy({ it.str("customer.name") ?: "unknown" }) {
+    select {
+        "name" to group.key
+        "total" to group.sumExact("amount")
+    }
+}
+
+// Stream straight to JSON text with zero intermediate List or deepCopy allocations
+println(summaryStream.toJsonString(pretty = true))
+
+// Lazy tree walk — paths are formatted only when `.path` is read
+val firstError = doc.walk().firstOrNull { it.key == "level" && it.value == "error" }
+println(firstError?.path)
+```
+
+### 5. Build, Mutate & Merge (`shape`, `putAt`, `mergeWith`)
+
+`shape` implements `JsonScope` directly (so untyped `Any?` accessors work without `withJson`), supports `toIfNotNull`, and automatically materializes assigned `JsonStream`s:
 
 ```kotlin
 val config = shape {
@@ -176,7 +208,7 @@ val finalConfig = config.mergeWith(
 println(finalConfig.toJsonString(pretty = true))
 ```
 
-### 5. Structural Diff & Atomic Patch (`diff` / `applyDiff`)
+### 6. Structural Diff & Atomic Patch (`diff` / `applyDiff`)
 
 ```kotlin
 val diffs = before.diff(
@@ -194,7 +226,7 @@ val patched = before.deepCopy().applyDiff(diffs)
 check(patched == after)
 ```
 
-### 6. Exact Numeric Precision & Arithmetic (`NumberMode.EXACT`, `JsonNumber`)
+### 7. Exact Numeric Precision & Arithmetic (`NumberMode.EXACT`, `JsonNumber`)
 
 ```kotlin
 val invoice = parseJsonObject(
@@ -207,15 +239,15 @@ val txId  = invoice.num("txId")                              // JsonNumber("9999
 println(invoice.toJsonString())                              // Exact lexical tokens preserved
 ```
 
-> Looking for full-scale production recipes? See **[docs/EXAMPLES.md](docs/EXAMPLES.md)** for real-world walkthroughs covering e-commerce cart syncing, relational JSON reporting with joins and `groupBy`, polymorphic `withJson` payload handling, Kubernetes config drift, PII log redaction, webhook normalization, and snapshot testing.
+> Looking for full-scale production recipes? See **[docs/EXAMPLES.md](docs/EXAMPLES.md)** for real-world walkthroughs covering e-commerce cart syncing, relational JSON reporting with joins and `groupBy`, polymorphic `withJson` payload handling, Kubernetes config drift, PII log redaction, webhook normalization, snapshot testing, fused lazy streaming, and recursive log triage.
 
 ---
 
 ## Path Syntax Reference
 
-All path-accepting functions (`pick`, typed readers, `putAt`, `removeAt`, `shape`, and `applyDiff`) share a single character-level lexer:
+All path-accepting functions (`pick`, typed readers, `stream`, `putAt`, `removeAt`, `shape`, and `applyDiff`) share a single character-level lexer:
 
-| Syntax | Example | Read (`pick`) | Write (`putAt` / `removeAt`) |
+| Syntax | Example | Read (`pick` / `stream`) | Write (`putAt` / `removeAt`) |
 | :--- | :--- | :---: | :---: |
 | Unquoted key | `org.users[0].name` | Yes | Yes |
 | Dot-quoted key | `hosts."192.168.1.1".port` | Yes | Yes |
@@ -224,9 +256,9 @@ All path-accepting functions (`pick`, typed readers, `putAt`, `removeAt`, `shape
 | Empty string key | `"".secret` | Yes | Yes |
 | Negative index | `users[-1].email` | Yes | Yes (throws on underflow) |
 | Multi-dimensional array | `matrix[1][2]` | Yes | Yes |
-| Wildcard fan-out | `users[*].name` | Yes | — |
-| Inclusive slice | `users[0..2].id`, `users[-2..-1]` | Yes | — |
-| Multi-index | `users[0, 2, -1].id` | Yes | — |
+| Wildcard fan-out | `depts[*].employees[*]` | Yes (lazy in `stream`) | — |
+| Inclusive slice | `users[0..2].id`, `users[-2..-1]` | Yes (lazy in `stream`) | — |
+| Multi-index | `users[0, 2, -1].id` | Yes (lazy in `stream`) | — |
 | Root-level list | `[0].title` | Yes | — |
 
 ---
@@ -251,17 +283,19 @@ Syntax errors throw `JsonParseException(message, position)` with the exact zero-
 | :--- | :--- |
 | `parseJsonObject(json, options)` | Iteratively parses a JSON object into a mutable `LinkedHashMap<String, Any?>` (`JMMap`). |
 | `parseJsonAny(json, options)` | Iteratively parses any valid JSON root value (object, array, string, number, boolean, `null`). |
-| `Any?.toJsonString(pretty, indent)` | Iterative, cycle-safe JSON serializer supporting primitive arrays, lone-surrogate escaping, and `JsonNumber`. |
+| `Any?.toJsonString(pretty, indent)` | Iterative, cycle-safe JSON serializer supporting `JsonStream`, primitive arrays, lone-surrogate escaping, and `JsonNumber`. |
 | `JsonNumber` | Lossless KMP number token with exact `compareTo`, `numericallyEquals`, `+`, `-`, and unary `-`. |
 | `Map<*, *>.pick(path)` / `List<*>.pick(path)` | Evaluates a read path supporting wildcards, slices, negative indices, and quoted keys. |
 | `str` / `int` / `long` / `dbl` / `num` / `bool` / `objs` | Strict, non-wrapping, null-safe typed path extractors on `Map<*, *>` and `List<*>`. |
-| `Map<*, *>.findAll(key)` / `List<*>.findAll(key)` | Iteratively collects all values matching `key` across the entire tree (cycle- and depth-safe). |
-| `withJson { ... }` / `JsonScope` | Opt-in scope exposing `pick`, typed getters, `findAll`, `query`, and `groupBy` on nullable `Any?`. |
+| `walk()` / `findAllSeq(key)` / `findAll(key)` | Iterative, cycle-safe lazy tree walk (`Sequence<JsonNode>` with on-demand `.path`) and recursive key search. |
+| `stream(path)` / `List<*>.jsonStream()` / `streamAll(key)` | Opens a lazy, fused `JsonStream` over paths, root lists, or recursive tree searches. |
+| `JsonStream` | Reusable lazy pipeline supporting `.query`, `.groupBy`, `.where`, `.distinctBy`, `.offset`, `.limit`, `.select`, and terminals (`toList`, `asSequence`, `firstOrNull`, `count`, `any`, `forEach`, `toJsonString`). |
+| `withJson { ... }` / `JsonScope` | Opt-in scope exposing `pick`, typed getters, `walk`, `findAll`, `stream`, `query`, and `groupBy` on nullable `Any?` (inherited automatically inside every DSL). |
 | `query(path) { ... }` / `List<*>.query { ... }` | Row-level SQL-like query DSL with `innerJoin`, `leftJoin`, `where`/`anyOf`/`allOf`, `orderBy`, `distinctBy`, `offset`/`limit`, and `select`. |
-| `groupBy(path, key) { ... }` / `List<*>.groupQuery(key) { ... }` | Group-by & aggregation DSL with `having`, `sumInt`, `sumLong`, `sumDouble`, `sumExact`, `avgOf`, `minOf`, `maxOf`, and `collect`. |
-| `shape { ... }` | Path-based DSL for constructing nested JSON objects and arrays. |
+| `groupBy(path, key) { ... }` / `groupStream(...)` / `List<*>.groupQuery(key) { ... }` | Group-by & aggregation DSL with `having`, `sumInt`, `sumLong`, `sumDouble`, `sumExact`, `avgOf`, `minOf`, `maxOf`, and `collect`. |
+| `shape { ... }` | Path-based DSL (`JsonScope`) for constructing nested JSON objects and arrays (`to`, `toIfNotNull`, and automatic `JsonStream` materialization). |
 | `JMMap.putAt(path, value)` / `removeAt(path)` | Atomic in-place mutation with container conflict checks and list-padding limits. |
-| `JMap.mergeWith(override)` / `Any?.deepCopy()` | Iterative, cycle-safe deep merge and deep clone (including arrays and sets) with full isolation. |
+| `JMap.mergeWith(override)` / `Any?.deepCopy()` | Iterative, cycle-safe deep merge and deep clone (including streams, arrays, and sets) with full isolation. |
 | `JMap.diff(other, listMode, matchBy)` | Iterative structural diffing (`INDEX` or linear-space Myers `LCS` with `matchBy` and value-based numeric equality). |
 | `JMMap.applyDiff(diffs)` | All-or-nothing in-place patch application to reproduce the target JSON structure. |
 
@@ -269,20 +303,22 @@ Syntax errors throw `JsonParseException(message, position)` with the exact zero-
 
 ## Architecture
 
-The entire library consists of 13 small, focused `commonMain` files under `jsonlite/`:
+The entire library consists of 15 small, focused `commonMain` files under `jsonlite/`:
 
 - `JsonTypes.kt` — `JMap`, `JMMap`, `MAX_TRAVERSAL_DEPTH`, `NumberMode`, `JsonParseOptions`, `JsonParseException`
+- `JsonScope.kt` — `JsonScope` interface (inherited by all DSL receivers) and `withJson { ... }` helper for nullable `Any?` receivers
 - `JsonNumber.kt` — `JsonNumber`, RFC 8259 validator, exact decimal arithmetic, and iterative canonical numeric equality
 - `JsonPath.kt` — Character-level path lexer, key quoting/escaping, and index resolution
 - `JsonParser.kt` — Zero-dependency RFC 8259 iterative heap-stack parser with UTF-8 BOM and surrogate validation
-- `JsonSerializer.kt` — Iterative, cycle-safe serializer with primitive array and lone-surrogate escaping
-- `JsonQuery.kt` — `Map`/`List` `pick`, strict typed readers, and iterative cycle-safe `findAll`
-- `JsonScope.kt` — Opt-in `JsonScope` interface and `withJson { ... }` helper for nullable `Any?` receivers
-- `JsonQueryScopes.kt` — Shared `FilterScope` (`where`/`anyOf`/`allOf`), `RelationalScope` (`innerJoin`/`leftJoin`), and nulls-last comparators
-- `JsonQueryBuilder.kt` — Row-level `query`, `QueryBuilder`, and `ProjectionScope`
-- `JsonGroupQuery.kt` — `groupBy`, `groupQuery`, `QueryGroup` overflow-safe aggregates, `GroupQueryBuilder`, and `GroupProjectionScope`
-- `JsonMutate.kt` — Iterative `deepCopy` (maps, lists, sets, arrays), atomic `putAt`, `removeAt`, and iterative `mergeWith`
-- `JsonBuilder.kt` — `shape { ... }` DSL
+- `JsonSerializer.kt` — Iterative, cycle-safe serializer with direct `JsonStream` streaming, primitive arrays, and lone-surrogate escaping
+- `JsonWalk.kt` — Lazy iterative `walk(): Sequence<JsonNode>`, `findAllSeq(key)`, `findAll(key)`, and object unpacking for `streamAll`
+- `JsonQuery.kt` — `Map`/`List` `pick`, strict typed readers, and lazy `evalObjSequence` path streaming
+- `JsonBuilder.kt` — `shape { ... }` DSL (`ShapeBuilder : JsonScope`)
+- `JsonMutate.kt` — Iterative `deepCopy` (maps, lists, streams, sets, arrays), atomic `putAt`, `removeAt`, and iterative `mergeWith`
+- `JsonQueryScopes.kt` — `FilterScope : JsonScope`, `RelationalScope`, zero-copy `JoinedRowView` overlays, lazy streaming hash joins, and nulls-last comparators
+- `JsonStream.kt` — First-class lazy `JsonStream` pipeline and `stream` / `jsonStream` / `streamAll` entry points
+- `JsonQueryBuilder.kt` — Row-level `query`, `QueryBuilder`, and `ProjectionScope : JsonScope`
+- `JsonGroupQuery.kt` — `groupBy`, `groupQuery`, `groupStream`, `QueryGroup` zero-allocation overflow-safe aggregates, `GroupQueryBuilder`, and `GroupProjectionScope : JsonScope`
 - `JsonDiff.kt` — Iterative `diff` (`INDEX` & linear-space Myers `LCS` with `matchBy`) and all-or-nothing `applyDiff`
 
 ---

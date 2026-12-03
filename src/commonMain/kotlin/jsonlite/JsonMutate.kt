@@ -32,7 +32,7 @@ private sealed interface CopyFrame {
  * with cycle detection and nesting depth guards.
  *
  * - Maps copy into fresh [LinkedHashMap] instances.
- * - Lists and other [Iterable]s (such as [Set]s) copy into fresh [ArrayList] instances.
+ * - Lists, [JsonStream]s, and other [Iterable]s (such as [Set]s) copy into fresh [ArrayList] instances.
  * - Object arrays (`Array<*>`) and Kotlin primitive arrays (`IntArray`, `DoubleArray`, etc.)
  *   are copied deeply so mutations never alias back into the source.
  *
@@ -46,6 +46,7 @@ fun JMap.deepCopy(): JMMap = deepCopyBounded(this, MAX_TRAVERSAL_DEPTH) as JMMap
 
 internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
     when (root) {
+        is JsonStream -> return root.toList()
         is ByteArray -> return root.copyOf()
         is ShortArray -> return root.copyOf()
         is IntArray -> return root.copyOf()
@@ -74,6 +75,15 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
     }
 
     fun prepare(value: Any?): Any? = when (value) {
+        is JsonStream -> {
+            checkEnterContainer(value)
+            val items = value.openSequence(isolate = false).toList()
+            val copy = ArrayList<Any?>(items.size)
+            if (items.isNotEmpty()) {
+                stack += CopyFrame.ListFrame(value, copy, items)
+            }
+            copy
+        }
         is Map<*, *> -> {
             checkEnterContainer(value)
             val copy: JMMap = LinkedHashMap(value.size)
@@ -194,7 +204,6 @@ private fun JMMap.validatePutPath(steps: List<WriteStep>) {
         val nextStep = steps[i + 1]
 
         current = if (current == null) {
-            // Virtual creation mode: validate indices against an empty container (size 0)
             if (step is WriteStep.Index) {
                 val resolved = resolveWriteIndex(0, step.index)
                 checkPaddingLimit(resolved + 1)
@@ -228,7 +237,6 @@ private fun JMMap.validatePutPath(steps: List<WriteStep>) {
         }
     }
 
-    // Validate the final write step
     val last = steps.last()
     if (last is WriteStep.Index) {
         val listSize = if (current is List<*>) current.size else 0

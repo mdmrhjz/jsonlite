@@ -14,12 +14,21 @@ private sealed interface SerializeFrame {
         val items: List<*>,
         var index: Int = 0
     ) : SerializeFrame
+
+    class StreamFrame(
+        override val container: Any,
+        val iterator: Iterator<JMap>,
+        var count: Int = 0
+    ) : SerializeFrame
 }
 
 /**
- * Serializes any JSON-compatible value (maps, lists, arrays, primitives, [JsonNumber], or `null`)
- * into a JSON string using an iterative traversal with cycle detection and nesting depth guards.
+ * Serializes any JSON-compatible value (maps, lists, [JsonStream]s, arrays, primitives,
+ * [JsonNumber], or `null`) into a JSON string using an iterative traversal with cycle
+ * detection and nesting depth guards.
  *
+ * - [JsonStream] instances stream elements directly into the output buffer without allocating
+ *   an intermediate list or deep-copying rows.
  * - Unknown object types fall back to their [toString] representation as JSON strings.
  * - Unpaired UTF-16 surrogates are escaped as `\uXXXX` so raw invalid surrogates never leak into output.
  *
@@ -61,6 +70,16 @@ fun Any?.toJsonString(pretty: Boolean = false, indent: String = "  "): String {
             }
             is Number -> sb.append(value)
             is String -> appendEscapedString(value, sb)
+            is JsonStream -> {
+                checkEnterContainer(value)
+                val iter = value.openSequence(isolate = false).iterator()
+                if (!iter.hasNext()) {
+                    sb.append("[]")
+                } else {
+                    sb.append('[')
+                    stack += SerializeFrame.StreamFrame(value, iter)
+                }
+            }
             is Map<*, *> -> {
                 checkEnterContainer(value)
                 val entries = value.entries.filter { it.key != null }
@@ -141,6 +160,25 @@ fun Any?.toJsonString(pretty: Boolean = false, indent: String = "  "): String {
                     val item = frame.items[frame.index]
                     if (frame.index > 0) sb.append(',')
                     frame.index++
+                    if (pretty) {
+                        sb.append('\n')
+                        repeat(depth) { sb.append(indent) }
+                    }
+                    writeOrPush(item)
+                }
+            }
+            is SerializeFrame.StreamFrame -> {
+                if (!frame.iterator.hasNext()) {
+                    stack.removeAt(stack.lastIndex)
+                    if (pretty) {
+                        sb.append('\n')
+                        repeat(depth - 1) { sb.append(indent) }
+                    }
+                    sb.append(']')
+                } else {
+                    val item = frame.iterator.next()
+                    if (frame.count > 0) sb.append(',')
+                    frame.count++
                     if (pretty) {
                         sb.append('\n')
                         repeat(depth) { sb.append(indent) }

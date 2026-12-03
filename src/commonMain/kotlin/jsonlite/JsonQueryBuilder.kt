@@ -1,30 +1,37 @@
 package jsonlite
 
 /**
- * Queries a list of JSON objects at [path] within this map, supporting hash joins (`innerJoin`, `leftJoin`),
- * composable AND/OR filters (`where`, `anyOf`, `allOf`), sorting, deduplication, pagination,
- * and field aliasing/projections.
+ * Queries a list of JSON objects at [path] within this map using the fused lazy engine,
+ * supporting hash joins (`innerJoin`, `leftJoin`), composable AND/OR filters (`where`, `anyOf`,
+ * `allOf`), sorting, deduplication, pagination, and field aliasing/projections.
  *
- * For untyped `Any?` receivers, use [withJson].
+ * For untyped `Any?` receivers, use [withJson]. For lazy evaluation without eager list
+ * materialization, use [stream].
  */
 fun Map<*, *>.query(path: String, block: QueryBuilder.() -> Unit): List<JMMap> =
-    QueryBuilder(objs(path)).apply(block).execute()
+    stream(path, block).toList()
 
 /** Queries a list of JSON objects located at [path] within this list. */
 fun List<*>.query(path: String, block: QueryBuilder.() -> Unit): List<JMMap> =
-    QueryBuilder(objs(path)).apply(block).execute()
+    stream(path, block).toList()
 
-/**
- * Queries a root-level list of JSON objects (e.g., from [parseJsonAny]).
- */
+/** Queries a root-level list of JSON objects (e.g., from [parseJsonAny]). */
 fun List<*>.query(block: QueryBuilder.() -> Unit): List<JMMap> =
-    QueryBuilder(filterIsInstance<JMap>()).apply(block).execute()
+    stream(block).toList()
 
 /**
- * Row-level query builder executed in SQL-like order:
+ * Row-level query builder implementing [JsonScope] and executed lazily in SQL-like order:
  * `joins -> where/anyOf/allOf -> orderBy -> distinctBy -> offset -> limit -> select`.
+ *
+ * When no `orderBy` is configured, the entire pipeline streams one row at a time with zero
+ * intermediate list or join-map allocations and short-circuits immediately on `limit`.
  */
-class QueryBuilder(private val source: List<JMap>) : RelationalScope() {
+class QueryBuilder internal constructor(
+    private val sourceFactory: () -> Sequence<JMap>
+) : RelationalScope() {
+    /** Creates a [QueryBuilder] over an existing list of JSON objects. */
+    constructor(source: List<JMap>) : this({ source.asSequence() })
+
     private var distinctSelector: ((JMap) -> Any?)? = null
     private var comparator: Comparator<JMap>? = null
     private var skipCount: Int = 0
@@ -63,40 +70,87 @@ class QueryBuilder(private val source: List<JMap>) : RelationalScope() {
         projection = block
     }
 
-    internal fun execute(): List<JMMap> {
-        var rows = applyJoins(source)
-        rows = applyFilters(rows)
-        comparator?.let { rows = rows.sortedWith(it) }
-        distinctSelector?.let { sel -> rows = rows.distinctBy { canonicalizeKey(sel(it)) } }
-        if (skipCount > 0) rows = rows.drop(skipCount)
-        takeCount?.let { rows = rows.take(it) }
+    /** Compiles this query into a fused, lazy [JsonStream]. */
+    internal fun buildStream(): JsonStream {
+        val comp = comparator
+        val dist = distinctSelector
+        val skip = skipCount
+        val take = takeCount
+        val proj = projection
 
-        val proj = projection ?: return rows.map { it.deepCopy() }
-        return rows.map { item -> ProjectionScope(item).apply(proj).build() }
+        fun baseSequence(): Sequence<JMap> {
+            var seq = applyJoinsSequence(sourceFactory())
+            seq = applyFiltersSequence(seq)
+
+            if (comp != null) {
+                val unsorted = seq
+                seq = sequence {
+                    val buffer = ArrayList<JMap>()
+                    for (row in unsorted) buffer += row
+                    buffer.sortWith(comp)
+                    yieldAll(buffer)
+                }
+            }
+
+            if (dist != null) {
+                seq = distinctCanonicalSequence(seq, dist)
+            }
+
+            if (skip > 0) seq = seq.drop(skip)
+            if (take != null) seq = seq.take(take)
+            return seq
+        }
+
+        return JsonStream(
+            rawFactory = {
+                val base = baseSequence()
+                if (proj == null) base
+                else base.map { item -> ProjectionScope(item, isolate = false).apply(proj).build() }
+            },
+            isolatedFactory = {
+                val base = baseSequence()
+                if (proj == null) base.map { it.deepCopy() }
+                else base.map { item -> ProjectionScope(item, isolate = true).apply(proj).build() }
+            }
+        )
     }
+
+    internal fun execute(): List<JMMap> = buildStream().toList()
 }
 
 /**
  * Projection scope for shaping each matched row in [QueryBuilder.select].
  *
- * All assigned values are deep-copied so mutating output objects never leaks into source data.
+ * Implements [JsonScope] so untyped `Any?` accessors work directly inside `select { ... }`.
+ * Values are deep-copied on materializing terminals and kept lightweight during intermediate streaming.
  */
-class ProjectionScope(val item: JMap) {
+class ProjectionScope internal constructor(
+    val item: JMap,
+    private val isolate: Boolean
+) : JsonScope {
+    /** Creates an isolating [ProjectionScope] for [item]. */
+    constructor(item: JMap) : this(item, isolate = true)
+
     private val out: JMMap = LinkedHashMap()
+
+    private fun prepare(value: Any?): Any? = when (value) {
+        is JsonStream -> if (isolate) value.toList() else value.openSequence(isolate = false).toList()
+        else -> if (isolate) value.deepCopy() else value
+    }
 
     /** Copies the value at [sourcePath] from [item] into this destination path. */
     infix fun String.alias(sourcePath: String) {
-        out.putAt(this, item.pick(sourcePath).deepCopy())
+        out.putAt(this, prepare(item.pick(sourcePath)))
     }
 
     /** Assigns a computed or literal [value] directly to this destination path. */
     infix fun String.to(value: Any?) {
-        out.putAt(this, value.deepCopy())
+        out.putAt(this, prepare(value))
     }
 
     /** Conditionally includes a field only if [value] is non-null. */
     infix fun String.toIfNotNull(value: Any?) {
-        if (value != null) out.putAt(this, value.deepCopy())
+        if (value != null) out.putAt(this, prepare(value))
     }
 
     internal fun build(): JMMap = out

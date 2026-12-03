@@ -1,24 +1,46 @@
 package jsonlite
 
 /**
+ * Opens a lazy, fused [JsonStream] grouping and aggregating JSON objects at [path] in this map.
+ */
+fun <K> Map<*, *>.groupStream(
+    path: String,
+    keySelector: (JMap) -> K,
+    block: GroupQueryBuilder<K>.() -> Unit
+): JsonStream = GroupQueryBuilder({ evalObjSequence(this, path) }, keySelector).apply(block).buildStream()
+
+/** Opens a lazy, fused [JsonStream] grouping and aggregating JSON objects at [path] in this list. */
+fun <K> List<*>.groupStream(
+    path: String,
+    keySelector: (JMap) -> K,
+    block: GroupQueryBuilder<K>.() -> Unit
+): JsonStream = GroupQueryBuilder({ evalObjSequence(this, path) }, keySelector).apply(block).buildStream()
+
+/** Opens a lazy, fused [JsonStream] grouping and aggregating JSON objects in this root-level list. */
+fun <K> List<*>.groupStream(
+    keySelector: (JMap) -> K,
+    block: GroupQueryBuilder<K>.() -> Unit
+): JsonStream = GroupQueryBuilder({ this.asSequence().filterIsInstance<JMap>() }, keySelector).apply(block).buildStream()
+
+/**
  * Groups and aggregates a list of JSON objects at [path] within this map by [keySelector],
  * supporting joins (`innerJoin`, `leftJoin`), pre-group filtering (`where`, `anyOf`, `allOf`),
  * post-group filtering (`having`), sorting, pagination, and group-level projections.
  *
- * For untyped `Any?` receivers, use [withJson].
+ * For untyped `Any?` receivers, use [withJson]. For lazy evaluation, use [groupStream].
  */
 fun <K> Map<*, *>.groupBy(
     path: String,
     keySelector: (JMap) -> K,
     block: GroupQueryBuilder<K>.() -> Unit
-): List<JMMap> = GroupQueryBuilder(objs(path), keySelector).apply(block).execute()
+): List<JMMap> = groupStream(path, keySelector, block).toList()
 
 /** Groups and aggregates a list of JSON objects located at [path] within this list. */
 fun <K> List<*>.groupBy(
     path: String,
     keySelector: (JMap) -> K,
     block: GroupQueryBuilder<K>.() -> Unit
-): List<JMMap> = GroupQueryBuilder(objs(path), keySelector).apply(block).execute()
+): List<JMMap> = groupStream(path, keySelector, block).toList()
 
 /**
  * Groups and aggregates a root-level list of JSON objects (e.g., from [parseJsonAny]).
@@ -29,7 +51,7 @@ fun <K> List<*>.groupBy(
 fun <K> List<*>.groupQuery(
     keySelector: (JMap) -> K,
     block: GroupQueryBuilder<K>.() -> Unit
-): List<JMMap> = GroupQueryBuilder(filterIsInstance<JMap>(), keySelector).apply(block).execute()
+): List<JMMap> = groupStream(keySelector, block).toList()
 
 /**
  * Represents a single grouped bucket with its group [key] and matching [rows].
@@ -92,17 +114,37 @@ data class QueryGroup<K>(val key: K, val rows: List<JMap>) {
 
     /** Computes the average of numeric values extracted by [selector], or `null` if none exist. */
     fun avgOf(selector: (JMap) -> Number?): Double? {
-        val nums = rows.mapNotNull { selector(it)?.toDouble() }
-        return if (nums.isEmpty()) null else nums.average()
+        var sum = 0.0
+        var count = 0
+        for (row in rows) {
+            val n = selector(row)
+            if (n != null) {
+                sum += n.toDouble()
+                count++
+            }
+        }
+        return if (count == 0) null else sum / count
     }
 
     /** Returns the minimum comparable value extracted by [selector], or `null` if none exist. */
-    fun <T : Comparable<T>> minOf(selector: (JMap) -> T?): T? =
-        rows.mapNotNull(selector).minOrNull()
+    fun <T : Comparable<T>> minOf(selector: (JMap) -> T?): T? {
+        var best: T? = null
+        for (row in rows) {
+            val v = selector(row) ?: continue
+            if (best == null || v < best) best = v
+        }
+        return best
+    }
 
     /** Returns the maximum comparable value extracted by [selector], or `null` if none exist. */
-    fun <T : Comparable<T>> maxOf(selector: (JMap) -> T?): T? =
-        rows.mapNotNull(selector).maxOrNull()
+    fun <T : Comparable<T>> maxOf(selector: (JMap) -> T?): T? {
+        var best: T? = null
+        for (row in rows) {
+            val v = selector(row) ?: continue
+            if (best == null || v > best) best = v
+        }
+        return best
+    }
 
     /** Collects non-null values from each row using [selector]. */
     fun <T> collect(selector: (JMap) -> T?): List<T> =
@@ -110,16 +152,19 @@ data class QueryGroup<K>(val key: K, val rows: List<JMap>) {
 }
 
 /**
- * Group-level aggregation builder executed in SQL-like order:
+ * Group-level aggregation builder implementing [JsonScope] and executed lazily in SQL-like order:
  * `joins -> where/anyOf/allOf -> distinctBy -> groupBy -> having -> orderBy -> offset -> limit -> select`.
  *
- * Numeric group keys are unified by mathematical value (`1`, `1L`, `1.0`, `JsonNumber("1.00")`),
- * preserving the first-seen key instance in [QueryGroup.key].
+ * Rows stream straight from joins/filters/distinct into group buckets with zero intermediate
+ * row lists, and dropped groups are never projected or deep-copied.
  */
-class GroupQueryBuilder<K>(
-    private val source: List<JMap>,
+class GroupQueryBuilder<K> internal constructor(
+    private val sourceFactory: () -> Sequence<JMap>,
     private val keySelector: (JMap) -> K
 ) : RelationalScope() {
+    /** Creates a [GroupQueryBuilder] over an existing list of JSON objects. */
+    constructor(source: List<JMap>, keySelector: (JMap) -> K) : this({ source.asSequence() }, keySelector)
+
     private var distinctRowSelector: ((JMap) -> Any?)? = null
     private val havingPredicates = ArrayList<(QueryGroup<K>) -> Boolean>()
     private var comparator: Comparator<QueryGroup<K>>? = null
@@ -164,56 +209,113 @@ class GroupQueryBuilder<K>(
         projection = block
     }
 
-    internal fun execute(): List<JMMap> {
-        var rows = applyJoins(source)
-        rows = applyFilters(rows)
-        distinctRowSelector?.let { sel -> rows = rows.distinctBy { canonicalizeKey(sel(it)) } }
+    /** Compiles this group query into a fused, lazy [JsonStream]. */
+    internal fun buildStream(): JsonStream {
+        val dist = distinctRowSelector
+        val having = havingPredicates.toList()
+        val comp = comparator
+        val skip = skipCount
+        val take = takeCount
+        val proj = projection
 
-        // Group using canonical keys so 1, 1L, 1.0, and JsonNumber("1.00") form one group
-        val buckets = LinkedHashMap<Any?, Pair<K, MutableList<JMap>>>()
-        for (row in rows) {
-            val rawKey = keySelector(row)
-            val canonical = canonicalizeKey(rawKey)
-            val bucket = buckets.getOrPut(canonical) { rawKey to ArrayList() }
-            bucket.second += row
-        }
-
-        var groups = buckets.values.map { (k, items) -> QueryGroup(k, items) }
-        if (havingPredicates.isNotEmpty()) {
-            groups = groups.filter { grp -> havingPredicates.all { pred -> pred(grp) } }
-        }
-        comparator?.let { groups = groups.sortedWith(it) }
-
-        if (skipCount > 0) groups = groups.drop(skipCount)
-        takeCount?.let { groups = groups.take(it) }
-
-        val proj = projection ?: return groups.map { grp ->
-            shape {
-                "key" to grp.key.deepCopy()
-                "count" to grp.count
-                "items" to grp.rows.map { it.deepCopy() }
+        fun groupSequence(): Sequence<QueryGroup<K>> = sequence {
+            var rows = applyJoinsSequence(sourceFactory())
+            rows = applyFiltersSequence(rows)
+            if (dist != null) {
+                rows = distinctCanonicalSequence(rows, dist)
             }
+
+            // Stream rows straight into canonical group buckets (no intermediate row lists)
+            val buckets = LinkedHashMap<Any?, Pair<K, ArrayList<JMap>>>()
+            for (row in rows) {
+                val rawKey = keySelector(row)
+                val canonical = canonicalizeKey(rawKey)
+                val bucket = buckets.getOrPut(canonical) { rawKey to ArrayList() }
+                bucket.second += row
+            }
+
+            var groups: Sequence<QueryGroup<K>> = buckets.values.asSequence()
+                .map { (k, items) -> QueryGroup(k, items) }
+
+            if (having.isNotEmpty()) {
+                groups = groups.filter { grp -> having.all { pred -> pred(grp) } }
+            }
+
+            if (comp != null) {
+                val sorted = ArrayList<QueryGroup<K>>()
+                for (grp in groups) sorted += grp
+                sorted.sortWith(comp)
+                groups = sorted.asSequence()
+            }
+
+            if (skip > 0) groups = groups.drop(skip)
+            if (take != null) groups = groups.take(take)
+
+            yieldAll(groups)
         }
-        return groups.map { grp ->
-            GroupProjectionScope(grp).apply(proj).build()
-        }
+
+        return JsonStream(
+            rawFactory = {
+                val gs = groupSequence()
+                if (proj == null) {
+                    gs.map { grp ->
+                        val map: JMMap = LinkedHashMap(3)
+                        map["key"] = grp.key
+                        map["count"] = grp.count
+                        map["items"] = grp.rows
+                        map
+                    }
+                } else {
+                    gs.map { grp -> GroupProjectionScope(grp, isolate = false).apply(proj).build() }
+                }
+            },
+            isolatedFactory = {
+                val gs = groupSequence()
+                if (proj == null) {
+                    gs.map { grp ->
+                        shape {
+                            "key" to grp.key.deepCopy()
+                            "count" to grp.count
+                            "items" to grp.rows.map { it.deepCopy() }
+                        }
+                    }
+                } else {
+                    gs.map { grp -> GroupProjectionScope(grp, isolate = true).apply(proj).build() }
+                }
+            }
+        )
     }
+
+    internal fun execute(): List<JMMap> = buildStream().toList()
 }
 
 /**
  * Projection scope for shaping each aggregated [QueryGroup] in [GroupQueryBuilder.select].
+ *
+ * Implements [JsonScope] so untyped `Any?` accessors work directly inside `select { ... }`.
  */
-class GroupProjectionScope<K>(val group: QueryGroup<K>) {
+class GroupProjectionScope<K> internal constructor(
+    val group: QueryGroup<K>,
+    private val isolate: Boolean
+) : JsonScope {
+    /** Creates an isolating [GroupProjectionScope] for [group]. */
+    constructor(group: QueryGroup<K>) : this(group, isolate = true)
+
     private val out: JMMap = LinkedHashMap()
+
+    private fun prepare(value: Any?): Any? = when (value) {
+        is JsonStream -> if (isolate) value.toList() else value.openSequence(isolate = false).toList()
+        else -> if (isolate) value.deepCopy() else value
+    }
 
     /** Assigns a group key, aggregate metric, or computed [value] to this destination path. */
     infix fun String.to(value: Any?) {
-        out.putAt(this, value.deepCopy())
+        out.putAt(this, prepare(value))
     }
 
     /** Conditionally includes a field only if [value] is non-null. */
     infix fun String.toIfNotNull(value: Any?) {
-        if (value != null) out.putAt(this, value.deepCopy())
+        if (value != null) out.putAt(this, prepare(value))
     }
 
     internal fun build(): JMMap = out

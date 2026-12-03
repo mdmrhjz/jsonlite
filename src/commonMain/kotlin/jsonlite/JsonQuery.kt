@@ -35,132 +35,62 @@ fun Map<*, *>.pick(path: String): Any? = evalPick(this, path)
  */
 fun List<*>.pick(path: String): Any? = evalPick(this, path)
 
-/**
- * Returns the [String] at [path] in this map, or `null` if missing or not a string.
- *
- * @param path Path expression to evaluate.
- */
+/** Returns the [String] at [path] in this map, or `null` if missing or not a string. */
 fun Map<*, *>.str(path: String): String? = evalPick(this, path) as? String
 
-/**
- * Returns the [String] at [path] in this list, or `null` if missing or not a string.
- *
- * @param path Path expression to evaluate.
- */
+/** Returns the [String] at [path] in this list, or `null` if missing or not a string. */
 fun List<*>.str(path: String): String? = evalPick(this, path) as? String
 
 /**
  * Returns the exact [Int] at [path] in this map, or `null` if missing, non-integral,
  * or outside `Int.MIN_VALUE..Int.MAX_VALUE` (never wraps or saturates).
- *
- * @param path Path expression to evaluate.
  */
 fun Map<*, *>.int(path: String): Int? = evalInt(evalPick(this, path))
 
 /**
  * Returns the exact [Int] at [path] in this list, or `null` if missing, non-integral,
  * or outside `Int.MIN_VALUE..Int.MAX_VALUE` (never wraps or saturates).
- *
- * @param path Path expression to evaluate.
  */
 fun List<*>.int(path: String): Int? = evalInt(evalPick(this, path))
 
 /**
  * Returns the exact [Long] at [path] in this map, or `null` if missing, non-integral,
  * or outside `Long.MIN_VALUE..Long.MAX_VALUE` (never wraps or saturates).
- *
- * @param path Path expression to evaluate.
  */
 fun Map<*, *>.long(path: String): Long? = evalLong(evalPick(this, path))
 
 /**
  * Returns the exact [Long] at [path] in this list, or `null` if missing, non-integral,
  * or outside `Long.MIN_VALUE..Long.MAX_VALUE` (never wraps or saturates).
- *
- * @param path Path expression to evaluate.
  */
 fun List<*>.long(path: String): Long? = evalLong(evalPick(this, path))
 
-/**
- * Returns the finite [Double] at [path] in this map, or `null` if missing, non-numeric, or non-finite.
- *
- * @param path Path expression to evaluate.
- */
+/** Returns the finite [Double] at [path] in this map, or `null` if missing, non-numeric, or non-finite. */
 fun Map<*, *>.dbl(path: String): Double? = evalDbl(evalPick(this, path))
 
-/**
- * Returns the finite [Double] at [path] in this list, or `null` if missing, non-numeric, or non-finite.
- *
- * @param path Path expression to evaluate.
- */
+/** Returns the finite [Double] at [path] in this list, or `null` if missing, non-numeric, or non-finite. */
 fun List<*>.dbl(path: String): Double? = evalDbl(evalPick(this, path))
 
-/**
- * Returns a lossless [JsonNumber] at [path] in this map, or `null` if missing or not a finite number.
- *
- * @param path Path expression to evaluate.
- */
+/** Returns a lossless [JsonNumber] at [path] in this map, or `null` if missing or not a finite number. */
 fun Map<*, *>.num(path: String): JsonNumber? = evalNum(evalPick(this, path))
 
-/**
- * Returns a lossless [JsonNumber] at [path] in this list, or `null` if missing or not a finite number.
- *
- * @param path Path expression to evaluate.
- */
+/** Returns a lossless [JsonNumber] at [path] in this list, or `null` if missing or not a finite number. */
 fun List<*>.num(path: String): JsonNumber? = evalNum(evalPick(this, path))
 
-/**
- * Returns the [Boolean] at [path] in this map, or `null` if missing or not a boolean.
- *
- * @param path Path expression to evaluate.
- */
+/** Returns the [Boolean] at [path] in this map, or `null` if missing or not a boolean. */
 fun Map<*, *>.bool(path: String): Boolean? = evalPick(this, path) as? Boolean
 
-/**
- * Returns the [Boolean] at [path] in this list, or `null` if missing or not a boolean.
- *
- * @param path Path expression to evaluate.
- */
+/** Returns the [Boolean] at [path] in this list, or `null` if missing or not a boolean. */
 fun List<*>.bool(path: String): Boolean? = evalPick(this, path) as? Boolean
 
-/**
- * Returns all JSON object maps in the list at [path] within this map, ignoring non-map elements.
- *
- * @param path Path expression pointing to a JSON array.
- * @return List of [JMap] entries, or an empty list if [path] is missing or not a list.
- */
+/** Returns all JSON object maps in the list at [path] within this map, ignoring non-map elements. */
 fun Map<*, *>.objs(path: String): List<JMap> = evalObjs(this, path)
 
-/**
- * Returns all JSON object maps in the list at [path] within this list, ignoring non-map elements.
- *
- * @param path Path expression pointing to a JSON array.
- * @return List of [JMap] entries, or an empty list if [path] is missing or not a list.
- */
+/** Returns all JSON object maps in the list at [path] within this list, ignoring non-map elements. */
 fun List<*>.objs(path: String): List<JMap> = evalObjs(this, path)
 
-/**
- * Recursively collects all values associated with [key] anywhere in this map
- * in pre-order depth-first order.
- *
- * @param key Exact object key name to search for.
- * @return All matched values (including explicit `null` values), or an empty list if none are found.
- * @throws IllegalArgumentException if a circular reference or the maximum traversal depth is exceeded.
- */
-fun Map<*, *>.findAll(key: String): List<Any?> = evalFindAll(this, key)
-
-/**
- * Recursively collects all values associated with [key] anywhere in this list
- * in pre-order depth-first order.
- *
- * @param key Exact object key name to search for.
- * @return All matched values (including explicit `null` values), or an empty list if none are found.
- * @throws IllegalArgumentException if a circular reference or the maximum traversal depth is exceeded.
- */
-fun List<*>.findAll(key: String): List<Any?> = evalFindAll(this, key)
-
 // -----------------------------------------------------------------------------
-// Internal evaluation engines (shared with JsonScope & RelationalScope)
+// Internal evaluation engines (shared with JsonScope, JsonStream, RelationalScope)
 // -----------------------------------------------------------------------------
 
 private const val LONG_MIN_DOUBLE = -9223372036854775808.0 // -2^63 (exact in IEEE 754)
@@ -232,6 +162,98 @@ private fun sliceList(list: List<*>, rawStart: Int?, rawEnd: Int?): List<Any?> {
     return if (start > end) emptyList() else list.subList(start, end + 1).toList()
 }
 
+/**
+ * Lazily streams [JMap] objects located at [path] without allocating intermediate lists.
+ *
+ * - For direct paths without projections (e.g., `"users"`, `"data.orders"`), resolves the
+ *   target list in O(depth) and streams its [JMap] elements directly.
+ * - For paths containing projections (e.g., `"users[0..10]"`, `"depts[*].employees[*]"`),
+ *   fans out lazily across slices/wildcards so downstream `limit`/`firstOrNull` short-circuits
+ *   before visiting untouched branches.
+ */
+internal fun evalObjSequence(root: Any?, path: String): Sequence<JMap> {
+    val steps = parseReadPath(path) ?: return emptySequence()
+    val hasProjection = steps.any {
+        it is ReadStep.Wildcard || it is ReadStep.Slice || it is ReadStep.MultiIndex
+    }
+
+    if (!hasProjection) {
+        val target = evalSteps(root, steps, stepIndex = 0)
+        return (target as? List<*>)?.asSequence()?.filterIsInstance<JMap>() ?: emptySequence()
+    }
+
+    return evalProjectedSequence(root, steps, stepIndex = 0).filterIsInstance<JMap>()
+}
+
+private fun evalProjectedSequence(
+    node: Any?,
+    steps: List<ReadStep>,
+    stepIndex: Int
+): Sequence<Any?> = sequence {
+    if (stepIndex == steps.size) {
+        yield(node)
+        return@sequence
+    }
+    if (node == null) return@sequence
+
+    when (val step = steps[stepIndex]) {
+        is ReadStep.Key -> {
+            val next = (node as? Map<*, *>)?.get(step.name) ?: return@sequence
+            yieldAll(evalProjectedSequence(next, steps, stepIndex + 1))
+        }
+        is ReadStep.Index -> {
+            val list = node as? List<*> ?: return@sequence
+            val resolved = resolveExistingIndex(list.size, step.index) ?: return@sequence
+            yieldAll(evalProjectedSequence(list[resolved], steps, stepIndex + 1))
+        }
+        is ReadStep.Wildcard -> {
+            val list = node as? List<*> ?: return@sequence
+            val nextStep = steps.getOrNull(stepIndex + 1)
+            if (nextStep != null && nextStep !is ReadStep.Key) {
+                // Chained bracket directly on projected list (e.g. users[*][0])
+                yieldAll(evalProjectedSequence(list, steps, stepIndex + 1))
+            } else {
+                for (item in list) {
+                    yieldAll(evalProjectedSequence(item, steps, stepIndex + 1))
+                }
+            }
+        }
+        is ReadStep.Slice -> {
+            val list = node as? List<*> ?: return@sequence
+            if (list.isEmpty()) return@sequence
+            val resolvedStart = step.start?.let { if (it < 0) list.size + it else it } ?: 0
+            val resolvedEnd = step.end?.let { if (it < 0) list.size + it else it } ?: list.lastIndex
+            val start = resolvedStart.coerceAtLeast(0)
+            val end = resolvedEnd.coerceAtMost(list.lastIndex)
+            if (start > end) return@sequence
+
+            val nextStep = steps.getOrNull(stepIndex + 1)
+            if (nextStep != null && nextStep !is ReadStep.Key) {
+                yieldAll(evalProjectedSequence(list.subList(start, end + 1), steps, stepIndex + 1))
+            } else {
+                for (i in start..end) {
+                    yieldAll(evalProjectedSequence(list[i], steps, stepIndex + 1))
+                }
+            }
+        }
+        is ReadStep.MultiIndex -> {
+            val list = node as? List<*> ?: return@sequence
+            val nextStep = steps.getOrNull(stepIndex + 1)
+            if (nextStep != null && nextStep !is ReadStep.Key) {
+                val selected = step.indices.mapNotNull { idx ->
+                    resolveExistingIndex(list.size, idx)?.let { list[it] }
+                }
+                yieldAll(evalProjectedSequence(selected, steps, stepIndex + 1))
+            } else {
+                for (idx in step.indices) {
+                    val resolved = resolveExistingIndex(list.size, idx) ?: continue
+                    yieldAll(evalProjectedSequence(list[resolved], steps, stepIndex + 1))
+                }
+            }
+        }
+    }
+}
+
 /** Strictly converts [value] to an exact [Int] without wrapping or saturating. */
 internal fun evalInt(value: Any?): Int? = when (value) {
     is JsonNumber -> value.toExactIntOrNull()
@@ -283,92 +305,5 @@ internal fun evalNum(value: Any?): JsonNumber? = when (value) {
 }
 
 /** Resolves [path] against [root] and returns all [JMap] elements from the resulting list. */
-@Suppress("UNCHECKED_CAST")
 internal fun evalObjs(root: Any?, path: String): List<JMap> =
-    (evalPick(root, path) as? List<*>).orEmpty().mapNotNull { it as? JMap }
-
-private sealed interface FindFrame {
-    val container: Any
-
-    class MapFrame(
-        override val container: Any,
-        val entries: List<Map.Entry<*, *>>,
-        var index: Int = 0
-    ) : FindFrame
-
-    class ListFrame(
-        override val container: Any,
-        val items: List<*>,
-        var index: Int = 0
-    ) : FindFrame
-}
-
-/**
- * Iterative DFS pre-order search for [key] with cycle detection and nesting depth guards.
- */
-internal fun evalFindAll(root: Any?, key: String): List<Any?> {
-    if (root !is Map<*, *> && root !is List<*>) return emptyList()
-
-    val results = ArrayList<Any?>()
-    val stack = ArrayList<FindFrame>()
-
-    fun pushContainer(node: Any?) {
-        when (node) {
-            is Map<*, *> -> {
-                if (stack.size >= MAX_TRAVERSAL_DEPTH) {
-                    throw IllegalArgumentException(
-                        "Maximum findAll nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
-                    )
-                }
-                for (frame in stack) {
-                    if (frame.container === node) {
-                        throw IllegalArgumentException("Circular reference detected during findAll")
-                    }
-                }
-                if (node.isNotEmpty()) {
-                    stack += FindFrame.MapFrame(node, node.entries.toList())
-                }
-            }
-            is List<*> -> {
-                if (stack.size >= MAX_TRAVERSAL_DEPTH) {
-                    throw IllegalArgumentException(
-                        "Maximum findAll nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
-                    )
-                }
-                for (frame in stack) {
-                    if (frame.container === node) {
-                        throw IllegalArgumentException("Circular reference detected during findAll")
-                    }
-                }
-                if (node.isNotEmpty()) {
-                    stack += FindFrame.ListFrame(node, node)
-                }
-            }
-        }
-    }
-
-    pushContainer(root)
-
-    while (stack.isNotEmpty()) {
-        when (val frame = stack.last()) {
-            is FindFrame.MapFrame -> {
-                if (frame.index == frame.entries.size) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
-                    val entry = frame.entries[frame.index++]
-                    if (entry.key == key) results += entry.value
-                    pushContainer(entry.value)
-                }
-            }
-            is FindFrame.ListFrame -> {
-                if (frame.index == frame.items.size) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
-                    pushContainer(frame.items[frame.index++])
-                }
-            }
-        }
-    }
-
-    return results
-}
+    evalObjSequence(root, path).toList()

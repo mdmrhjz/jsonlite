@@ -370,3 +370,102 @@ fun assertJsonMatches(expectedJson: String, actualJson: String) {
     }
 }
 ```
+
+---
+
+## 8. Fused Lazy Streaming, Stream-to-Stream Joins & Zero-Copy Serialization (`JsonStream`)
+
+**Problem:** A large JSON payload contains thousands of `customers` and `orders`. We want to filter `customers` lazily, join `orders` against that filtered stream, aggregate by customer name, and serialize directly to JSON—without allocating intermediate `List<JMMap>` buffers or deep-copying rows that get filtered out.
+
+```kotlin
+val db = parseJsonObject(
+    """
+    {
+      "customers": [
+        { "id": 1, "name": "Ada",   "tier": "pro" },
+        { "id": 2, "name": "Grace", "tier": "free" },
+        { "id": 3, "name": "Linus", "tier": "pro" }
+      ],
+      "orders": [
+        { "id": 10, "cid": 1, "amount": 19.95, "status": "paid" },
+        { "id": 11, "cid": 1, "amount": 0.05,  "status": "paid" },
+        { "id": 12, "cid": 2, "amount": 50.00, "status": "paid" },
+        { "id": 13, "cid": 3, "amount": 99.00, "status": "refunded" }
+      ]
+    }
+    """.trimIndent(),
+    JsonParseOptions(numberMode = NumberMode.EXACT)
+)
+
+// 1. Lazy stream of pro customers (no list allocated)
+val proCustomers = db.stream("customers") {
+    where { it.str("tier") == "pro" }
+}
+
+// 2. Join orders against the lazy stream and group — still zero work done until a terminal runs
+val summaryStream = db.stream("orders") {
+    where { it.str("status") == "paid" }
+    innerJoin(proCustomers, { it.int("cid") }, { it.int("id") }, "cust")
+}.groupBy({ it.str("cust.name")!! }) {
+    select {
+        "name" to group.key
+        "count" to group.count
+        "total" to group.sumExact("amount")
+    }
+}
+
+// 3. Stream directly to JSON text with zero intermediate List or deepCopy allocations
+println(summaryStream.toJsonString())
+// -> [{"name":"Ada","count":2,"total":20.00}]
+
+// Or short-circuit on the first 2 matching rows across nested wildcards
+val topPaid = db.stream("orders") {
+    where { it.str("status") == "paid" }
+    limit(2)
+}.toList()
+```
+
+---
+
+## 9. Lazy Tree Walking & Short-Circuiting Log Triage (`walk`, `findAllSeq`, `streamAll`)
+
+**Problem:** A deeply nested diagnostic dump contains `logs` arrays scattered across dozens of services. We want to locate the first `"error"` entry (and its exact JSON path) and stop walking the tree immediately—without scanning the rest of the document or pre-computing paths for skipped nodes.
+
+```kotlin
+val dump = parseJsonObject(
+    """
+    {
+      "services": {
+        "auth.v2": {
+          "logs": [
+            { "level": "info",  "msg": "started" },
+            { "level": "error", "msg": "token expired" },
+            { "level": "error", "msg": "never reached" }
+          ]
+        },
+        "billing": {
+          "logs": [
+            { "level": "error", "msg": "timeout" }
+          ]
+        }
+      }
+    }
+    """.trimIndent()
+)
+
+// 1. Lazy DFS walk — `.path` is only formatted for the matched node
+val firstErrNode = dump.walk().firstOrNull { it.key == "level" && it.value == "error" }
+println("First error at: ${firstErrNode?.path}")
+// -> services."auth.v2".logs[1].level
+
+// 2. Fuse recursive key search (`streamAll`) with relational filtering + short-circuiting `limit(1)`
+val firstErrEntry = dump.streamAll("logs") {
+    where { it.str("level") == "error" }
+    limit(1)
+}.firstOrNull()
+println("First error message: ${firstErrEntry?.str("msg")}")
+// -> token expired
+
+// 3. Lazy sequence of values for a key without building a full List
+val firstMessage = dump.findAllSeq("msg").firstOrNull() // "started"
+```
