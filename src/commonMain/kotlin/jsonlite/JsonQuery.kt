@@ -71,23 +71,56 @@ private val PATH_FALLBACK = Any()
 /** Evaluates a read [path] against [root], returning `null` if invalid or unresolved. */
 internal fun evalPick(root: Any?, path: String): Any? {
     if (root == null || path.isEmpty()) return null
-    if (isSimpleKey(path)) return (root as? Map<*, *>)?.get(path)
-    val fast = walkSimpleNestedPath(root, path)
+    val len = path.length
+    var pos = 0
+    while (pos < len) {
+        val c = path[pos]
+        if (c == '.' || c == '[') {
+            return evalPickNestedOrComplex(root, path, pos)
+        }
+        if (c == ']' || c == '"' || c == '\'' || c == '\\' || c.code < 0x20) {
+            return evalPickComplex(root, path)
+        }
+        pos++
+    }
+    return (root as? Map<*, *>)?.get(path)
+}
+
+private fun evalPickNestedOrComplex(root: Any, path: String, firstDelimPos: Int): Any? {
+    val fast = walkSimpleNestedPath(root, path, firstDelimPos)
     if (fast !== PATH_FALLBACK) return fast
+    return evalPickComplex(root, path)
+}
+
+private fun evalPickComplex(root: Any, path: String): Any? {
     val steps = parseReadPath(path) ?: return null
     return evalSteps(root, steps, stepIndex = 0)
 }
 
 /**
  * Single-pass zero-allocation walker for common unquoted nested paths (e.g. `org.users[0].name`,
- * `[0].id`, `matrix[-1][2]`). Returns [PATH_FALLBACK] if quotes, escapes, wildcards, slices,
- * multi-indices, or malformed syntax are encountered so [parseReadPath] handles them identically.
+ * `[0].id`, `matrix[-1][2]`). Resumes from [firstDelimPos] (avoiding re-scanning the first segment)
+ * and returns [PATH_FALLBACK] if quotes, escapes, wildcards, slices, multi-indices, or malformed
+ * syntax are encountered so [parseReadPath] handles them identically.
  */
-private fun walkSimpleNestedPath(root: Any, path: String): Any? {
+private fun walkSimpleNestedPath(root: Any, path: String, firstDelimPos: Int): Any? {
     val len = path.length
-    var pos = 0
-    var current: Any? = root
-    var expectNext = true
+    var pos: Int
+    var current: Any?
+    var expectNext: Boolean
+
+    if (firstDelimPos > 0) {
+        val map = root as? Map<*, *> ?: return null
+        current = map[path.substring(0, firstDelimPos)] ?: return null
+        pos = firstDelimPos
+        expectNext = false
+    } else {
+        // Leading '.' is invalid; leading '[' is handled at pos == 0 below
+        if (path[0] == '.') return PATH_FALLBACK
+        current = root
+        pos = 0
+        expectNext = true
+    }
 
     while (pos < len) {
         if (expectNext) {
@@ -174,7 +207,7 @@ private fun parseSimpleIntSlice(s: String, start: Int, end: Int): Int? {
     return if (neg) acc else if (acc == Int.MIN_VALUE) null else -acc
 }
 
-private fun evalSteps(node: Any?, steps: List<ReadStep>, stepIndex: Int): Any? {
+internal fun evalSteps(node: Any?, steps: List<ReadStep>, stepIndex: Int): Any? {
     if (stepIndex == steps.size) return node
     if (node == null) return null
 
@@ -236,35 +269,43 @@ private fun sliceList(list: List<*>, rawStart: Int?, rawEnd: Int?): List<Any?> {
 
 /** Strictly converts [value] to an exact [Int] without wrapping or saturating. */
 internal fun evalInt(value: Any?): Int? = when (value) {
-    is JsonNumber -> value.toExactIntOrNull()
     is Long -> if (value in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) value.toInt() else null
-    is Number -> {
-        val d = value.toDouble()
-        if (d.isFinite() && d >= Int.MIN_VALUE.toDouble() && d <= Int.MAX_VALUE.toDouble()) {
-            val i = d.toInt()
-            if (i.toDouble() == d) i else null
-        } else {
-            null
-        }
-    }
+    is JsonNumber -> value.toExactIntOrNull()
+    // Double/Float MUST precede Int so Kotlin/JS never misclassifies fractional/OOB/NaN numbers as Int.
+    is Double -> doubleToExactIntOrNull(value)
+    is Float -> doubleToExactIntOrNull(value.toDouble())
+    is Int -> value
+    is Number -> doubleToExactIntOrNull(value.toDouble())
     else -> null
 }
 
+private fun doubleToExactIntOrNull(d: Double): Int? =
+    if (d.isFinite() && d >= Int.MIN_VALUE.toDouble() && d <= Int.MAX_VALUE.toDouble()) {
+        val i = d.toInt()
+        if (i.toDouble() == d) i else null
+    } else {
+        null
+    }
+
 /** Strictly converts [value] to an exact [Long] without wrapping or saturating. */
 internal fun evalLong(value: Any?): Long? = when (value) {
-    is JsonNumber -> value.toExactLongOrNull()
     is Long -> value
-    is Number -> {
-        val d = value.toDouble()
-        if (d.isFinite() && d >= LONG_MIN_DOUBLE && d < LONG_MAX_PLUS_ONE_DOUBLE) {
-            val l = d.toLong()
-            if (l.toDouble() == d) l else null
-        } else {
-            null
-        }
-    }
+    is JsonNumber -> value.toExactLongOrNull()
+    // Double/Float MUST precede Int so Kotlin/JS never misclassifies fractional/OOB/NaN numbers as Int.
+    is Double -> doubleToExactLongOrNull(value)
+    is Float -> doubleToExactLongOrNull(value.toDouble())
+    is Int -> value.toLong()
+    is Number -> doubleToExactLongOrNull(value.toDouble())
     else -> null
 }
+
+private fun doubleToExactLongOrNull(d: Double): Long? =
+    if (d.isFinite() && d >= LONG_MIN_DOUBLE && d < LONG_MAX_PLUS_ONE_DOUBLE) {
+        val l = d.toLong()
+        if (l.toDouble() == d) l else null
+    } else {
+        null
+    }
 
 /** Converts [value] to a finite [Double], or returns `null`. */
 internal fun evalDbl(value: Any?): Double? = when (value) {

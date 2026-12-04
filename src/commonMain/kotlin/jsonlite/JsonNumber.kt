@@ -168,29 +168,38 @@ private enum class NonFiniteNumber { NAN, POS_INF, NEG_INF }
 private const val CANON_LONG_MIN_DBL = -4294967296.0 * 2147483648.0 // -2^63 (exact in IEEE 754)
 private const val CANON_LONG_MAX_PLUS_ONE_DBL = 4294967296.0 * 2147483648.0 // +2^63 (exact in IEEE 754)
 
+/** Computes a HashMap/LinkedHashMap initial capacity that avoids rehashing at the default 0.75 load factor. */
+internal fun mapCapacity(expectedSize: Int): Int = when {
+    expectedSize < 3 -> 4
+    expectedSize < 1_073_741_824 -> (expectedSize / 0.75f).toInt() + 1
+    else -> Int.MAX_VALUE
+}
+
 internal fun toCanonicalNumberOrNull(value: Any?): Any? = when (value) {
-    is JsonNumber -> value.toExactLongOrNull() ?: parseNormalizedSci(value.raw)
     is Long -> value
-    is Number -> {
-        // NOTE: On Kotlin/JS, Int and Double erase to the same JS number type; always inspect Double safely first.
-        val d = value.toDouble()
-        when {
-            d.isFinite() -> {
-                if (d == 0.0) {
-                    0L // Unifies +0.0 and -0.0 with 0L and JsonNumber("-0")
-                } else if (d >= CANON_LONG_MIN_DBL && d < CANON_LONG_MAX_PLUS_ONE_DBL) {
-                    val l = d.toLong()
-                    if (l.toDouble() == d) l else parseNormalizedSci(value.toString())
-                } else {
-                    parseNormalizedSci(value.toString())
-                }
-            }
-            d.isNaN() -> NonFiniteNumber.NAN
-            d > 0.0 -> NonFiniteNumber.POS_INF
-            else -> NonFiniteNumber.NEG_INF
+    is JsonNumber -> value.toExactLongOrNull() ?: parseNormalizedSci(value.raw)
+    // Double/Float MUST precede Int so Kotlin/JS routes all JS numbers through finite/NaN/Infinity checks.
+    is Double -> canonicalizeFiniteOrNonFiniteDouble(value, value)
+    is Float -> canonicalizeFiniteOrNonFiniteDouble(value.toDouble(), value)
+    is Int -> value.toLong()
+    is Number -> canonicalizeFiniteOrNonFiniteDouble(value.toDouble(), value)
+    else -> null
+}
+
+private fun canonicalizeFiniteOrNonFiniteDouble(d: Double, original: Number): Any = when {
+    d.isFinite() -> {
+        if (d == 0.0) {
+            0L // Unifies +0.0 and -0.0 with 0L and JsonNumber("-0")
+        } else if (d >= CANON_LONG_MIN_DBL && d < CANON_LONG_MAX_PLUS_ONE_DBL) {
+            val l = d.toLong()
+            if (l.toDouble() == d) l else parseNormalizedSci(original.toString())
+        } else {
+            parseNormalizedSci(original.toString())
         }
     }
-    else -> null
+    d.isNaN() -> NonFiniteNumber.NAN
+    d > 0.0 -> NonFiniteNumber.POS_INF
+    else -> NonFiniteNumber.NEG_INF
 }
 
 /**
@@ -335,7 +344,7 @@ internal fun canonicalizeKey(value: Any?, maxDepth: Int = MAX_TRAVERSAL_DEPTH): 
             }
             is Map<*, *> -> {
                 checkEnter(v)
-                val target = CanonicalMap(LinkedHashMap(v.size))
+                val target = CanonicalMap(LinkedHashMap(mapCapacity(v.size)))
                 if (v.isNotEmpty()) {
                     stack += CanonFrame.MapFrame(v, target, v.entries.iterator())
                 } else {
@@ -414,71 +423,104 @@ internal fun jsonValuesEqual(
     right: Any?,
     maxDepth: Int = MAX_TRAVERSAL_DEPTH
 ): Boolean {
-    val stack = ArrayList<EqFrame>()
+    if (left === right) return true
+    if (left == null || right == null) return false
+    if (left is String) return right is String && left == right
+    if (left is Boolean) return right is Boolean && left == right
 
-    fun compareOrPush(l: Any?, r: Any?): Boolean {
-        if (l === r) return true
-        if (l == null || r == null) return false
+    var stack: ArrayList<EqFrame>? = null
+
+    fun compareOrPush(l: Any?, r: Any?): Int {
+        // Returns: 0 = not equal, 1 = equal scalar/empty, 2 = pushed child frame
+        if (l === r) return 1
+        if (l == null || r == null) return 0
+        if (l is String) return if (r is String && l == r) 1 else 0
+        if (l is Boolean) return if (r is Boolean && l == r) 1 else 0
 
         val lNum = toCanonicalNumberOrNull(l)
         val rNum = toCanonicalNumberOrNull(r)
         if (lNum != null || rNum != null) {
-            return lNum != null && rNum != null && lNum == rNum
+            return if (lNum != null && rNum != null && lNum == rNum) 1 else 0
         }
 
         if (l is Map<*, *> && r is Map<*, *>) {
-            if (l.size != r.size) return false
-            if (l.isEmpty()) return true
-            if (stack.size >= maxDepth) {
+            if (l.size != r.size) return 0
+            if (l.isEmpty()) return 1
+            val st = stack ?: ArrayList<EqFrame>().also { stack = it }
+            if (st.size >= maxDepth) {
                 throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
             }
-            for (frame in stack) {
+            for (frame in st) {
                 if (frame.left === l || frame.right === r) {
                     throw IllegalArgumentException("Circular reference detected during value comparison")
                 }
             }
-            stack += EqFrame.MapFrame(l, r, l.entries.iterator())
-            return true
+            st += EqFrame.MapFrame(l, r, l.entries.iterator())
+            return 2
         }
 
         if (l is List<*> && r is List<*>) {
-            if (l.size != r.size) return false
-            if (l.isEmpty()) return true
-            if (stack.size >= maxDepth) {
+            if (l.size != r.size) return 0
+            if (l.isEmpty()) return 1
+            val st = stack ?: ArrayList<EqFrame>().also { stack = it }
+            if (st.size >= maxDepth) {
                 throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
             }
-            for (frame in stack) {
+            for (frame in st) {
                 if (frame.left === l || frame.right === r) {
                     throw IllegalArgumentException("Circular reference detected during value comparison")
                 }
             }
-            stack += EqFrame.ListFrame(l, r)
-            return true
+            st += EqFrame.ListFrame(l, r)
+            return 2
         }
 
-        return l == r
+        return if (l == r) 1 else 0
     }
 
-    if (!compareOrPush(left, right)) return false
+    val rootRes = compareOrPush(left, right)
+    if (rootRes == 0) return false
+    if (rootRes == 1) return true
 
-    while (stack.isNotEmpty()) {
-        when (val frame = stack.last()) {
+    val st = stack!!
+    while (st.isNotEmpty()) {
+        when (val frame = st.last()) {
             is EqFrame.MapFrame -> {
-                if (!frame.iterator.hasNext()) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
-                    val entry = frame.iterator.next()
-                    if (!frame.right.containsKey(entry.key)) return false
-                    if (!compareOrPush(entry.value, frame.right[entry.key])) return false
+                val iter = frame.iterator
+                val rightMap = frame.right
+                var pushed = false
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    val k = entry.key
+                    val lv = entry.value
+                    val rv = rightMap[k]
+                    if (rv == null && !rightMap.containsKey(k)) return false
+                    when (compareOrPush(lv, rv)) {
+                        0 -> return false
+                        2 -> {
+                            pushed = true
+                            break
+                        }
+                    }
                 }
+                if (!pushed) st.removeAt(st.lastIndex)
             }
             is EqFrame.ListFrame -> {
-                if (frame.index == frame.left.size) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
+                val lList = frame.left
+                val rList = frame.right
+                val size = lList.size
+                var pushed = false
+                while (frame.index < size) {
                     val i = frame.index++
-                    if (!compareOrPush(frame.left[i], frame.right[i])) return false
+                    when (compareOrPush(lList[i], rList[i])) {
+                        0 -> return false
+                        2 -> {
+                            pushed = true
+                            break
+                        }
+                    }
                 }
+                if (!pushed) st.removeAt(st.lastIndex)
             }
         }
     }
@@ -728,10 +770,42 @@ fun Sequence<JsonNumber>.sum(): JsonNumber {
 }
 
 /** Losslessly sums finite numeric values at [path] across all JSON objects in this collection. */
-fun Iterable<JMap>.sumExact(path: String): JsonNumber = sumExactOf { it.num(path) }
+fun Iterable<JMap>.sumExact(path: String): JsonNumber {
+    if (isSimpleKey(path)) {
+        var total = JsonNumber.ZERO
+        for (row in this) {
+            val n = evalNum(row[path])
+            if (n != null) total += n
+        }
+        return total
+    }
+    val steps = parseReadPath(path) ?: return JsonNumber.ZERO
+    var total = JsonNumber.ZERO
+    for (row in this) {
+        val n = evalNum(evalSteps(row, steps, 0))
+        if (n != null) total += n
+    }
+    return total
+}
 
 /** Losslessly sums finite numeric values at [path] across all JSON objects in this sequence. */
-fun Sequence<JMap>.sumExact(path: String): JsonNumber = sumExactOf { it.num(path) }
+fun Sequence<JMap>.sumExact(path: String): JsonNumber {
+    if (isSimpleKey(path)) {
+        var total = JsonNumber.ZERO
+        for (row in this) {
+            val n = evalNum(row[path])
+            if (n != null) total += n
+        }
+        return total
+    }
+    val steps = parseReadPath(path) ?: return JsonNumber.ZERO
+    var total = JsonNumber.ZERO
+    for (row in this) {
+        val n = evalNum(evalSteps(row, steps, 0))
+        if (n != null) total += n
+    }
+    return total
+}
 
 /** Losslessly sums [JsonNumber] values extracted by [selector] across this collection (nulls count as `0`). */
 fun Iterable<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNumber {

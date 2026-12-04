@@ -79,15 +79,24 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
     }
 
     fun prepare(value: Any?): Any? = when (value) {
+        null, is String, is Number, is Boolean, is JsonNumber -> value
         is Map<*, *> -> {
             checkEnterContainer(value)
-            val copy: JMMap = LinkedHashMap(value.size)
+            val copy: JMMap = LinkedHashMap(mapCapacity(value.size))
             if (value.isNotEmpty()) {
                 stack += CopyFrame.MapFrame(value, copy, value.entries.iterator())
             }
             copy
         }
-        is Sequence<*> -> {
+        is List<*> -> {
+            checkEnterContainer(value)
+            val copy = ArrayList<Any?>(value.size)
+            if (value.isNotEmpty()) {
+                stack += CopyFrame.ListFrame(value, copy, value)
+            }
+            copy
+        }
+        is Iterable<*> -> {
             checkEnterContainer(value)
             val items = value.toList()
             val copy = ArrayList<Any?>(items.size)
@@ -96,9 +105,9 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
             }
             copy
         }
-        is Iterable<*> -> {
+        is Sequence<*> -> {
             checkEnterContainer(value)
-            val items = if (value is List<*>) value else value.toList()
+            val items = value.toList()
             val copy = ArrayList<Any?>(items.size)
             if (items.isNotEmpty()) {
                 stack += CopyFrame.ListFrame(value, copy, items)
@@ -129,31 +138,67 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
     while (stack.isNotEmpty()) {
         when (val frame = stack.last()) {
             is CopyFrame.MapFrame -> {
-                if (!frame.iterator.hasNext()) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
-                    val entry = frame.iterator.next()
-                    val k = entry.key?.toString()
-                    if (k != null) {
-                        frame.target[k] = prepare(entry.value)
+                val iter = frame.iterator
+                val target = frame.target
+                var pushed = false
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    val rawKey = entry.key ?: continue
+                    val k = if (rawKey is String) rawKey else rawKey.toString()
+                    val v = entry.value
+                    if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
+                        target[k] = v
+                    } else {
+                        val prevSize = stack.size
+                        target[k] = prepare(v)
+                        if (stack.size > prevSize) {
+                            pushed = true
+                            break
+                        }
                     }
                 }
+                if (!pushed) stack.removeAt(stack.lastIndex)
             }
             is CopyFrame.ListFrame -> {
-                if (frame.index == frame.items.size) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
-                    val item = frame.items[frame.index++]
-                    frame.target.add(prepare(item))
+                val items = frame.items
+                val target = frame.target
+                val size = items.size
+                var pushed = false
+                while (frame.index < size) {
+                    val v = items[frame.index++]
+                    if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
+                        target.add(v)
+                    } else {
+                        val prevSize = stack.size
+                        target.add(prepare(v))
+                        if (stack.size > prevSize) {
+                            pushed = true
+                            break
+                        }
+                    }
                 }
+                if (!pushed) stack.removeAt(stack.lastIndex)
             }
             is CopyFrame.ArrayFrame -> {
-                if (frame.index == frame.items.size) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
+                val items = frame.items
+                val target = frame.target
+                val size = items.size
+                var pushed = false
+                while (frame.index < size) {
                     val idx = frame.index++
-                    frame.target[idx] = prepare(frame.items[idx])
+                    val v = items[idx]
+                    if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
+                        target[idx] = v
+                    } else {
+                        val prevSize = stack.size
+                        target[idx] = prepare(v)
+                        if (stack.size > prevSize) {
+                            pushed = true
+                            break
+                        }
+                    }
                 }
+                if (!pushed) stack.removeAt(stack.lastIndex)
             }
         }
     }

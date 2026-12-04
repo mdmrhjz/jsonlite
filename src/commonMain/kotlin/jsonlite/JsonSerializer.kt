@@ -57,22 +57,41 @@ private sealed interface SerializeFrame {
 }
 
 /**
+ * Estimates an initial [StringBuilder] capacity in O(1) (peeking up to 8 top-level map values)
+ * so wrapper objects like `{"meta": ..., "items": [6000 rows]}` avoid repeated buffer doublings.
+ */
+private fun estimateInitialCapacity(root: Any?): Int = when (root) {
+    is Map<*, *> -> {
+        var est = root.size * 32
+        var inspected = 0
+        for (v in root.values) {
+            if (++inspected > 8) break
+            when (v) {
+                is Collection<*> -> est += v.size * 96
+                is Map<*, *> -> est += v.size * 48
+                is String -> est += v.length + 4
+            }
+            if (est >= 524_288) break
+        }
+        est.coerceIn(64, 524_288)
+    }
+    is Collection<*> -> (root.size * 48).coerceIn(64, 524_288)
+    is Array<*> -> (root.size * 48).coerceIn(64, 524_288)
+    is String -> (root.length + 16).coerceIn(64, 524_288)
+    else -> 64
+}
+
+/**
  * Internal serialization engine backing [Json.stringify] and `toJsonString()` extensions.
  *
+ * - 100% iterative heap-stack traversal (zero call-stack recursion).
  * - Streams [Sequence] elements directly into the output buffer without intermediate lists.
  * - Preserves `-0.0` across JVM, Native, and Kotlin/JS.
  * - Escapes unpaired UTF-16 surrogates as `\uXXXX` so raw invalid surrogates never leak.
  * - Unknown object types fall back to their [toString] representation as JSON strings.
  */
 internal fun serializeJson(root: Any?, pretty: Boolean = false, indent: String = "  "): String {
-    val initialCap = when (root) {
-        is Map<*, *> -> (root.size * 32).coerceIn(64, 65_536)
-        is Collection<*> -> (root.size * 16).coerceIn(64, 65_536)
-        is Array<*> -> (root.size * 16).coerceIn(64, 65_536)
-        is String -> (root.length + 16).coerceIn(64, 65_536)
-        else -> 64
-    }
-    val sb = StringBuilder(initialCap)
+    val sb = StringBuilder(estimateInitialCapacity(root))
     val stack = ArrayList<SerializeFrame>()
 
     fun checkEnterContainer(container: Any) {
@@ -88,12 +107,16 @@ internal fun serializeJson(root: Any?, pretty: Boolean = false, indent: String =
         }
     }
 
-    fun writeOrPush(value: Any?) {
+    fun writeScalarOrPush(value: Any?): Boolean {
         when (value) {
             null -> sb.append("null")
+            is String -> appendEscapedString(value, sb)
             is Boolean -> sb.append(value)
-            is JsonNumber -> sb.append(value.raw)
             is Long -> sb.append(value)
+            is JsonNumber -> sb.append(value.raw)
+            // NOTE: On Kotlin/JS, Int/Float/Double all erase to JS `number`, so Double/Float
+            // MUST precede Int (otherwise NaN/Infinity/-0.0 hit `is Int` on JS).
+            // On JVM/Native/Wasm, Int still hits `is Int -> sb.append(Int)` with zero String allocation.
             is Double -> {
                 require(value.isFinite()) { "Cannot serialize non-finite Double: $value" }
                 sb.append(formatFiniteNumber(value))
@@ -102,8 +125,8 @@ internal fun serializeJson(root: Any?, pretty: Boolean = false, indent: String =
                 require(value.isFinite()) { "Cannot serialize non-finite Float: $value" }
                 sb.append(formatFiniteNumber(value))
             }
+            is Int -> sb.append(value)
             is Number -> sb.append(value)
-            is String -> appendEscapedString(value, sb)
             is Map<*, *> -> {
                 checkEnterContainer(value)
                 val iter = value.entries.iterator()
@@ -117,126 +140,152 @@ internal fun serializeJson(root: Any?, pretty: Boolean = false, indent: String =
                 }
                 if (firstEntry == null) {
                     sb.append("{}")
-                } else {
-                    sb.append('{')
-                    stack += SerializeFrame.ObjectFrame(value, iter, pendingEntry = firstEntry)
+                    return false
                 }
+                sb.append('{')
+                stack += SerializeFrame.ObjectFrame(value, iter, pendingEntry = firstEntry)
+                return true
             }
             is Sequence<*> -> {
                 checkEnterContainer(value)
                 val iter = value.iterator()
                 if (!iter.hasNext()) {
                     sb.append("[]")
-                } else {
-                    sb.append('[')
-                    stack += SerializeFrame.SequenceFrame(value, iter)
+                    return false
                 }
+                sb.append('[')
+                stack += SerializeFrame.SequenceFrame(value, iter)
+                return true
             }
             is Iterable<*> -> {
                 checkEnterContainer(value)
                 val list = if (value is List<*>) value else value.toList()
                 if (list.isEmpty()) {
                     sb.append("[]")
-                } else {
-                    sb.append('[')
-                    stack += SerializeFrame.ArrayFrame(value, list)
+                    return false
                 }
+                sb.append('[')
+                stack += SerializeFrame.ArrayFrame(value, list)
+                return true
             }
             is Array<*> -> {
                 checkEnterContainer(value)
                 if (value.isEmpty()) {
                     sb.append("[]")
-                } else {
-                    sb.append('[')
-                    stack += SerializeFrame.ArrayFrame(value, value.asList())
+                    return false
                 }
+                sb.append('[')
+                stack += SerializeFrame.ArrayFrame(value, value.asList())
+                return true
             }
             // Kotlin primitive arrays do not extend Array<*>
-            is ByteArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is ShortArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is IntArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is LongArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is FloatArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is DoubleArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is BooleanArray -> pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is CharArray -> pushPrimitiveArray(value, value.map { it.toString() }, sb, stack, ::checkEnterContainer)
+            is ByteArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is ShortArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is IntArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is LongArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is FloatArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is DoubleArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is BooleanArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
+            is CharArray -> return pushPrimitiveArray(value, value.map { it.toString() }, sb, stack, ::checkEnterContainer)
             else -> appendEscapedString(value.toString(), sb)
         }
+        return false
     }
 
-    writeOrPush(root)
+    writeScalarOrPush(root)
 
     while (stack.isNotEmpty()) {
         val depth = stack.size
         when (val frame = stack.last()) {
             is SerializeFrame.ObjectFrame -> {
-                var nextEntry = frame.pendingEntry
-                if (nextEntry != null) {
-                    frame.pendingEntry = null
-                } else {
-                    while (frame.iterator.hasNext()) {
-                        val candidate = frame.iterator.next()
-                        if (candidate.key != null) {
-                            nextEntry = candidate
-                            break
+                val iter = frame.iterator
+                var pushed = false
+                while (true) {
+                    var nextEntry = frame.pendingEntry
+                    if (nextEntry != null) {
+                        frame.pendingEntry = null
+                    } else {
+                        while (iter.hasNext()) {
+                            val candidate = iter.next()
+                            if (candidate.key != null) {
+                                nextEntry = candidate
+                                break
+                            }
                         }
                     }
+                    if (nextEntry == null) break
+
+                    if (frame.count > 0) sb.append(',')
+                    frame.count++
+                    if (pretty) {
+                        sb.append('\n')
+                        repeat(depth) { sb.append(indent) }
+                    }
+                    val rawKey = nextEntry.key
+                    appendEscapedString(if (rawKey is String) rawKey else rawKey.toString(), sb)
+                    sb.append(if (pretty) ": " else ":")
+                    if (writeScalarOrPush(nextEntry.value)) {
+                        pushed = true
+                        break
+                    }
                 }
-                if (nextEntry == null) {
+                if (!pushed) {
                     stack.removeAt(stack.lastIndex)
                     if (pretty) {
                         sb.append('\n')
                         repeat(depth - 1) { sb.append(indent) }
                     }
                     sb.append('}')
-                } else {
-                    if (frame.count > 0) sb.append(',')
-                    frame.count++
-                    if (pretty) {
-                        sb.append('\n')
-                        repeat(depth) { sb.append(indent) }
-                    }
-                    appendEscapedString(nextEntry.key.toString(), sb)
-                    sb.append(if (pretty) ": " else ":")
-                    writeOrPush(nextEntry.value)
                 }
             }
             is SerializeFrame.ArrayFrame -> {
-                if (frame.index == frame.items.size) {
-                    stack.removeAt(stack.lastIndex)
-                    if (pretty) {
-                        sb.append('\n')
-                        repeat(depth - 1) { sb.append(indent) }
-                    }
-                    sb.append(']')
-                } else {
-                    val item = frame.items[frame.index]
-                    if (frame.index > 0) sb.append(',')
-                    frame.index++
+                val items = frame.items
+                val size = items.size
+                var pushed = false
+                while (frame.index < size) {
+                    val idx = frame.index++
+                    if (idx > 0) sb.append(',')
                     if (pretty) {
                         sb.append('\n')
                         repeat(depth) { sb.append(indent) }
                     }
-                    writeOrPush(item)
+                    if (writeScalarOrPush(items[idx])) {
+                        pushed = true
+                        break
+                    }
                 }
-            }
-            is SerializeFrame.SequenceFrame -> {
-                if (!frame.iterator.hasNext()) {
+                if (!pushed) {
                     stack.removeAt(stack.lastIndex)
                     if (pretty) {
                         sb.append('\n')
                         repeat(depth - 1) { sb.append(indent) }
                     }
                     sb.append(']')
-                } else {
-                    val item = frame.iterator.next()
+                }
+            }
+            is SerializeFrame.SequenceFrame -> {
+                val iter = frame.iterator
+                var pushed = false
+                while (iter.hasNext()) {
+                    val item = iter.next()
                     if (frame.count > 0) sb.append(',')
                     frame.count++
                     if (pretty) {
                         sb.append('\n')
                         repeat(depth) { sb.append(indent) }
                     }
-                    writeOrPush(item)
+                    if (writeScalarOrPush(item)) {
+                        pushed = true
+                        break
+                    }
+                }
+                if (!pushed) {
+                    stack.removeAt(stack.lastIndex)
+                    if (pretty) {
+                        sb.append('\n')
+                        repeat(depth - 1) { sb.append(indent) }
+                    }
+                    sb.append(']')
                 }
             }
         }
@@ -251,14 +300,15 @@ private fun pushPrimitiveArray(
     sb: StringBuilder,
     stack: MutableList<SerializeFrame>,
     checkEnter: (Any) -> Unit
-) {
+): Boolean {
     if (asList.isEmpty()) {
         sb.append("[]")
-    } else {
-        checkEnter(rawArray)
-        sb.append('[')
-        stack += SerializeFrame.ArrayFrame(rawArray, asList)
+        return false
     }
+    checkEnter(rawArray)
+    sb.append('[')
+    stack += SerializeFrame.ArrayFrame(rawArray, asList)
+    return true
 }
 
 private fun appendEscapedString(s: String, sb: StringBuilder) {
@@ -268,41 +318,42 @@ private fun appendEscapedString(s: String, sb: StringBuilder) {
     var runStart = 0
     while (i < len) {
         val ch = s[i]
-        if (ch == '"' || ch == '\\' || ch.code < 0x20 || ch in '\uD800'..'\uDFFF') {
-            if (i > runStart) sb.append(s, runStart, i)
-            when {
-                ch == '"' -> { sb.append("\\\""); i++ }
-                ch == '\\' -> { sb.append("\\\\"); i++ }
-                ch == '\b' -> { sb.append("\\b"); i++ }
-                ch == '\u000C' -> { sb.append("\\f"); i++ }
-                ch == '\n' -> { sb.append("\\n"); i++ }
-                ch == '\r' -> { sb.append("\\r"); i++ }
-                ch == '\t' -> { sb.append("\\t"); i++ }
-                ch.code < 0x20 -> {
-                    appendUnicodeEscape4(sb, ch.code)
-                    i++
-                }
-                ch in '\uD800'..'\uDBFF' -> {
-                    // Emit valid UTF-16 surrogate pairs together; escape lone high surrogates
-                    if (i + 1 < len && s[i + 1] in '\uDC00'..'\uDFFF') {
-                        sb.append(ch)
-                        sb.append(s[i + 1])
-                        i += 2
-                    } else {
-                        appendUnicodeEscape4(sb, ch.code)
-                        i++
-                    }
-                }
-                else -> {
-                    // Escape lone low surrogates
-                    appendUnicodeEscape4(sb, ch.code)
+        val code = ch.code
+        if (code >= 0x20 && code != 34 && code != 92 && (code < 0xD800 || code > 0xDFFF)) {
+            i++
+            continue
+        }
+        if (i > runStart) sb.append(s, runStart, i)
+        when {
+            ch == '"' -> { sb.append("\\\""); i++ }
+            ch == '\\' -> { sb.append("\\\\"); i++ }
+            ch == '\b' -> { sb.append("\\b"); i++ }
+            ch == '\u000C' -> { sb.append("\\f"); i++ }
+            ch == '\n' -> { sb.append("\\n"); i++ }
+            ch == '\r' -> { sb.append("\\r"); i++ }
+            ch == '\t' -> { sb.append("\\t"); i++ }
+            code < 0x20 -> {
+                appendUnicodeEscape4(sb, code)
+                i++
+            }
+            code in 0xD800..0xDBFF -> {
+                // Emit valid UTF-16 surrogate pairs together; escape lone high surrogates
+                if (i + 1 < len && s[i + 1].code in 0xDC00..0xDFFF) {
+                    sb.append(ch)
+                    sb.append(s[i + 1])
+                    i += 2
+                } else {
+                    appendUnicodeEscape4(sb, code)
                     i++
                 }
             }
-            runStart = i
-        } else {
-            i++
+            else -> {
+                // Escape lone low surrogates
+                appendUnicodeEscape4(sb, code)
+                i++
+            }
         }
+        runStart = i
     }
     if (len > runStart) sb.append(s, runStart, len)
     sb.append('"')

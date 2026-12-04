@@ -28,7 +28,15 @@ fun Sequence<JMap>.innerJoin(
     onLeft: JsonScope.(JMap) -> Any?,
     onRight: JsonScope.(JMap) -> Any?,
     asKey: String
-): Sequence<JMap> = joinSequence(this, right.asSequence(), JoinType.INNER, onLeft, onRight, asKey)
+): Sequence<JMap> = joinSequence(
+    this,
+    right.asSequence(),
+    JoinType.INNER,
+    onLeft,
+    onRight,
+    asKey,
+    rightSizeHint = (right as? Collection<*>)?.size ?: -1
+)
 
 /** Path-based shorthand for lazy [innerJoin] matching `left.pick(leftPath)` to `right.pick(rightPath)`. */
 fun Sequence<JMap>.innerJoin(
@@ -36,7 +44,14 @@ fun Sequence<JMap>.innerJoin(
     leftPath: String,
     rightPath: String,
     asKey: String
-): Sequence<JMap> = joinSequence(this, right, JoinType.INNER, { it.pick(leftPath) }, { it.pick(rightPath) }, asKey)
+): Sequence<JMap> = joinSequence(
+    this,
+    right,
+    JoinType.INNER,
+    compileJoinPathExtractor(leftPath),
+    compileJoinPathExtractor(rightPath),
+    asKey
+)
 
 /** Path-based shorthand for lazy [innerJoin] against an [Iterable] of JSON objects. */
 fun Sequence<JMap>.innerJoin(
@@ -44,7 +59,15 @@ fun Sequence<JMap>.innerJoin(
     leftPath: String,
     rightPath: String,
     asKey: String
-): Sequence<JMap> = joinSequence(this, right.asSequence(), JoinType.INNER, { it.pick(leftPath) }, { it.pick(rightPath) }, asKey)
+): Sequence<JMap> = joinSequence(
+    this,
+    right.asSequence(),
+    JoinType.INNER,
+    compileJoinPathExtractor(leftPath),
+    compileJoinPathExtractor(rightPath),
+    asKey,
+    rightSizeHint = (right as? Collection<*>)?.size ?: -1
+)
 
 /**
  * Lazily performs a LEFT JOIN between this sequence and [right], attaching each matched
@@ -65,7 +88,15 @@ fun Sequence<JMap>.leftJoin(
     onLeft: JsonScope.(JMap) -> Any?,
     onRight: JsonScope.(JMap) -> Any?,
     asKey: String
-): Sequence<JMap> = joinSequence(this, right.asSequence(), JoinType.LEFT, onLeft, onRight, asKey)
+): Sequence<JMap> = joinSequence(
+    this,
+    right.asSequence(),
+    JoinType.LEFT,
+    onLeft,
+    onRight,
+    asKey,
+    rightSizeHint = (right as? Collection<*>)?.size ?: -1
+)
 
 /** Path-based shorthand for lazy [leftJoin] matching `left.pick(leftPath)` to `right.pick(rightPath)`. */
 fun Sequence<JMap>.leftJoin(
@@ -73,7 +104,14 @@ fun Sequence<JMap>.leftJoin(
     leftPath: String,
     rightPath: String,
     asKey: String
-): Sequence<JMap> = joinSequence(this, right, JoinType.LEFT, { it.pick(leftPath) }, { it.pick(rightPath) }, asKey)
+): Sequence<JMap> = joinSequence(
+    this,
+    right,
+    JoinType.LEFT,
+    compileJoinPathExtractor(leftPath),
+    compileJoinPathExtractor(rightPath),
+    asKey
+)
 
 /** Path-based shorthand for lazy [leftJoin] against an [Iterable] of JSON objects. */
 fun Sequence<JMap>.leftJoin(
@@ -81,7 +119,15 @@ fun Sequence<JMap>.leftJoin(
     leftPath: String,
     rightPath: String,
     asKey: String
-): Sequence<JMap> = joinSequence(this, right.asSequence(), JoinType.LEFT, { it.pick(leftPath) }, { it.pick(rightPath) }, asKey)
+): Sequence<JMap> = joinSequence(
+    this,
+    right.asSequence(),
+    JoinType.LEFT,
+    compileJoinPathExtractor(leftPath),
+    compileJoinPathExtractor(rightPath),
+    asKey,
+    rightSizeHint = (right as? Collection<*>)?.size ?: -1
+)
 
 // -----------------------------------------------------------------------------
 // Eager isolated joins on Iterable<JMap> (returning deep-copied List<JMMap>)
@@ -167,13 +213,24 @@ fun Iterable<JMap>.leftJoin(
 
 private enum class JoinType { INNER, LEFT }
 
+/** Wraps multi-row buckets in the join hash index so 1-to-1 keys store [JMap] directly with zero list overhead. */
+private class JoinBucket(val rows: ArrayList<JMap>)
+
+private fun compileJoinPathExtractor(path: String): JsonScope.(JMap) -> Any? {
+    if (isSimpleKey(path)) return { it[path] }
+    val steps = parseReadPath(path) ?: return { null }
+    return { evalSteps(it, steps, 0) }
+}
+
+@Suppress("UNCHECKED_CAST")
 private fun joinSequence(
     left: Sequence<JMap>,
     right: Sequence<JMap>,
     type: JoinType,
     onLeft: JsonScope.(JMap) -> Any?,
     onRight: JsonScope.(JMap) -> Any?,
-    asKey: String
+    asKey: String,
+    rightSizeHint: Int = -1
 ): Sequence<JMap> {
     require(asKey.isNotEmpty()) { "Join alias key must not be empty" }
 
@@ -181,12 +238,27 @@ private fun joinSequence(
         val leftIter = left.iterator()
         if (!leftIter.hasNext()) return@sequence
 
-        // Build O(M) hash index on demand using canonical numeric keys
-        val rightIndex = LinkedHashMap<Any, MutableList<JMap>>()
+        // Build O(M) hash index on demand; 1-to-1 keys store JMap directly (zero ArrayList per unique key)
+        val rightIndex = if (rightSizeHint > 0) {
+            HashMap<Any, Any>(mapCapacity(rightSizeHint))
+        } else {
+            HashMap<Any, Any>()
+        }
+
         for (rRow in right) {
             val rawKey = JsonScope.Default.onRight(rRow) ?: continue
             val key = canonicalizeKey(rawKey) ?: continue
-            rightIndex.getOrPut(key) { ArrayList() }.add(rRow)
+            val existing = rightIndex[key]
+            when (existing) {
+                null -> rightIndex[key] = rRow
+                is JoinBucket -> existing.rows.add(rRow)
+                else -> {
+                    val bucket = ArrayList<JMap>(2)
+                    bucket.add(existing as JMap)
+                    bucket.add(rRow)
+                    rightIndex[key] = JoinBucket(bucket)
+                }
+            }
         }
 
         while (leftIter.hasNext()) {
@@ -198,18 +270,20 @@ private fun joinSequence(
             }
 
             val rawKey = JsonScope.Default.onLeft(lRow)
-            val matches = if (rawKey != null) {
+            val matched = if (rawKey != null) {
                 canonicalizeKey(rawKey)?.let { rightIndex[it] }
             } else {
                 null
             }
 
-            if (!matches.isNullOrEmpty()) {
-                for (match in matches) {
-                    yield(JoinedRowView(lRow, asKey, match))
+            when (matched) {
+                null -> if (type == JoinType.LEFT) yield(JoinedRowView(lRow, asKey, null))
+                is JoinBucket -> {
+                    for (match in matched.rows) {
+                        yield(JoinedRowView(lRow, asKey, match))
+                    }
                 }
-            } else if (type == JoinType.LEFT) {
-                yield(JoinedRowView(lRow, asKey, null))
+                else -> yield(JoinedRowView(lRow, asKey, matched as JMap))
             }
         }
     }

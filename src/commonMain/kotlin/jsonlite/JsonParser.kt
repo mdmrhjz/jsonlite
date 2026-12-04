@@ -47,6 +47,8 @@ private sealed interface ParseFrame {
 }
 
 private const val LONG_MULT_MIN = Long.MIN_VALUE / 10L // -922337203685477580L
+private const val KEY_CACHE_MASK = 127
+private const val MAX_CACHED_KEY_LEN = 64
 
 /**
  * Iterative RFC 8259 JSON parser using an explicit heap stack (zero call-stack recursion).
@@ -56,19 +58,23 @@ private class JsonParser(
     private val options: JsonParseOptions
 ) {
     private val effectiveMaxDepth = options.maxDepth.coerceAtMost(MAX_TRAVERSAL_DEPTH)
+    private val len = src.length
     private var pos = 0
+
+    // Per-parse direct-mapped key table (lazy-allocated on first object): O(1) lookup, zero global retention.
+    private var keyCache: Array<String?>? = null
 
     fun parseRoot(): Any? {
         if (options.maxDepth < 0) fail("maxDepth must be non-negative: ${options.maxDepth}")
 
         // RFC 8259 §8.1: implementations may ignore a leading UTF-8 BOM
-        if (pos < src.length && src[pos] == '\uFEFF') pos++
+        if (pos < len && src[pos] == '\uFEFF') pos++
 
         val stack = ArrayList<ParseFrame>()
 
         while (true) {
             skipWhitespace()
-            if (pos >= src.length) fail("Unexpected end of JSON input")
+            if (pos >= len) fail("Unexpected end of JSON input")
 
             var hasValue = false
             var value: Any? = null
@@ -87,7 +93,7 @@ private class JsonParser(
                         hasValue = true
                     } else {
                         if (!peek('"')) fail("Expected string key")
-                        val key = parseString()
+                        val key = parseKey()
                         skipWhitespace()
                         expect(':')
                         stack += ParseFrame.ObjectFrame(map, key)
@@ -144,7 +150,7 @@ private class JsonParser(
                                 pos++
                                 skipWhitespace()
                                 if (!peek('"')) fail("Expected string key")
-                                top.pendingKey = parseString()
+                                top.pendingKey = parseKey()
                                 skipWhitespace()
                                 expect(':')
                                 break
@@ -178,12 +184,66 @@ private class JsonParser(
 
             if (stack.isEmpty()) {
                 skipWhitespace()
-                if (pos != src.length) {
+                if (pos != len) {
                     fail("Unexpected trailing character '${src[pos]}'")
                 }
                 return value
             }
         }
+    }
+
+    /**
+     * Parses an object key using a direct-mapped per-parser cache so repeated keys across
+     * arrays of objects reuse the exact same [String] instance with zero allocation.
+     */
+    private fun parseKey(): String {
+        expect('"')
+        val start = pos
+        var hash = 0
+
+        while (pos < len) {
+            val ch = src[pos]
+            if (ch == '"') {
+                val keyLen = pos - start
+                pos++
+                if (keyLen == 0) return ""
+                if (keyLen <= MAX_CACHED_KEY_LEN) {
+                    val cache = keyCache ?: arrayOfNulls<String>(KEY_CACHE_MASK + 1).also { keyCache = it }
+                    val slot = hash and KEY_CACHE_MASK
+                    val cached = cache[slot]
+                    if (cached != null && cached.length == keyLen && regionMatches(cached, start, keyLen)) {
+                        return cached
+                    }
+                    val fresh = src.substring(start, start + keyLen)
+                    cache[slot] = fresh
+                    return fresh
+                }
+                return src.substring(start, start + keyLen)
+            }
+            if (ch == '\\') {
+                val sb = StringBuilder((pos - start) + 16)
+                if (pos > start) sb.append(src, start, pos)
+                pos++ // consume '\'
+                appendEscape(sb)
+                return parseEscapedTail(sb)
+            }
+            if (ch.code < 0x20) {
+                fail(
+                    "Unescaped control character 0x${ch.code.toString(16).padStart(2, '0')} in string",
+                    position = pos
+                )
+            }
+            hash = 31 * hash + ch.code
+            pos++
+        }
+        fail("Unterminated JSON string")
+    }
+
+    private fun regionMatches(candidate: String, srcStart: Int, count: Int): Boolean {
+        for (i in 0 until count) {
+            if (candidate[i] != src[srcStart + i]) return false
+        }
+        return true
     }
 
     /**
@@ -193,12 +253,11 @@ private class JsonParser(
     private fun parseString(): String {
         expect('"')
         val start = pos
-        val len = src.length
 
         while (pos < len) {
             val ch = src[pos]
             if (ch == '"') {
-                val res = src.substring(start, pos)
+                val res = if (pos == start) "" else src.substring(start, pos)
                 pos++
                 return res
             }
@@ -221,7 +280,6 @@ private class JsonParser(
     }
 
     private fun parseEscapedTail(sb: StringBuilder): String {
-        val len = src.length
         while (pos < len) {
             val runStart = pos
             while (pos < len) {
@@ -245,7 +303,7 @@ private class JsonParser(
     }
 
     private fun appendEscape(sb: StringBuilder) {
-        if (pos >= src.length) fail("Unterminated escape sequence")
+        if (pos >= len) fail("Unterminated escape sequence")
         val escStart = pos - 1
         when (val esc = src[pos++]) {
             '"' -> sb.append('"')
@@ -273,7 +331,7 @@ private class JsonParser(
 
         when {
             unit in '\uD800'..'\uDBFF' -> {
-                if (pos + 2 <= src.length && src[pos] == '\\' && src[pos + 1] == 'u') {
+                if (pos + 2 <= len && src[pos] == '\\' && src[pos + 1] == 'u') {
                     val savedPos = pos
                     pos += 2
                     val low = readHexCodeUnit()
@@ -316,7 +374,7 @@ private class JsonParser(
 
     /** Zero-allocation 4-hex-digit decoder for `\uXXXX` escapes. */
     private fun readHexCodeUnit(): Char {
-        if (pos + 4 > src.length) fail("Incomplete unicode escape")
+        if (pos + 4 > len) fail("Incomplete unicode escape")
         val d0 = hexVal(src[pos])
         val d1 = hexVal(src[pos + 1])
         val d2 = hexVal(src[pos + 2])
@@ -342,7 +400,6 @@ private class JsonParser(
      */
     private fun parseNumber(): Any {
         val start = pos
-        val len = src.length
         val isNeg = peek('-')
         if (isNeg) pos++
 
@@ -440,21 +497,26 @@ private class JsonParser(
     }
 
     private fun expect(ch: Char) {
-        if (pos >= src.length || src[pos] != ch) fail("Expected '$ch'")
+        if (pos >= len || src[pos] != ch) fail("Expected '$ch'")
         pos++
     }
 
-    private fun peek(ch: Char): Boolean = pos < src.length && src[pos] == ch
+    private fun peek(ch: Char): Boolean = pos < len && src[pos] == ch
 
     private fun skipWhitespace() {
-        while (pos < src.length && isJsonWhitespace(src[pos])) pos++
+        while (pos < len) {
+            val ch = src[pos]
+            if (ch > ' ') return
+            if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') {
+                pos++
+            } else {
+                return
+            }
+        }
     }
 
     private fun fail(message: String, position: Int = pos): Nothing =
         throw JsonParseException(message, position)
-
-    private fun isJsonWhitespace(ch: Char): Boolean =
-        ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
 
     private fun formatHex4(code: Int): String =
         code.toString(16).uppercase().padStart(4, '0')
