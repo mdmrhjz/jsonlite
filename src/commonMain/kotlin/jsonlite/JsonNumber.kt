@@ -64,6 +64,17 @@ data class JsonNumber(val raw: String) : Comparable<JsonNumber> {
      * Returns `null` if fractional or outside `Long.MIN_VALUE..Long.MAX_VALUE`.
      */
     internal fun toExactLongOrNull(): Long? {
+        if (raw == "-0") return 0L
+        var hasDecimalOrExp = false
+        for (i in raw.indices) {
+            val c = raw[i]
+            if (c == '.' || c == 'e' || c == 'E') {
+                hasDecimalOrExp = true
+                break
+            }
+        }
+        if (!hasDecimalOrExp) return raw.toLongOrNull()
+
         val sci = parseNormalizedSci(raw)
         if (sci.sigDigits == "0") return 0L
         val exp = sci.exp10.toIntOrNull() ?: return null
@@ -154,13 +165,26 @@ internal fun formatFiniteNumber(value: Number): String = when (value) {
 
 private enum class NonFiniteNumber { NAN, POS_INF, NEG_INF }
 
+private const val CANON_LONG_MIN_DBL = -4294967296.0 * 2147483648.0 // -2^63 (exact in IEEE 754)
+private const val CANON_LONG_MAX_PLUS_ONE_DBL = 4294967296.0 * 2147483648.0 // +2^63 (exact in IEEE 754)
+
 internal fun toCanonicalNumberOrNull(value: Any?): Any? = when (value) {
-    is JsonNumber -> parseNormalizedSci(value.raw)
-    is Long -> parseNormalizedSci(value.toString())
+    is JsonNumber -> value.toExactLongOrNull() ?: parseNormalizedSci(value.raw)
+    is Long -> value
     is Number -> {
+        // NOTE: On Kotlin/JS, Int and Double erase to the same JS number type; always inspect Double safely first.
         val d = value.toDouble()
         when {
-            d.isFinite() -> parseNormalizedSci(value.toString())
+            d.isFinite() -> {
+                if (d == 0.0) {
+                    0L // Unifies +0.0 and -0.0 with 0L and JsonNumber("-0")
+                } else if (d >= CANON_LONG_MIN_DBL && d < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                    val l = d.toLong()
+                    if (l.toDouble() == d) l else parseNormalizedSci(value.toString())
+                } else {
+                    parseNormalizedSci(value.toString())
+                }
+            }
             d.isNaN() -> NonFiniteNumber.NAN
             d > 0.0 -> NonFiniteNumber.POS_INF
             else -> NonFiniteNumber.NEG_INF
@@ -261,10 +285,10 @@ private sealed interface CanonFrame {
     class MapFrame(
         override val source: Any,
         val target: CanonicalMap,
-        val rawEntries: List<Map.Entry<*, *>>,
-        var index: Int = 0,
-        var phase: Int = 0, // 0 = process key, 1 = process value
-        var pendingKey: Any? = null
+        val iterator: Iterator<Map.Entry<*, *>>,
+        var phase: Int = 0, // 0 = advance & process key, 1 = process value
+        var pendingKey: Any? = null,
+        var pendingValue: Any? = null
     ) : CanonFrame
 }
 
@@ -312,9 +336,8 @@ internal fun canonicalizeKey(value: Any?, maxDepth: Int = MAX_TRAVERSAL_DEPTH): 
             is Map<*, *> -> {
                 checkEnter(v)
                 val target = CanonicalMap(LinkedHashMap(v.size))
-                val entries = v.entries.toList()
-                if (entries.isNotEmpty()) {
-                    stack += CanonFrame.MapFrame(v, target, entries)
+                if (v.isNotEmpty()) {
+                    stack += CanonFrame.MapFrame(v, target, v.entries.iterator())
                 } else {
                     target.finalizeHash()
                 }
@@ -338,20 +361,23 @@ internal fun canonicalizeKey(value: Any?, maxDepth: Int = MAX_TRAVERSAL_DEPTH): 
                 }
             }
             is CanonFrame.MapFrame -> {
-                if (frame.index == frame.rawEntries.size) {
-                    frame.target.finalizeHash()
-                    stack.removeAt(stack.lastIndex)
-                } else if (frame.phase == 0) {
-                    val entry = frame.rawEntries[frame.index]
-                    frame.phase = 1
-                    frame.pendingKey = prepare(entry.key)
+                if (frame.phase == 0) {
+                    if (!frame.iterator.hasNext()) {
+                        frame.target.finalizeHash()
+                        stack.removeAt(stack.lastIndex)
+                    } else {
+                        val entry = frame.iterator.next()
+                        frame.pendingValue = entry.value
+                        frame.phase = 1
+                        frame.pendingKey = prepare(entry.key)
+                    }
                 } else {
-                    val entry = frame.rawEntries[frame.index]
                     val k = frame.pendingKey
+                    val v = frame.pendingValue
                     frame.pendingKey = null
+                    frame.pendingValue = null
                     frame.phase = 0
-                    frame.index++
-                    frame.target.entries[k] = prepare(entry.value)
+                    frame.target.entries[k] = prepare(v)
                 }
             }
         }
@@ -367,8 +393,7 @@ private sealed interface EqFrame {
     class MapFrame(
         override val left: Map<*, *>,
         override val right: Map<*, *>,
-        val entries: List<Map.Entry<*, *>>,
-        var index: Int = 0
+        val iterator: Iterator<Map.Entry<*, *>>
     ) : EqFrame
 
     class ListFrame(
@@ -412,7 +437,7 @@ internal fun jsonValuesEqual(
                     throw IllegalArgumentException("Circular reference detected during value comparison")
                 }
             }
-            stack += EqFrame.MapFrame(l, r, l.entries.toList())
+            stack += EqFrame.MapFrame(l, r, l.entries.iterator())
             return true
         }
 
@@ -439,10 +464,10 @@ internal fun jsonValuesEqual(
     while (stack.isNotEmpty()) {
         when (val frame = stack.last()) {
             is EqFrame.MapFrame -> {
-                if (frame.index == frame.entries.size) {
+                if (!frame.iterator.hasNext()) {
                     stack.removeAt(stack.lastIndex)
                 } else {
-                    val entry = frame.entries[frame.index++]
+                    val entry = frame.iterator.next()
                     if (!frame.right.containsKey(entry.key)) return false
                     if (!compareOrPush(entry.value, frame.right[entry.key])) return false
                 }

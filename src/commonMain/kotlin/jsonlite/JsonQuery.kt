@@ -66,12 +66,112 @@ fun JMap.objs(path: String): List<JMap> = evalObjs(this, path)
 private const val LONG_MIN_DOUBLE = -4294967296.0 * 2147483648.0 // -2^63 (exact in IEEE 754)
 private const val LONG_MAX_PLUS_ONE_DOUBLE = 4294967296.0 * 2147483648.0 // +2^63 (exact in IEEE 754)
 
+private val PATH_FALLBACK = Any()
+
 /** Evaluates a read [path] against [root], returning `null` if invalid or unresolved. */
 internal fun evalPick(root: Any?, path: String): Any? {
-    if (root == null) return null
+    if (root == null || path.isEmpty()) return null
     if (isSimpleKey(path)) return (root as? Map<*, *>)?.get(path)
+    val fast = walkSimpleNestedPath(root, path)
+    if (fast !== PATH_FALLBACK) return fast
     val steps = parseReadPath(path) ?: return null
     return evalSteps(root, steps, stepIndex = 0)
+}
+
+/**
+ * Single-pass zero-allocation walker for common unquoted nested paths (e.g. `org.users[0].name`,
+ * `[0].id`, `matrix[-1][2]`). Returns [PATH_FALLBACK] if quotes, escapes, wildcards, slices,
+ * multi-indices, or malformed syntax are encountered so [parseReadPath] handles them identically.
+ */
+private fun walkSimpleNestedPath(root: Any, path: String): Any? {
+    val len = path.length
+    var pos = 0
+    var current: Any? = root
+    var expectNext = true
+
+    while (pos < len) {
+        if (expectNext) {
+            when (val ch = path[pos]) {
+                '"', '\'', '\\', '.', ']' -> return PATH_FALLBACK
+                '[' -> {
+                    // Leading '[' is valid only at root (e.g. "[0].id"), never right after '.'
+                    if (pos > 0) return PATH_FALLBACK
+                    val closeIdx = path.indexOf(']', startIndex = pos + 1)
+                    if (closeIdx <= pos + 1) return PATH_FALLBACK
+                    val idx = parseSimpleIntSlice(path, pos + 1, closeIdx) ?: return PATH_FALLBACK
+                    val list = current as? List<*> ?: return null
+                    val resolved = resolveExistingIndex(list.size, idx) ?: return null
+                    current = list[resolved] ?: return null
+                    pos = closeIdx + 1
+                    expectNext = false
+                }
+                else -> {
+                    val keyStart = pos
+                    while (pos < len) {
+                        val c = path[pos]
+                        if (c == '.' || c == '[') break
+                        if (c == ']' || c == '"' || c == '\'' || c == '\\' || c.code < 0x20) {
+                            return PATH_FALLBACK
+                        }
+                        pos++
+                    }
+                    val map = current as? Map<*, *> ?: return null
+                    current = map[path.substring(keyStart, pos)] ?: return null
+                    expectNext = false
+                }
+            }
+        } else {
+            when (path[pos]) {
+                '.' -> {
+                    pos++
+                    expectNext = true
+                }
+                '[' -> {
+                    val closeIdx = path.indexOf(']', startIndex = pos + 1)
+                    if (closeIdx <= pos + 1) return PATH_FALLBACK
+                    val idx = parseSimpleIntSlice(path, pos + 1, closeIdx) ?: return PATH_FALLBACK
+                    val list = current as? List<*> ?: return null
+                    val resolved = resolveExistingIndex(list.size, idx) ?: return null
+                    current = list[resolved] ?: return null
+                    pos = closeIdx + 1
+                    expectNext = false
+                }
+                else -> return PATH_FALLBACK
+            }
+        }
+    }
+
+    return if (expectNext) PATH_FALLBACK else current
+}
+
+private fun parseSimpleIntSlice(s: String, start: Int, end: Int): Int? {
+    var i = start
+    var j = end
+    while (i < j && s[i] == ' ') i++
+    while (j > i && s[j - 1] == ' ') j--
+    if (i >= j) return null
+
+    var neg = false
+    if (s[i] == '-') {
+        neg = true
+        i++
+        if (i >= j) return null
+    } else if (s[i] == '+') {
+        i++
+        if (i >= j) return null
+    }
+
+    var acc = 0
+    val multMin = Int.MIN_VALUE / 10
+    while (i < j) {
+        val c = s[i++]
+        if (c !in '0'..'9') return null
+        val d = c.code - '0'.code
+        if (acc < multMin || acc * 10 < Int.MIN_VALUE + d) return null
+        acc = acc * 10 - d
+    }
+
+    return if (neg) acc else if (acc == Int.MIN_VALUE) null else -acc
 }
 
 private fun evalSteps(node: Any?, steps: List<ReadStep>, stepIndex: Int): Any? {

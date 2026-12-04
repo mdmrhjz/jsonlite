@@ -46,6 +46,8 @@ private sealed interface ParseFrame {
     class ArrayFrame(val list: MutableList<Any?>) : ParseFrame
 }
 
+private const val LONG_MULT_MIN = Long.MIN_VALUE / 10L // -922337203685477580L
+
 /**
  * Iterative RFC 8259 JSON parser using an explicit heap stack (zero call-stack recursion).
  */
@@ -184,20 +186,59 @@ private class JsonParser(
         }
     }
 
+    /**
+     * Fast-path string scanner: bulk-slices plain unescaped strings in a single `substring`
+     * without allocating a `StringBuilder`, falling back only when an escape (`\`) is hit.
+     */
     private fun parseString(): String {
         expect('"')
-        val sb = StringBuilder()
+        val start = pos
+        val len = src.length
 
-        while (pos < src.length) {
+        while (pos < len) {
+            val ch = src[pos]
+            if (ch == '"') {
+                val res = src.substring(start, pos)
+                pos++
+                return res
+            }
+            if (ch == '\\') {
+                val sb = StringBuilder((pos - start) + 16)
+                if (pos > start) sb.append(src, start, pos)
+                pos++ // consume '\'
+                appendEscape(sb)
+                return parseEscapedTail(sb)
+            }
+            if (ch.code < 0x20) {
+                fail(
+                    "Unescaped control character 0x${ch.code.toString(16).padStart(2, '0')} in string",
+                    position = pos
+                )
+            }
+            pos++
+        }
+        fail("Unterminated JSON string")
+    }
+
+    private fun parseEscapedTail(sb: StringBuilder): String {
+        val len = src.length
+        while (pos < len) {
+            val runStart = pos
+            while (pos < len) {
+                val ch = src[pos]
+                if (ch == '"' || ch == '\\' || ch.code < 0x20) break
+                pos++
+            }
+            if (pos > runStart) sb.append(src, runStart, pos)
+            if (pos >= len) break
             val ch = src[pos++]
             when {
                 ch == '"' -> return sb.toString()
                 ch == '\\' -> appendEscape(sb)
-                ch.code < 0x20 -> fail(
+                else -> fail(
                     "Unescaped control character 0x${ch.code.toString(16).padStart(2, '0')} in string",
                     position = pos - 1
                 )
-                else -> sb.append(ch)
             }
         }
         fail("Unterminated JSON string")
@@ -273,64 +314,103 @@ private class JsonParser(
         }
     }
 
+    /** Zero-allocation 4-hex-digit decoder for `\uXXXX` escapes. */
     private fun readHexCodeUnit(): Char {
         if (pos + 4 > src.length) fail("Incomplete unicode escape")
-        val hex = src.substring(pos, pos + 4)
-        if (!hex.all(::isHexDigit)) {
-            fail("Invalid unicode escape '\\u$hex'")
+        val d0 = hexVal(src[pos])
+        val d1 = hexVal(src[pos + 1])
+        val d2 = hexVal(src[pos + 2])
+        val d3 = hexVal(src[pos + 3])
+        if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0) {
+            fail("Invalid unicode escape '\\u${src.substring(pos, pos + 4)}'")
         }
         pos += 4
-        return Char(hex.toInt(16))
+        return Char((d0 shl 12) or (d1 shl 8) or (d2 shl 4) or d3)
     }
 
+    private fun hexVal(ch: Char): Int = when (ch) {
+        in '0'..'9' -> ch.code - '0'.code
+        in 'a'..'f' -> ch.code - 'a'.code + 10
+        in 'A'..'F' -> ch.code - 'A'.code + 10
+        else -> -1
+    }
+
+    /**
+     * Zero-allocation integer fast path using negative accumulation (handles `Long.MIN_VALUE`
+     * cleanly without overflow), falling back to substring slicing only for decimals, exponents,
+     * `-0`, or >64-bit integers.
+     */
     private fun parseNumber(): Any {
         val start = pos
-        if (peek('-')) pos++
+        val len = src.length
+        val isNeg = peek('-')
+        if (isNeg) pos++
 
-        // Integer part: single '0' or [1-9][0-9]*
-        if (pos >= src.length) fail("Incomplete number")
-        when (src[pos]) {
+        if (pos >= len) fail("Incomplete number")
+        var acc = 0L
+        var overflow = false
+
+        when (val first = src[pos]) {
             '0' -> {
                 pos++
-                if (pos < src.length && src[pos] in '0'..'9') {
+                if (pos < len && src[pos] in '0'..'9') {
                     fail("Leading zeros are not allowed in JSON numbers")
                 }
             }
             in '1'..'9' -> {
-                while (pos < src.length && src[pos] in '0'..'9') pos++
+                acc = -(first.code - '0'.code).toLong()
+                pos++
+                while (pos < len) {
+                    val c = src[pos]
+                    if (c !in '0'..'9') break
+                    if (!overflow) {
+                        val digit = (c.code - '0'.code).toLong()
+                        if (acc < LONG_MULT_MIN || acc * 10L < Long.MIN_VALUE + digit) {
+                            overflow = true
+                        } else {
+                            acc = acc * 10L - digit
+                        }
+                    }
+                    pos++
+                }
             }
             else -> fail("Invalid number")
         }
 
         // Optional fractional part: '.' [0-9]+
         var isDecimal = false
-        if (peek('.')) {
+        if (pos < len && src[pos] == '.') {
             isDecimal = true
             pos++
             val fracStart = pos
-            while (pos < src.length && src[pos] in '0'..'9') pos++
+            while (pos < len && src[pos] in '0'..'9') pos++
             if (pos == fracStart) fail("Expected digit after decimal point")
         }
 
         // Optional exponent part: [eE] [+-]? [0-9]+
-        if (pos < src.length && (src[pos] == 'e' || src[pos] == 'E')) {
+        if (pos < len && (src[pos] == 'e' || src[pos] == 'E')) {
             isDecimal = true
             pos++
-            if (pos < src.length && (src[pos] == '+' || src[pos] == '-')) pos++
+            if (pos < len && (src[pos] == '+' || src[pos] == '-')) pos++
             val expStart = pos
-            while (pos < src.length && src[pos] in '0'..'9') pos++
+            while (pos < len && src[pos] in '0'..'9') pos++
             if (pos == expStart) fail("Expected digit in exponent")
         }
 
-        val token = src.substring(start, pos)
         if (!isDecimal) {
-            // Preserve negative zero (-0) instead of silently collapsing to Int(0)
-            if (token == "-0") return JsonNumber(token)
-            return token.toIntOrNull()
-                ?: token.toLongOrNull()
-                ?: JsonNumber(token)
+            if (isNeg && acc == 0L) return JsonNumber("-0")
+            if (!overflow) {
+                if (isNeg) {
+                    return if (acc >= Int.MIN_VALUE.toLong()) acc.toInt() else acc
+                } else if (acc != Long.MIN_VALUE) {
+                    val positive = -acc
+                    return if (positive <= Int.MAX_VALUE.toLong()) positive.toInt() else positive
+                }
+            }
+            return JsonNumber(src.substring(start, pos))
         }
 
+        val token = src.substring(start, pos)
         return when (options.numberMode) {
             NumberMode.EXACT -> JsonNumber(token)
             NumberMode.STANDARD -> {
@@ -375,9 +455,6 @@ private class JsonParser(
 
     private fun isJsonWhitespace(ch: Char): Boolean =
         ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
-
-    private fun isHexDigit(ch: Char): Boolean =
-        ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
 
     private fun formatHex4(code: Int): String =
         code.toString(16).uppercase().padStart(4, '0')

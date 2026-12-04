@@ -8,8 +8,7 @@ private sealed interface CopyFrame {
     class MapFrame(
         override val source: Any,
         val target: JMMap,
-        val entries: List<Pair<String, Any?>>,
-        var index: Int = 0
+        val iterator: Iterator<Map.Entry<*, *>>
     ) : CopyFrame
 
     class ListFrame(
@@ -83,12 +82,8 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
         is Map<*, *> -> {
             checkEnterContainer(value)
             val copy: JMMap = LinkedHashMap(value.size)
-            val entries = ArrayList<Pair<String, Any?>>(value.size)
-            for ((k, v) in value) {
-                if (k != null) entries += k.toString() to v
-            }
-            if (entries.isNotEmpty()) {
-                stack += CopyFrame.MapFrame(value, copy, entries)
+            if (value.isNotEmpty()) {
+                stack += CopyFrame.MapFrame(value, copy, value.entries.iterator())
             }
             copy
         }
@@ -134,11 +129,14 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
     while (stack.isNotEmpty()) {
         when (val frame = stack.last()) {
             is CopyFrame.MapFrame -> {
-                if (frame.index == frame.entries.size) {
+                if (!frame.iterator.hasNext()) {
                     stack.removeAt(stack.lastIndex)
                 } else {
-                    val (k, v) = frame.entries[frame.index++]
-                    frame.target[k] = prepare(v)
+                    val entry = frame.iterator.next()
+                    val k = entry.key?.toString()
+                    if (k != null) {
+                        frame.target[k] = prepare(entry.value)
+                    }
                 }
             }
             is CopyFrame.ListFrame -> {
@@ -301,8 +299,7 @@ fun JMMap.removeAt(path: String) {
 private class MergeFrame(
     val target: JMMap,
     val source: Map<*, *>,
-    val entries: List<Map.Entry<*, *>>,
-    var index: Int = 0
+    val iterator: Iterator<Map.Entry<*, *>>
 )
 
 /**
@@ -315,17 +312,19 @@ private class MergeFrame(
  */
 fun JMap.mergeWith(override: JMap): JMMap {
     val out = deepCopy()
+    if (override.isEmpty()) return out
+
     val stack = ArrayList<MergeFrame>()
-    stack += MergeFrame(out, override, override.entries.toList())
+    stack += MergeFrame(out, override, override.entries.iterator())
 
     while (stack.isNotEmpty()) {
         val frame = stack.last()
-        if (frame.index == frame.entries.size) {
+        if (!frame.iterator.hasNext()) {
             stack.removeAt(stack.lastIndex)
             continue
         }
 
-        val entry = frame.entries[frame.index++]
+        val entry = frame.iterator.next()
         val key = entry.key?.toString() ?: continue
         val v = entry.value
         val existing = frame.target[key]
@@ -341,8 +340,10 @@ fun JMap.mergeWith(override: JMap): JMMap {
                     throw IllegalArgumentException("Circular reference detected during mergeWith")
                 }
             }
-            @Suppress("UNCHECKED_CAST")
-            stack += MergeFrame(existing as JMMap, v, v.entries.toList())
+            if (v.isNotEmpty()) {
+                @Suppress("UNCHECKED_CAST")
+                stack += MergeFrame(existing as JMMap, v, v.entries.iterator())
+            }
         } else {
             val remaining = (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(0)
             frame.target[key] = deepCopyBounded(v, remaining)

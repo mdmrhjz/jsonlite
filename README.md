@@ -80,7 +80,7 @@ dependencyResolutionManagement {
 **JVM / Android:**
 ```kotlin
 dependencies {
-    implementation("com.github.mdmrhjz:jsonlite:v0.7.2")
+    implementation("com.github.mdmrhjz:jsonlite:v0.8.0")
 }
 ```
 
@@ -89,7 +89,7 @@ dependencies {
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.mdmrhjz:jsonlite:v0.7.2")
+            implementation("com.github.mdmrhjz:jsonlite:v0.8.0")
         }
     }
 }

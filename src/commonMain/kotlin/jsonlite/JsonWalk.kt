@@ -49,16 +49,18 @@ internal class PathLink(
             chain += cur
             cur = cur.parent
         }
-        var out = ""
+        val sb = StringBuilder(chain.size * 12)
         for (i in chain.lastIndex downTo 0) {
             val link = chain[i]
-            out = if (link.key != null) {
-                appendKeyPath(out, link.key)
+            if (link.key != null) {
+                val seg = appendKeyPath("", link.key)
+                if (sb.isNotEmpty()) sb.append('.')
+                sb.append(seg)
             } else {
-                "$out[${link.index}]"
+                sb.append('[').append(link.index).append(']')
             }
         }
-        return out
+        return sb.toString()
     }
 }
 
@@ -100,8 +102,7 @@ private sealed interface WalkFrame {
     class MapFrame(
         override val container: Any,
         override val link: PathLink?,
-        val entries: List<Map.Entry<*, *>>,
-        var index: Int = 0
+        val iterator: Iterator<Map.Entry<*, *>>
     ) : WalkFrame
 
     class ListFrame(
@@ -134,7 +135,7 @@ internal fun evalWalkSequence(root: Any?): Sequence<JsonNode> = sequence {
                     }
                 }
                 if (node.isNotEmpty()) {
-                    stack += WalkFrame.MapFrame(node, link, node.entries.toList())
+                    stack += WalkFrame.MapFrame(node, link, node.entries.iterator())
                 }
             }
             is List<*> -> {
@@ -162,10 +163,10 @@ internal fun evalWalkSequence(root: Any?): Sequence<JsonNode> = sequence {
         val depth = stack.size
         when (val frame = stack.last()) {
             is WalkFrame.MapFrame -> {
-                if (frame.index == frame.entries.size) {
+                if (!frame.iterator.hasNext()) {
                     stack.removeAt(stack.lastIndex)
                 } else {
-                    val entry = frame.entries[frame.index++]
+                    val entry = frame.iterator.next()
                     val k = entry.key?.toString()
                     val childLink = if (k != null) PathLink(frame.link, key = k, index = null) else frame.link
                     yield(JsonNode(childLink, key = k, index = null, depth = depth, value = entry.value))
@@ -192,8 +193,7 @@ private sealed interface FindFrame {
 
     class MapFrame(
         override val container: Any,
-        val entries: List<Map.Entry<*, *>>,
-        var index: Int = 0
+        val iterator: Iterator<Map.Entry<*, *>>
     ) : FindFrame
 
     class ListFrame(
@@ -226,7 +226,7 @@ internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> = sequ
                     }
                 }
                 if (node.isNotEmpty()) {
-                    stack += FindFrame.MapFrame(node, node.entries.toList())
+                    stack += FindFrame.MapFrame(node, node.entries.iterator())
                 }
             }
             is List<*> -> {
@@ -252,10 +252,10 @@ internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> = sequ
     while (stack.isNotEmpty()) {
         when (val frame = stack.last()) {
             is FindFrame.MapFrame -> {
-                if (frame.index == frame.entries.size) {
+                if (!frame.iterator.hasNext()) {
                     stack.removeAt(stack.lastIndex)
                 } else {
-                    val entry = frame.entries[frame.index++]
+                    val entry = frame.iterator.next()
                     if (entry.key == key) yield(entry.value)
                     pushContainer(entry.value)
                 }

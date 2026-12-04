@@ -376,10 +376,6 @@ class JsonLiteTest {
         assertEquals(half, big.deepCopy().applyDiff(d))
     }
 
-    // =========================================================================
-    // Open issues: these fail on versions that still have the bugs
-    // =========================================================================
-
     @Test
     fun parsedDocumentsCanAlwaysBeSerializedAndCopied() {
         fun nested(n: Int) = "{\"a\":".repeat(n) + "1" + "}".repeat(n)

@@ -1691,4 +1691,38 @@ class JsonLiteContractTest {
             assertEquals(1, d.size, "$l vs $r must differ")
         }
     }
+
+    @Test
+    fun nestedFastPathMatchesGeneralPathParserOnAllEdgeCases() {
+        val doc = parseJsonObject(
+            """
+            {
+              "a": { "b": { "c": [10, { "d": [20, 30] }] } },
+              "arr": [[1, 2], [3, 4]]
+            }
+            """.trimIndent()
+        )
+        assertEquals(10, doc.int("a.b.c[0]"))
+        assertEquals(30, doc.int("a.b.c[-1].d[1]"))
+        assertEquals(20, doc.int("a.b.c[ 1 ].d[ 0 ]"))
+        assertEquals(4, doc.int("arr[-1][-1]"))
+        assertNull(doc.pick("a.b.c[99].d[0]"))
+        assertNull(doc.pick("a.b.c[0].d[0]"))
+
+        // Every invalid syntax must return null (never partially match before failing)
+        val invalidNested = listOf(
+            "a.b.", ".a.b", "a..b", "a.b[", "a.b[]", "a.b[ ]", "a.b[0", "a.b[0]]",
+            "a.b[0]c", "a.b[0]1", "a.b[x]", "a.b[1.2]", "a.b[1..2]x", "a.b.[0]"
+        )
+        for (bad in invalidNested) {
+            assertNull(doc.pick(bad), "malformed nested path '$bad' must yield null")
+        }
+
+        val rootArr = parseJsonAny("""[{"x": {"y": 7}}]""")
+        withJson {
+            assertEquals(7, rootArr.int("[0].x.y"))
+            assertNull(rootArr.pick("[0].x."))
+            assertNull(rootArr.pick("[0]x"))
+        }
+    }
 }

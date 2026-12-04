@@ -53,8 +53,7 @@ private sealed interface DiffFrame {
         override val left: Map<*, *>,
         override val right: Map<*, *>,
         val prefix: String,
-        val keys: List<Any?>,
-        var index: Int = 0
+        val keyIterator: Iterator<Any?>
     ) : DiffFrame
 
     class IndexListFrame(
@@ -116,7 +115,7 @@ fun JMap.diff(
             addAll(right.keys)
         }
         if (allKeys.isNotEmpty()) {
-            stack += DiffFrame.MapFrame(left, right, prefix, allKeys.toList())
+            stack += DiffFrame.MapFrame(left, right, prefix, allKeys.iterator())
         }
     }
 
@@ -160,6 +159,7 @@ fun JMap.diff(
     }
 
     fun diffValues(left: Any?, right: Any?, path: String) {
+        if (left === right) return
         when {
             left is Map<*, *> && right is Map<*, *> -> pushMap(left, right, path)
             left is List<*> && right is List<*> -> pushList(left, right, path)
@@ -174,10 +174,10 @@ fun JMap.diff(
     while (stack.isNotEmpty()) {
         when (val frame = stack.last()) {
             is DiffFrame.MapFrame -> {
-                if (frame.index == frame.keys.size) {
+                if (!frame.keyIterator.hasNext()) {
                     stack.removeAt(stack.lastIndex)
                 } else {
-                    val rawKey = frame.keys[frame.index++]
+                    val rawKey = frame.keyIterator.next()
                     val key = rawKey?.toString() ?: continue
                     val path = appendKeyPath(frame.prefix, key)
                     val inLeft = frame.left.containsKey(rawKey)
@@ -211,10 +211,7 @@ fun JMap.diff(
                     stack.removeAt(stack.lastIndex)
                 } else {
                     val (li, rj) = frame.matched[frame.index++]
-                    val remainingDepth = (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)
-                    if (!jsonValuesEqual(frame.left[li], frame.right[rj], remainingDepth)) {
-                        diffValues(frame.left[li], frame.right[rj], "${frame.prefix}[$rj]")
-                    }
+                    diffValues(frame.left[li], frame.right[rj], "${frame.prefix}[$rj]")
                 }
             }
         }
