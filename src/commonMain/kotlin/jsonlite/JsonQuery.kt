@@ -177,36 +177,6 @@ private fun walkSimpleNestedPath(root: Any, path: String, firstDelimPos: Int): A
     return if (expectNext) PATH_FALLBACK else current
 }
 
-private fun parseSimpleIntSlice(s: String, start: Int, end: Int): Int? {
-    var i = start
-    var j = end
-    while (i < j && s[i] == ' ') i++
-    while (j > i && s[j - 1] == ' ') j--
-    if (i >= j) return null
-
-    var neg = false
-    if (s[i] == '-') {
-        neg = true
-        i++
-        if (i >= j) return null
-    } else if (s[i] == '+') {
-        i++
-        if (i >= j) return null
-    }
-
-    var acc = 0
-    val multMin = Int.MIN_VALUE / 10
-    while (i < j) {
-        val c = s[i++]
-        if (c !in '0'..'9') return null
-        val d = c.code - '0'.code
-        if (acc < multMin || acc * 10 < Int.MIN_VALUE + d) return null
-        acc = acc * 10 - d
-    }
-
-    return if (neg) acc else if (acc == Int.MIN_VALUE) null else -acc
-}
-
 internal fun evalSteps(node: Any?, steps: List<ReadStep>, stepIndex: Int): Any? {
     if (stepIndex == steps.size) return node
     if (node == null) return null
@@ -223,59 +193,194 @@ internal fun evalSteps(node: Any?, steps: List<ReadStep>, stepIndex: Int): Any? 
         }
         is ReadStep.Wildcard -> {
             val list = node as? List<*> ?: return null
-            continueAfterProjection(list.toList(), steps, stepIndex)
+            if (stepIndex + 1 == steps.size) return list.toList()
+            evalRangeProjection(list, 0, list.lastIndex, steps, stepIndex)
         }
         is ReadStep.Slice -> {
             val list = node as? List<*> ?: return null
-            continueAfterProjection(sliceList(list, step.start, step.end), steps, stepIndex)
+            val size = list.size
+            if (size == 0) {
+                return evalEmptyProjection(steps, stepIndex)
+            }
+            val rawStart = step.start
+            val rawEnd = step.end
+            val start = (if (rawStart == null) 0 else if (rawStart < 0) size + rawStart else rawStart)
+                .coerceAtLeast(0)
+            val end = (if (rawEnd == null) size - 1 else if (rawEnd < 0) size + rawEnd else rawEnd)
+                .coerceAtMost(size - 1)
+            if (start > end) {
+                return evalEmptyProjection(steps, stepIndex)
+            }
+            if (stepIndex + 1 == steps.size) {
+                val count = end - start + 1
+                val out = ArrayList<Any?>(count)
+                if (list is ArrayList<*>) {
+                    var i = start
+                    val endExclusive = end + 1
+                    while (i < endExclusive) {
+                        out.add(list[i])
+                        i++
+                    }
+                } else {
+                    val view = if (start == 0 && end == size - 1) list else list.subList(start, end + 1)
+                    for (item in view) out.add(item)
+                }
+                return out
+            }
+            evalRangeProjection(list, start, end, steps, stepIndex)
         }
         is ReadStep.MultiIndex -> {
             val list = node as? List<*> ?: return null
-            val selected = step.indices.mapNotNull { idx ->
-                resolveExistingIndex(list.size, idx)?.let { list[it] }
-            }
-            continueAfterProjection(selected, steps, stepIndex)
+            evalMultiIndexProjection(list, step.indices, steps, stepIndex)
         }
+    }
+}
+
+private fun evalEmptyProjection(steps: List<ReadStep>, stepIndex: Int): Any? {
+    if (stepIndex + 1 == steps.size) return emptyList<Any?>()
+    return when (steps[stepIndex + 1]) {
+        is ReadStep.Key -> emptyList<Any?>()
+        else -> evalSteps(emptyList<Any?>(), steps, stepIndex + 1)
     }
 }
 
 /**
- * Continues evaluation after a multi-element list projection (`*`, `a..b`, `0,2`).
- *
- * - A following key step (`ReadStep.Key`) fans out across each projected element
- *   (e.g., `users[*].name` or `users[*]["first.name"]`).
- * - A following list bracket step applies directly to the projected list (e.g., `users[1..3][0]`).
+ * Evaluates a non-terminal contiguous list projection (`[*]` or `[start..end]`) without
+ * allocating a throwaway intermediate list copy:
+ * - A trailing `ReadStep.Key` (e.g., `users[*].name`) runs [projectKeyRange] with a monomorphic
+ *   `ArrayList` counted loop and an O(N) iterator fallback for non-`ArrayList` lists.
+ * - A deeper key chain fans out directly over `start..end`.
+ * - A following bracket step (e.g., `users[1..3][0]`) operates on an O(1) `subList` view
+ *   (which never escapes because terminal projections always detach).
  */
-private fun continueAfterProjection(
-    selected: List<Any?>,
+private fun evalRangeProjection(
+    list: List<*>,
+    start: Int,
+    end: Int,
     steps: List<ReadStep>,
     stepIndex: Int
 ): Any? {
-    if (stepIndex + 1 == steps.size) return selected
-    return when (steps[stepIndex + 1]) {
-        is ReadStep.Key -> selected.map { item -> evalSteps(item, steps, stepIndex + 1) }
-        else -> evalSteps(selected, steps, stepIndex + 1)
+    val nextIdx = stepIndex + 1
+    val nextStep = steps[nextIdx]
+    if (nextStep is ReadStep.Key) {
+        val count = end - start + 1
+        if (count <= 0) return emptyList<Any?>()
+        if (nextIdx + 1 == steps.size) {
+            return projectKeyRange(list, start, end + 1, nextStep.name)
+        }
+        val out = ArrayList<Any?>(count)
+        if (list is ArrayList<*>) {
+            var i = start
+            val endExclusive = end + 1
+            while (i < endExclusive) {
+                out.add(evalSteps(list[i], steps, nextIdx))
+                i++
+            }
+        } else {
+            val view = if (start == 0 && end == list.lastIndex) list else list.subList(start, end + 1)
+            for (item in view) {
+                out.add(evalSteps(item, steps, nextIdx))
+            }
+        }
+        return out
     }
+    val view = if (start == 0 && end == list.lastIndex) list else list.subList(start, end + 1)
+    return evalSteps(view, steps, nextIdx)
 }
 
-private fun sliceList(list: List<*>, rawStart: Int?, rawEnd: Int?): List<Any?> {
-    if (list.isEmpty()) return emptyList()
-    val resolvedStart = rawStart?.let { if (it < 0) list.size + it else it } ?: 0
-    val resolvedEnd = rawEnd?.let { if (it < 0) list.size + it else it } ?: list.lastIndex
-    val start = resolvedStart.coerceAtLeast(0)
-    val end = resolvedEnd.coerceAtMost(list.lastIndex)
-    return if (start > end) emptyList() else list.subList(start, end + 1).toList()
+private fun projectKeyRange(
+    list: List<*>,
+    start: Int,
+    endExclusive: Int,
+    keyName: String
+): ArrayList<Any?> {
+    val out = ArrayList<Any?>(endExclusive - start)
+    if (list is ArrayList<*>) {
+        var i = start
+        while (i < endExclusive) {
+            val item = list[i]
+            out.add(if (item is Map<*, *>) item[keyName] else null)
+            i++
+        }
+    } else {
+        val view = if (start == 0 && endExclusive == list.size) list else list.subList(start, endExclusive)
+        for (item in view) {
+            out.add(if (item is Map<*, *>) item[keyName] else null)
+        }
+    }
+    return out
+}
+
+/**
+ * Evaluates a multi-index projection (`[0, 2, -1]`) directly into the final list without
+ * intermediate copies, preserving valid in-bounds `null` elements just like `[*]` and `[a..b]`
+ * and guaranteeing O(N + K) traversal even on non-[RandomAccess] lists.
+ */
+private fun evalMultiIndexProjection(
+    list: List<*>,
+    indices: IntArray,
+    steps: List<ReadStep>,
+    stepIndex: Int
+): Any? {
+    val source = if (list is RandomAccess || indices.size <= 1) list else ArrayList(list)
+    val listSize = source.size
+    val nextIdx = stepIndex + 1
+    if (nextIdx == steps.size) {
+        val out = ArrayList<Any?>(indices.size)
+        for (k in indices.indices) {
+            val raw = indices[k]
+            val resolved = if (raw < 0) listSize + raw else raw
+            if (resolved in 0 until listSize) out.add(source[resolved])
+        }
+        return out
+    }
+    val nextStep = steps[nextIdx]
+    if (nextStep is ReadStep.Key) {
+        val out = ArrayList<Any?>(indices.size)
+        if (nextIdx + 1 == steps.size) {
+            val keyName = nextStep.name
+            for (k in indices.indices) {
+                val raw = indices[k]
+                val resolved = if (raw < 0) listSize + raw else raw
+                if (resolved in 0 until listSize) {
+                    val item = source[resolved]
+                    out.add(if (item is Map<*, *>) item[keyName] else null)
+                }
+            }
+        } else {
+            for (k in indices.indices) {
+                val raw = indices[k]
+                val resolved = if (raw < 0) listSize + raw else raw
+                if (resolved in 0 until listSize) {
+                    out.add(evalSteps(source[resolved], steps, nextIdx))
+                }
+            }
+        }
+        return out
+    }
+    val selected = ArrayList<Any?>(indices.size)
+    for (k in indices.indices) {
+        val raw = indices[k]
+        val resolved = if (raw < 0) listSize + raw else raw
+        if (resolved in 0 until listSize) selected.add(source[resolved])
+    }
+    return evalSteps(selected, steps, nextIdx)
 }
 
 /** Strictly converts [value] to an exact [Int] without wrapping or saturating. */
 internal fun evalInt(value: Any?): Int? = when (value) {
     is Long -> if (value in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) value.toInt() else null
-    is JsonNumber -> value.toExactIntOrNull()
-    // Double/Float MUST precede Int so Kotlin/JS never misclassifies fractional/OOB/NaN numbers as Int.
+    is JsonNumber -> value.toIntOrNull()
+    // Double/Float MUST precede Int/Short/Byte so Kotlin/JS never misclassifies fractional/OOB/NaN numbers.
     is Double -> doubleToExactIntOrNull(value)
     is Float -> doubleToExactIntOrNull(value.toDouble())
     is Int -> value
-    is Number -> doubleToExactIntOrNull(value.toDouble())
+    is Short -> value.toInt()
+    is Byte -> value.toInt()
+    is Number -> {
+        val raw = value.toString()
+        if (isValidJsonNumber(raw)) exactIntFromValidJsonNumber(raw) else doubleToExactIntOrNull(value.toDouble())
+    }
     else -> null
 }
 
@@ -290,12 +395,17 @@ private fun doubleToExactIntOrNull(d: Double): Int? =
 /** Strictly converts [value] to an exact [Long] without wrapping or saturating. */
 internal fun evalLong(value: Any?): Long? = when (value) {
     is Long -> value
-    is JsonNumber -> value.toExactLongOrNull()
-    // Double/Float MUST precede Int so Kotlin/JS never misclassifies fractional/OOB/NaN numbers as Int.
+    is JsonNumber -> value.toLongOrNull()
+    // Double/Float MUST precede Int/Short/Byte so Kotlin/JS never misclassifies fractional/OOB/NaN numbers.
     is Double -> doubleToExactLongOrNull(value)
     is Float -> doubleToExactLongOrNull(value.toDouble())
     is Int -> value.toLong()
-    is Number -> doubleToExactLongOrNull(value.toDouble())
+    is Short -> value.toLong()
+    is Byte -> value.toLong()
+    is Number -> {
+        val raw = value.toString()
+        if (isValidJsonNumber(raw)) exactLongFromValidJsonNumber(raw) else doubleToExactLongOrNull(value.toDouble())
+    }
     else -> null
 }
 
@@ -318,9 +428,20 @@ internal fun evalDbl(value: Any?): Double? = when (value) {
 internal fun evalNum(value: Any?): JsonNumber? = when (value) {
     is JsonNumber -> value
     is Long -> JsonNumber(value.toString())
+    // Double/Float MUST precede Int/Short/Byte for Kotlin/JS finite checks.
+    is Double -> if (!value.isFinite()) null else JsonNumber(formatFiniteNumber(value))
+    is Float -> if (!value.isFinite()) null else JsonNumber(formatFiniteNumber(value))
+    is Int -> JsonNumber(value.toString())
+    is Short -> JsonNumber(value.toString())
+    is Byte -> JsonNumber(value.toString())
     is Number -> {
-        val d = value.toDouble()
-        if (!d.isFinite()) null else JsonNumber(formatFiniteNumber(value))
+        val raw = value.toString()
+        if (isValidJsonNumber(raw)) {
+            JsonNumber(raw)
+        } else {
+            val d = value.toDouble()
+            if (!d.isFinite()) null else JsonNumber(formatFiniteNumber(d))
+        }
     }
     else -> null
 }
@@ -352,7 +473,8 @@ private fun wrapObjList(raw: List<*>): List<JMap> =
     if (raw.isEmpty()) emptyList() else FilteredObjList(raw)
 
 /**
- * Zero-copy, thread-safe read-only [List] view filtering [raw] to [JMap] elements:
+ * Zero-copy read-only [List] view filtering [raw] to [JMap] elements
+ * (safe to initialize concurrently; the source list must not be mutated):
  * - Sequential iteration (`.asSequence()`, `for`, `filter`) streams directly over [raw] without
  *   building an index array or allocating coroutine state machines.
  * - Indexed access (`size`, `get`) computes [validIndices] lazily once (and stores `null` with zero

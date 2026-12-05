@@ -1725,4 +1725,316 @@ class JsonLiteContractTest {
             assertNull(rootArr.pick("[0]x"))
         }
     }
+
+    @Test
+    fun fastDoubleParserIsBitExactAndPreservesExactMode() {
+        val samples = listOf(
+            "0.0" to 0.0,
+            "0.1" to 0.1,
+            "19.95" to 19.95,
+            "-19.95" to -19.95,
+            "0.000123" to 0.000123,
+            "123456.789" to 123456.789,
+            "1e-7" to 1e-7,
+            "1e-15" to 1e-15,
+            "999999999999999e-15" to 0.999999999999999,
+            "1.5e15" to 1.5e15,
+            "1.0000000000000000" to 1.0,
+            "0.00000000000000000001e20" to 1.0,
+            "1e21" to 1e21,
+            "3.14159265358979323846" to 3.141592653589793
+        )
+        for ((raw, expected) in samples) {
+            assertEquals(expected, parseJsonAny(raw), "STANDARD fast double mismatch for '$raw'")
+            assertEquals(JsonNumber(raw), parseJsonAny(raw, exact), "EXACT must preserve '$raw'")
+        }
+
+        val negZeroDbl = parseJsonAny("-0.0") as Double
+        assertTrue(negZeroDbl == 0.0 && 1.0 / negZeroDbl < 0.0, "-0.0 must stay negative zero")
+        val negZeroExp = parseJsonAny("-0.00e5") as Double
+        assertTrue(negZeroExp == 0.0 && 1.0 / negZeroExp < 0.0, "-0.00e5 must stay negative zero")
+        assertEquals(JsonNumber("-0"), parseJsonAny("-0"))
+        assertEquals(JsonNumber("1e-999"), parseJsonAny("1e-999"))
+        assertEquals(JsonNumber("1e999"), parseJsonAny("1e999"))
+        assertEquals(JsonNumber("1.5e999999999999"), parseJsonAny("1.5e999999999999"))
+    }
+
+    @Test
+    fun projectionFastPathsDetachTerminalsAndPreserveMultiIndexNulls() {
+        val doc = parseJsonObject(
+            """
+            {
+              "items": [null, {"name": "Ada", "tags": ["a"]}, {"name": "Grace", "tags": ["b"]}],
+              "nums": [10, null, 30, 40]
+            }
+            """.trimIndent()
+        )
+        assertEquals(listOf<Any?>(10, null, 40), doc.pick("nums[0, 1, -1]"))
+        assertEquals(listOf<Any?>(null, "Ada", "Grace"), doc.pick("items[*].name"))
+        assertEquals(listOf<Any?>(null, "Ada"), doc.pick("items[0..1].name"))
+        assertEquals(listOf<Any?>(null, "Grace"), doc.pick("items[0, 2].name"))
+        assertEquals(listOf("b"), doc.pick("items[1..2][1].tags"))
+        assertEquals(listOf<Any?>(null, 30), doc.pick("nums[1..3][0..1]"))
+        assertEquals(listOf<Any?>(10, null, 30, 40), doc.pick("nums[*][*]"))
+        assertNull(doc.pick("nums[10..20][0]"))
+
+        // Mutating a returned terminal slice/wildcard must not mutate the source document
+        val sliced = doc.pick("nums[0..1]") as MutableList<Any?>
+        sliced.add(999)
+        assertEquals(4, (doc["nums"] as List<*>).size)
+
+        val wild = doc.pick("nums[*]") as MutableList<Any?>
+        wild.add(999)
+        assertEquals(4, (doc["nums"] as List<*>).size)
+    }
+
+    @Test
+    fun mergeWithIgnoreNullsAndDeepCopyOptions() {
+        val baseList = arrayListOf<Any?>("b1")
+        val untouchedMap = linkedMapOf<String, Any?>("k" to 1)
+        val overList = arrayListOf<Any?>("ok", null)
+        val base: JMap = mapOf(
+            "a" to 1,
+            "keepNull" to null,
+            "nested" to mapOf("x" to 10, "y" to 20, "baseNull" to null),
+            "untouched" to untouchedMap,
+            "arr" to baseList
+        )
+        val over: JMap = mapOf(
+            "a" to null,
+            "absentNull" to null,
+            "nested" to mapOf("x" to null, "z" to 30),
+            "newObj" to mapOf("m" to 1, "n" to null, "deep" to mapOf("ok" to true, "drop" to null)),
+            "tags" to overList
+        )
+
+        // 1. ignoreNulls = true, deepCopy = true (default isolation)
+        val mergedIgnoreDeep = base.mergeWith(over, ignoreNulls = true, deepCopy = true)
+        assertEquals(
+            parseJsonObject(
+                """
+                {
+                  "a": 1,
+                  "keepNull": null,
+                  "nested": {"x": 10, "y": 20, "baseNull": null, "z": 30},
+                  "untouched": {"k": 1},
+                  "arr": ["b1"],
+                  "newObj": {"m": 1, "deep": {"ok": true}},
+                  "tags": ["ok", null]
+                }
+                """.trimIndent()
+            ),
+            mergedIgnoreDeep
+        )
+        assertFalse(mergedIgnoreDeep.containsKey("absentNull"))
+        assertFalse((mergedIgnoreDeep["newObj"] as Map<*, *>).containsKey("n"))
+        assertFalse((mergedIgnoreDeep.pick("newObj.deep") as Map<*, *>).containsKey("drop"))
+        assertTrue(mergedIgnoreDeep["untouched"] !== untouchedMap)
+        assertTrue(mergedIgnoreDeep["tags"] !== overList)
+
+        // 2. ignoreNulls = true, deepCopy = false (shallow-clones only merged/filtered branches; never mutates inputs)
+        val mergedIgnoreShallow = base.mergeWith(over, ignoreNulls = true, deepCopy = false)
+        assertEquals(mergedIgnoreDeep, mergedIgnoreShallow)
+        assertTrue(mergedIgnoreShallow["untouched"] === untouchedMap, "untouched subtree should be shared")
+        assertTrue(mergedIgnoreShallow["arr"] === baseList, "untouched list should be shared")
+        assertTrue(mergedIgnoreShallow["tags"] === overList, "replaced list should be shared when deepCopy = false")
+        assertTrue((over["newObj"] as Map<*, *>).containsKey("n"), "override must never be mutated")
+        assertEquals(10, (base["nested"] as Map<*, *>)["x"], "base must never be mutated")
+        assertNull((base["nested"] as Map<*, *>)["z"], "base nested map must never be mutated")
+
+        // 3. ignoreNulls = false, deepCopy = false (preserves nulls, works on immutable maps & self-merge)
+        val mergedShallow = base.mergeWith(over, ignoreNulls = false, deepCopy = false)
+        assertNull(mergedShallow["a"])
+        assertTrue(mergedShallow.containsKey("absentNull"))
+        assertNull(mergedShallow.pick("newObj.n"))
+        assertTrue(mergedShallow["untouched"] === untouchedMap)
+        assertTrue(mergedShallow["newObj"] === over["newObj"])
+
+        val selfDoc = linkedMapOf<String, Any?>("sub" to linkedMapOf<String, Any?>("x" to 1))
+        val selfMerged = selfDoc.mergeWith(selfDoc, deepCopy = false)
+        assertEquals(selfDoc, selfMerged)
+        assertTrue(selfMerged["sub"] !== selfDoc["sub"])
+
+        // 4. Cycle & depth guards still hold when deepCopy = false
+        if (ContractPolicy.STACK_HOSTILE_TESTS) {
+            val cyc = LinkedHashMap<String, Any?>()
+            cyc["x"] = cyc
+            expectException("shallow mergeWith cyclic maps") { cyc.mergeWith(cyc, deepCopy = false) }
+            expectException("shallow ignoreNulls mergeWith cyclic override") {
+                emptyMap<String, Any?>().mergeWith(cyc, ignoreNulls = true, deepCopy = false)
+            }
+            val deepA = deepMap(12_000, 1)
+            val deepB = deepMap(12_000, 2)
+            neverErrors("shallow mergeWith deep maps") { deepA.mergeWith(deepB, deepCopy = false) }
+            neverErrors("shallow ignoreNulls mergeWith deep override") {
+                emptyMap<String, Any?>().mergeWith(deepB, ignoreNulls = true, deepCopy = false)
+            }
+        }
+    }
+
+    @Test
+    fun projectionsWorkCorrectlyOnNonRandomAccessLists() {
+        class SequentialOnlyList<E>(private val backing: List<E>) : AbstractList<E>() {
+            override val size: Int get() = backing.size
+            override fun get(index: Int): E = backing[index]
+        }
+
+        val items = SequentialOnlyList<Any?>(
+            listOf(
+                null,
+                mapOf("name" to "Ada", "meta" to mapOf("rank" to 1)),
+                mapOf("name" to "Grace", "meta" to mapOf("rank" to 2)),
+                mapOf("name" to "Linus", "meta" to mapOf("rank" to 3))
+            )
+        )
+        val doc: JMap = mapOf("items" to items)
+
+        assertEquals(listOf<Any?>(null, "Ada", "Grace", "Linus"), doc.pick("items[*].name"))
+        assertEquals(listOf<Any?>("Ada", "Grace"), doc.pick("items[1..2].name"))
+        assertEquals(listOf<Any?>(null, 1, 2, 3), doc.pick("items[*].meta.rank"))
+        assertEquals(listOf<Any?>(2, 3), doc.pick("items[2..3].meta.rank"))
+        assertEquals(listOf<Any?>(null, "Linus", "Ada"), doc.pick("items[0, -1, 1].name"))
+        assertEquals(listOf<Any?>(null, 3), doc.pick("items[0, 3].meta.rank"))
+        assertEquals("Grace", doc.pick("items[1..3][1].name"))
+        assertEquals(2, (doc.pick("items[1..2]") as List<*>).size)
+    }
+
+    @Test
+    fun jsonNumberPublicConversionsMatchMapAccessors() {
+        val cases = listOf(
+            "5.00" to 5L,
+            "1e2" to 100L,
+            "100e-2" to 1L,
+            "0.00" to 0L,
+            "-0" to 0L,
+            "1.5" to null,
+            "12e-1" to null,
+            "9223372036854775807" to Long.MAX_VALUE,
+            "9.223372036854775807e18" to Long.MAX_VALUE,
+            "9223372036854775808" to null,
+            "-9223372036854775808" to Long.MIN_VALUE,
+            "-9223372036854775809" to null,
+            "1e19" to null,
+            "1e999999999999" to null
+        )
+        for ((raw, expectedLong) in cases) {
+            val n = JsonNumber(raw)
+            val doc = mapOf<String, Any?>("v" to n)
+            assertEquals(expectedLong, n.toLongOrNull(), "toLongOrNull('$raw')")
+            assertEquals(doc.long("v"), n.toLongOrNull(), "long parity for '$raw'")
+            val expectedInt = expectedLong?.takeIf { it in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong() }?.toInt()
+            assertEquals(expectedInt, n.toIntOrNull(), "toIntOrNull('$raw')")
+            assertEquals(doc.int("v"), n.toIntOrNull(), "int parity for '$raw'")
+        }
+    }
+
+    @Test
+    fun arbitraryPrecisionNumberSubclassesAreExactEverywhere() {
+        // Pure-KMP Number subclass simulating BigInteger / BigDecimal across JVM, Native, and JS
+        class ExactCustomNumber(private val text: String) : Number() {
+            override fun toByte(): Byte = toInt().toByte()
+            override fun toDouble(): Double = text.toDoubleOrNull() ?: Double.POSITIVE_INFINITY
+            override fun toFloat(): Float = toDouble().toFloat()
+            override fun toInt(): Int = text.toIntOrNull() ?: 0
+            override fun toLong(): Long = text.toLongOrNull() ?: 0L
+            override fun toShort(): Short = toInt().toShort()
+            override fun toString(): String = text
+        }
+
+        // Short & Byte work identically on every target (JVM, Native, JS, Wasm)
+        val primDoc: JMap = mapOf("shortVal" to 7.toShort(), "byteVal" to 3.toByte())
+        assertEquals(7, primDoc.int("shortVal"))
+        assertEquals(3L, primDoc.long("byteVal"))
+        assertTrue(Json.equals(7.toShort(), 7))
+        assertTrue(Json.equals(3.toByte(), 3L))
+        assertEquals("7", Json.stringify(7.toShort()))
+        assertEquals("3", Json.stringify(3.toByte()))
+
+        val huge400 = ExactCustomNumber("1E+400")
+        // Kotlin/JS compiles `x is Number` to `typeof x === "number" || x instanceof Long`,
+        // so custom Number() subclasses do not satisfy `is Number` at runtime on JS.
+        if ((huge400 as Any) !is Number) return
+
+        val huge401 = ExactCustomNumber("1E+401")
+        val hugeInt = ExactCustomNumber("999999999999999999999999999999")
+        val preciseLong = ExactCustomNumber("9007199254740993") // 2^53 + 1 (loses precision via Double)
+        val price = ExactCustomNumber("19.95")
+
+        // Never conflated with Double.POSITIVE_INFINITY
+        assertFalse(Json.equals(huge400, huge401))
+        assertFalse(Json.equals(huge400, Double.POSITIVE_INFINITY))
+        assertTrue(Json.equals(huge400, JsonNumber("1e400")))
+        assertEquals(Json.key(huge400), Json.key(JsonNumber("1e400")))
+        assertFalse(Json.key(huge400) == Json.key(huge401))
+
+        val doc: JMap = mapOf(
+            "huge400" to huge400,
+            "hugeInt" to hugeInt,
+            "preciseLong" to preciseLong,
+            "price" to price
+        )
+        assertEquals(JsonNumber("1E+400"), doc.num("huge400"))
+        assertEquals(JsonNumber("999999999999999999999999999999"), doc.num("hugeInt"))
+        assertEquals(9007199254740993L, doc.long("preciseLong"))
+        assertNull(doc.int("preciseLong"))
+
+        // sumExact must include arbitrary-precision Numbers (never silently skip them)
+        val rows = listOf<JMap>(
+            mapOf("v" to hugeInt),
+            mapOf("v" to ExactCustomNumber("1")),
+            mapOf("v" to price)
+        )
+        assertTrue(
+            rows.sumExact("v").numericallyEquals(JsonNumber("1000000000000000000000000000019.95")),
+            "sumExact dropped arbitrary-precision Number"
+        )
+
+        // Serializer emits exact tokens for valid custom Numbers and rejects non-finite ones
+        assertEquals("1E+400", Json.stringify(huge400))
+        val nonFiniteCustom = object : Number() {
+            override fun toByte(): Byte = 0
+            override fun toDouble(): Double = Double.NaN
+            override fun toFloat(): Float = Float.NaN
+            override fun toInt(): Int = 0
+            override fun toLong(): Long = 0L
+            override fun toShort(): Short = 0
+            override fun toString(): String = "NotAValidJsonNumber"
+        }
+        assertFailsWith<IllegalArgumentException> { Json.stringify(nonFiniteCustom) }
+    }
+
+    @Test
+    fun floatAndDoubleCanonicalEqualityMatchesRuntimeValue() {
+        if (!ContractPolicy.NUMERIC_EQUALITY_BY_VALUE) return
+        assertTrue(Json.equals(1.5f, 1.5))
+        assertTrue(Json.equals(2.0f, 2))
+        assertTrue(Json.equals(1.1f, 1.1f.toDouble()))
+        assertEquals(Json.key(1.1f), Json.key(1.1f.toDouble()))
+
+        // On JVM/Native, binary32 1.1f != binary64 1.1 (false); on Kotlin/JS, Float erases to 64-bit JS number (true).
+        // Json.equals and Json.key must always agree with the actual widened IEEE 754 value `1.1f.toDouble() == 1.1`.
+        val sameValue = 1.1f.toDouble() == 1.1
+        assertEquals(sameValue, Json.equals(1.1f, 1.1))
+        assertEquals(sameValue, Json.key(1.1f) == Json.key(1.1))
+    }
+
+    @Test
+    fun zeroAllocJsonNumberCompareHandlesPrefixTailsAndHugeExponents() {
+        val pairs = listOf(
+            Triple("0", "-0.0e999999999999999999999", 0),
+            Triple("1", "1.000", 0),
+            Triple("1", "1.05", -1),
+            Triple("1.05", "1", 1),
+            Triple("-1", "-1.05", 1),
+            Triple("1e000000000000000000000005", "100000", 0),
+            Triple("10e999999999999999999998", "1e999999999999999999999", 0),
+            Triple("1e-999999999999999999999", "1e-999999999999999999998", -1),
+            Triple("0.001e3", "1.0", 0),
+            Triple("0.000000000000000000000000000001", "1e-30", 0)
+        )
+        for ((a, b, exp) in pairs) {
+            assertEquals(exp, sgn(JsonNumber(a).compareTo(JsonNumber(b))), "$a <=> $b")
+            assertEquals(-exp, sgn(JsonNumber(b).compareTo(JsonNumber(a))), "$b <=> $a")
+        }
+    }
 }

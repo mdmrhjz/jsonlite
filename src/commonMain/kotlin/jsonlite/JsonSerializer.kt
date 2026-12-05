@@ -100,10 +100,13 @@ internal fun serializeJson(root: Any?, pretty: Boolean = false, indent: String =
                 "Maximum JSON serialization nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
             )
         }
-        for (frame in stack) {
-            if (frame.container === container) {
+        var i = 0
+        val depth = stack.size
+        while (i < depth) {
+            if (stack[i].container === container) {
                 throw IllegalArgumentException("Circular reference detected during JSON serialization")
             }
+            i++
         }
     }
 
@@ -126,7 +129,18 @@ internal fun serializeJson(root: Any?, pretty: Boolean = false, indent: String =
                 sb.append(formatFiniteNumber(value))
             }
             is Int -> sb.append(value)
-            is Number -> sb.append(value)
+            is Short -> sb.append(value.toInt())
+            is Byte -> sb.append(value.toInt())
+            is Number -> {
+                val raw = value.toString()
+                if (isValidJsonNumber(raw)) {
+                    sb.append(raw)
+                } else {
+                    val d = value.toDouble()
+                    require(d.isFinite()) { "Cannot serialize non-finite Number: $value" }
+                    sb.append(formatFiniteNumber(d))
+                }
+            }
             is Map<*, *> -> {
                 checkEnterContainer(value)
                 val iter = value.entries.iterator()
@@ -319,7 +333,7 @@ private fun appendEscapedString(s: String, sb: StringBuilder) {
     while (i < len) {
         val ch = s[i]
         val code = ch.code
-        if (code >= 0x20 && code != 34 && code != 92 && (code < 0xD800 || code > 0xDFFF)) {
+        if (code >= 0x20 && code != 34 && code != 92 && (code and 0xF800) != 0xD800) {
             i++
             continue
         }

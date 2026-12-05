@@ -26,7 +26,7 @@ internal sealed interface ReadStep {
     data class Slice(val start: Int?, val end: Int?) : ReadStep
 
     /** Selects multiple explicit list indices (e.g., `[0, 2, -1]`). */
-    data class MultiIndex(val indices: List<Int>) : ReadStep
+    class MultiIndex(val indices: IntArray) : ReadStep
 }
 
 internal sealed interface WriteStep {
@@ -126,12 +126,33 @@ internal fun parseWritePath(path: String): List<WriteStep> {
 }
 
 /**
+ * Appends [key] directly into [sb], inserting a separating `.` when [sb] is non-empty
+ * and quoting/escaping [key] in place if it contains path-special characters or is empty.
+ */
+internal fun appendKeySegment(sb: StringBuilder, key: String) {
+    if (sb.isNotEmpty()) sb.append('.')
+    if (isSimpleKey(key)) {
+        sb.append(key)
+    } else {
+        appendQuotedKey(sb, key)
+    }
+}
+
+/**
  * Appends [key] onto [prefix], quoting and escaping it automatically if it contains
  * path-special characters (`.`, `[`, `]`, quotes, backslashes, control chars) or is empty.
  */
 internal fun appendKeyPath(prefix: String, key: String): String {
-    val segment = if (isSimpleKey(key)) key else quoteKey(key)
-    return if (prefix.isEmpty()) segment else "$prefix.$segment"
+    if (isSimpleKey(key)) {
+        return if (prefix.isEmpty()) key else "$prefix.$key"
+    }
+    val sb = StringBuilder(prefix.length + key.length + 3)
+    if (prefix.isNotEmpty()) {
+        sb.append(prefix)
+        sb.append('.')
+    }
+    appendQuotedKey(sb, key)
+    return sb.toString()
 }
 
 /**
@@ -238,26 +259,100 @@ private fun readBracketStep(path: String, startPos: Int): Pair<ReadStep, Int>? {
     val closeIdx = path.indexOf(']', startIndex = pos)
     if (closeIdx == -1) return null
 
-    val expr = path.substring(pos, closeIdx).trim()
-    val step = parseListExpr(expr) ?: return null
+    val step = parseListExpr(path, pos, closeIdx) ?: return null
     return step to (closeIdx + 1)
 }
 
-private fun parseListExpr(expr: String): ReadStep? = when {
-    expr == "*" -> ReadStep.Wildcard
-    expr.contains("..") -> {
-        val bounds = expr.split("..", limit = 2)
-        val startStr = bounds[0].trim()
-        val endStr = bounds[1].trim()
-        val start = if (startStr.isEmpty()) null else startStr.toIntOrNull() ?: return null
-        val end = if (endStr.isEmpty()) null else endStr.toIntOrNull() ?: return null
-        ReadStep.Slice(start, end)
+private fun parseListExpr(path: String, rawStart: Int, rawEnd: Int): ReadStep? {
+    var start = rawStart
+    var end = rawEnd
+    while (start < end && path[start] == ' ') start++
+    while (end > start && path[end - 1] == ' ') end--
+    if (start >= end) return null
+
+    if (end - start == 1 && path[start] == '*') return ReadStep.Wildcard
+
+    var dotDotIdx = -1
+    var commaCount = 0
+    var i = start
+    while (i < end) {
+        val c = path[i]
+        if (c == '.' && i + 1 < end && path[i + 1] == '.') {
+            dotDotIdx = i
+            break
+        }
+        if (c == ',') commaCount++
+        i++
     }
-    expr.contains(",") -> {
-        val indices = expr.split(',').map { it.trim().toIntOrNull() ?: return null }
-        ReadStep.MultiIndex(indices)
+
+    if (dotDotIdx != -1) {
+        val s = parseOptionalIntSlice(path, start, dotDotIdx) ?: return null
+        val e = parseOptionalIntSlice(path, dotDotIdx + 2, end) ?: return null
+        return ReadStep.Slice(s.value, e.value)
     }
-    else -> expr.toIntOrNull()?.let { ReadStep.Index(it) }
+
+    if (commaCount > 0) {
+        val indices = IntArray(commaCount + 1)
+        var outIdx = 0
+        var segStart = start
+        var p = start
+        while (p <= end) {
+            if (p == end || path[p] == ',') {
+                val parsed = parseSimpleIntSlice(path, segStart, p) ?: return null
+                indices[outIdx++] = parsed
+                segStart = p + 1
+            }
+            p++
+        }
+        return ReadStep.MultiIndex(indices)
+    }
+
+    val single = parseSimpleIntSlice(path, start, end) ?: return null
+    return ReadStep.Index(single)
+}
+
+private class OptionalInt(val value: Int?)
+private val EMPTY_OPT_INT = OptionalInt(null)
+
+private fun parseOptionalIntSlice(s: String, start: Int, end: Int): OptionalInt? {
+    var i = start
+    var j = end
+    while (i < j && s[i] == ' ') i++
+    while (j > i && s[j - 1] == ' ') j--
+    if (i >= j) return EMPTY_OPT_INT
+    val v = parseSimpleIntSlice(s, i, j) ?: return null
+    return OptionalInt(v)
+}
+
+/** Zero-allocation trimmed decimal [Int] parser for `[start, end)` in [s]. */
+internal fun parseSimpleIntSlice(s: String, start: Int, end: Int): Int? {
+    var i = start
+    var j = end
+    while (i < j && s[i] == ' ') i++
+    while (j > i && s[j - 1] == ' ') j--
+    if (i >= j) return null
+
+    var neg = false
+    if (s[i] == '-') {
+        neg = true
+        i++
+        if (i >= j) return null
+    } else if (s[i] == '+') {
+        i++
+        if (i >= j) return null
+    }
+
+    var acc = 0
+    val multMin = Int.MIN_VALUE / 10
+    while (i < j) {
+        val c = s[i++]
+        if (c !in '0'..'9') return null
+        val d = c.code - '0'.code
+        if (acc < multMin || acc * 10 < Int.MIN_VALUE + d) return null
+        acc = acc * 10 - d
+    }
+
+    return if (neg) acc else if (acc == Int.MIN_VALUE) null else -acc
 }
 
 /** Returns `true` if [key] is a non-empty single unquoted path segment needing no lexing or quoting. */
@@ -275,8 +370,7 @@ internal fun isSimpleKey(key: String): Boolean {
     return true
 }
 
-private fun quoteKey(key: String): String {
-    val sb = StringBuilder(key.length + 2)
+private fun appendQuotedKey(sb: StringBuilder, key: String) {
     sb.append('"')
     for (ch in key) {
         when (ch) {
@@ -289,5 +383,4 @@ private fun quoteKey(key: String): String {
         }
     }
     sb.append('"')
-    return sb.toString()
 }

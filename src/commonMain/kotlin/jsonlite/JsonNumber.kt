@@ -23,11 +23,19 @@ data class JsonNumber(val raw: String) : Comparable<JsonNumber> {
         val ZERO: JsonNumber = JsonNumber("0")
     }
 
-    /** Parses [raw] as an [Int], or returns `null` if decimal or out of range. */
-    fun toIntOrNull(): Int? = raw.toIntOrNull()
+    /**
+     * Converts this number to an exact [Int] without wrapping or saturating, supporting
+     * integral decimals/exponents (e.g., `"5.00"`, `"1e2"`, `"-0"`).
+     * Returns `null` if fractional or outside `Int.MIN_VALUE..Int.MAX_VALUE`.
+     */
+    fun toIntOrNull(): Int? = exactIntFromValidJsonNumber(raw)
 
-    /** Parses [raw] as a [Long], or returns `null` if decimal or out of range. */
-    fun toLongOrNull(): Long? = raw.toLongOrNull()
+    /**
+     * Converts this number to an exact [Long] without wrapping or saturating, supporting
+     * integral decimals/exponents (e.g., `"5.00"`, `"1e2"`, `"-0"`).
+     * Returns `null` if fractional or outside `Long.MIN_VALUE..Long.MAX_VALUE`.
+     */
+    fun toLongOrNull(): Long? = exactLongFromValidJsonNumber(raw)
 
     /** Parses [raw] as a finite [Double], or returns `null` on overflow. */
     fun toDoubleOrNull(): Double? = raw.toDoubleOrNull()?.takeIf { it.isFinite() }
@@ -58,43 +66,9 @@ data class JsonNumber(val raw: String) : Comparable<JsonNumber> {
      */
     operator fun minus(other: JsonNumber): JsonNumber = this + (-other)
 
-    /**
-     * Converts this number to an exact [Long] without wrapping or saturating,
-     * supporting integral decimals/exponents (e.g., `"5.00"`, `"1e2"`).
-     * Returns `null` if fractional or outside `Long.MIN_VALUE..Long.MAX_VALUE`.
-     */
-    internal fun toExactLongOrNull(): Long? {
-        if (raw == "-0") return 0L
-        var hasDecimalOrExp = false
-        for (i in raw.indices) {
-            val c = raw[i]
-            if (c == '.' || c == 'e' || c == 'E') {
-                hasDecimalOrExp = true
-                break
-            }
-        }
-        if (!hasDecimalOrExp) return raw.toLongOrNull()
+    internal fun toExactLongOrNull(): Long? = toLongOrNull()
 
-        val sci = parseNormalizedSci(raw)
-        if (sci.sigDigits == "0") return 0L
-        val exp = sci.exp10.toIntOrNull() ?: return null
-        if (exp < sci.sigDigits.length || exp > 19) return null
-        val intStr = buildString(exp + 1) {
-            if (sci.negative) append('-')
-            append(sci.sigDigits)
-            repeat(exp - sci.sigDigits.length) { append('0') }
-        }
-        return intStr.toLongOrNull()
-    }
-
-    /**
-     * Converts this number to an exact [Int] without wrapping or saturating.
-     * Returns `null` if fractional or outside `Int.MIN_VALUE..Int.MAX_VALUE`.
-     */
-    internal fun toExactIntOrNull(): Int? {
-        val v = toExactLongOrNull() ?: return null
-        return if (v in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) v.toInt() else null
-    }
+    internal fun toExactIntOrNull(): Int? = toIntOrNull()
 
     override fun toString(): String = raw
 }
@@ -175,26 +149,72 @@ internal fun mapCapacity(expectedSize: Int): Int = when {
     else -> Int.MAX_VALUE
 }
 
+/**
+ * Converts a validated RFC 8259 JSON number literal to an exact [Long] without wrapping
+ * or saturating, supporting integral decimals/exponents (e.g., `"5.00"`, `"1e2"`, `"-0"`).
+ */
+internal fun exactLongFromValidJsonNumber(raw: String): Long? {
+    if (raw == "-0") return 0L
+    var hasDecimalOrExp = false
+    for (i in raw.indices) {
+        val c = raw[i]
+        if (c == '.' || c == 'e' || c == 'E') {
+            hasDecimalOrExp = true
+            break
+        }
+    }
+    if (!hasDecimalOrExp) return raw.toLongOrNull()
+
+    val sci = parseNormalizedSci(raw)
+    if (sci.sigDigits == "0") return 0L
+    val exp = sci.exp10.toIntOrNull() ?: return null
+    if (exp < sci.sigDigits.length || exp > 19) return null
+    val intStr = buildString(exp + 1) {
+        if (sci.negative) append('-')
+        append(sci.sigDigits)
+        repeat(exp - sci.sigDigits.length) { append('0') }
+    }
+    return intStr.toLongOrNull()
+}
+
+/**
+ * Converts a validated RFC 8259 JSON number literal to an exact [Int] without wrapping
+ * or saturating, supporting integral decimals/exponents (e.g., `"5.00"`, `"1e2"`, `"-0"`).
+ */
+internal fun exactIntFromValidJsonNumber(raw: String): Int? {
+    val v = exactLongFromValidJsonNumber(raw) ?: return null
+    return if (v in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) v.toInt() else null
+}
+
 internal fun toCanonicalNumberOrNull(value: Any?): Any? = when (value) {
     is Long -> value
-    is JsonNumber -> value.toExactLongOrNull() ?: parseNormalizedSci(value.raw)
-    // Double/Float MUST precede Int so Kotlin/JS routes all JS numbers through finite/NaN/Infinity checks.
-    is Double -> canonicalizeFiniteOrNonFiniteDouble(value, value)
-    is Float -> canonicalizeFiniteOrNonFiniteDouble(value.toDouble(), value)
+    is JsonNumber -> exactLongFromValidJsonNumber(value.raw) ?: parseNormalizedSci(value.raw)
+    // Double/Float MUST precede Int/Short/Byte so Kotlin/JS routes all JS numbers through finite/NaN/Infinity checks.
+    is Double -> canonicalizeFiniteOrNonFiniteDouble(value)
+    is Float -> canonicalizeFiniteOrNonFiniteDouble(value.toDouble())
     is Int -> value.toLong()
-    is Number -> canonicalizeFiniteOrNonFiniteDouble(value.toDouble(), value)
+    is Short -> value.toLong()
+    is Byte -> value.toLong()
+    is Number -> {
+        val raw = value.toString()
+        if (isValidJsonNumber(raw)) {
+            exactLongFromValidJsonNumber(raw) ?: parseNormalizedSci(raw)
+        } else {
+            canonicalizeFiniteOrNonFiniteDouble(value.toDouble())
+        }
+    }
     else -> null
 }
 
-private fun canonicalizeFiniteOrNonFiniteDouble(d: Double, original: Number): Any = when {
+private fun canonicalizeFiniteOrNonFiniteDouble(d: Double): Any = when {
     d.isFinite() -> {
         if (d == 0.0) {
             0L // Unifies +0.0 and -0.0 with 0L and JsonNumber("-0")
         } else if (d >= CANON_LONG_MIN_DBL && d < CANON_LONG_MAX_PLUS_ONE_DBL) {
             val l = d.toLong()
-            if (l.toDouble() == d) l else parseNormalizedSci(original.toString())
+            if (l.toDouble() == d) l else parseNormalizedSci(d.toString())
         } else {
-            parseNormalizedSci(original.toString())
+            parseNormalizedSci(d.toString())
         }
     }
     d.isNaN() -> NonFiniteNumber.NAN
@@ -321,10 +341,13 @@ internal fun canonicalizeKey(value: Any?, maxDepth: Int = MAX_TRAVERSAL_DEPTH): 
                 "Maximum key normalization nesting depth ($maxDepth) exceeded"
             )
         }
-        for (frame in stack) {
-            if (frame.source === container) {
+        var i = 0
+        val depth = stack.size
+        while (i < depth) {
+            if (stack[i].source === container) {
                 throw IllegalArgumentException("Circular reference detected during key normalization")
             }
+            i++
         }
     }
 
@@ -450,10 +473,14 @@ internal fun jsonValuesEqual(
             if (st.size >= maxDepth) {
                 throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
             }
-            for (frame in st) {
+            var i = 0
+            val depth = st.size
+            while (i < depth) {
+                val frame = st[i]
                 if (frame.left === l || frame.right === r) {
                     throw IllegalArgumentException("Circular reference detected during value comparison")
                 }
+                i++
             }
             st += EqFrame.MapFrame(l, r, l.entries.iterator())
             return 2
@@ -466,10 +493,14 @@ internal fun jsonValuesEqual(
             if (st.size >= maxDepth) {
                 throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
             }
-            for (frame in st) {
+            var i = 0
+            val depth = st.size
+            while (i < depth) {
+                val frame = st[i]
                 if (frame.left === l || frame.right === r) {
                     throw IllegalArgumentException("Circular reference detected during value comparison")
                 }
+                i++
             }
             st += EqFrame.ListFrame(l, r)
             return 2
@@ -569,18 +600,143 @@ internal fun parseNormalizedSci(raw: String): NormalizedSci {
     return NormalizedSci(negative, sigDigits, exp10)
 }
 
+private const val EXP_OVERFLOW_SENTINEL = Long.MIN_VALUE
+
+/**
+ * Zero-allocation parser for an RFC 8259 exponent tail (`[+-]?[0-9]+`) with magnitude <= 10^15.
+ * Returns [EXP_OVERFLOW_SENTINEL] if the exponent exceeds 15 significant digits.
+ */
+private fun parseNormalExpOrSentinel(s: String, start: Int): Long {
+    var i = start
+    val n = s.length
+    var neg = false
+    if (s[i] == '-') {
+        neg = true
+        i++
+    } else if (s[i] == '+') {
+        i++
+    }
+    while (i < n && s[i] == '0') i++
+    if (i == n) return 0L
+    if (n - i > 15) return EXP_OVERFLOW_SENTINEL
+    var acc = 0L
+    while (i < n) {
+        acc = acc * 10L + (s[i++].code - '0'.code)
+    }
+    return if (neg) -acc else acc
+}
+
+/**
+ * Zero-allocation exact decimal comparison for validated RFC 8259 number strings.
+ * Falls back to arbitrary-precision exponent string arithmetic only when `|exp| > 10^15`.
+ */
 private fun compareDecimalStrings(aRaw: String, bRaw: String): Int {
-    val a = parseNormalizedSci(aRaw)
-    val b = parseNormalizedSci(bRaw)
+    if (aRaw === bRaw) return 0
 
-    if (a.sigDigits == "0" && b.sigDigits == "0") return 0
-    if (a.sigDigits == "0") return if (b.negative) 1 else -1
-    if (b.sigDigits == "0") return if (a.negative) -1 else 1
-    if (a.negative != b.negative) return if (a.negative) -1 else 1
+    // Single-pass scan of aRaw
+    val aLen = aRaw.length
+    val aNeg = aRaw[0] == '-'
+    var aDot = -1
+    var aExpIdx = -1
+    var aFirst = -1
+    var aLast = -1
+    var idx = if (aNeg) 1 else 0
+    while (idx < aLen) {
+        val c = aRaw[idx]
+        when {
+            c == '.' -> aDot = idx
+            c == 'e' || c == 'E' -> {
+                aExpIdx = idx
+                break
+            }
+            c in '1'..'9' -> {
+                if (aFirst == -1) aFirst = idx
+                aLast = idx
+            }
+        }
+        idx++
+    }
 
-    val expCmp = compareSignedIntStrings(a.exp10, b.exp10)
-    val magCmp = if (expCmp != 0) expCmp else a.sigDigits.compareTo(b.sigDigits)
-    return if (a.negative) -magCmp else magCmp
+    // Single-pass scan of bRaw
+    val bLen = bRaw.length
+    val bNeg = bRaw[0] == '-'
+    var bDot = -1
+    var bExpIdx = -1
+    var bFirst = -1
+    var bLast = -1
+    idx = if (bNeg) 1 else 0
+    while (idx < bLen) {
+        val c = bRaw[idx]
+        when {
+            c == '.' -> bDot = idx
+            c == 'e' || c == 'E' -> {
+                bExpIdx = idx
+                break
+            }
+            c in '1'..'9' -> {
+                if (bFirst == -1) bFirst = idx
+                bLast = idx
+            }
+        }
+        idx++
+    }
+
+    if (aFirst == -1 && bFirst == -1) return 0
+    if (aFirst == -1) return if (bNeg) 1 else -1
+    if (bFirst == -1) return if (aNeg) -1 else 1
+    if (aNeg != bNeg) return if (aNeg) -1 else 1
+
+    val aIntEnd = if (aDot != -1) aDot else if (aExpIdx != -1) aExpIdx else aLen
+    val aShift = if (aFirst < aIntEnd) aIntEnd - aFirst else -(aFirst - aDot - 1)
+    val bIntEnd = if (bDot != -1) bDot else if (bExpIdx != -1) bExpIdx else bLen
+    val bShift = if (bFirst < bIntEnd) bIntEnd - bFirst else -(bFirst - bDot - 1)
+
+    val aRawExp = if (aExpIdx == -1) 0L else parseNormalExpOrSentinel(aRaw, aExpIdx + 1)
+    val bRawExp = if (bExpIdx == -1) 0L else parseNormalExpOrSentinel(bRaw, bExpIdx + 1)
+
+    val expCmp = if (aRawExp != EXP_OVERFLOW_SENTINEL && bRawExp != EXP_OVERFLOW_SENTINEL) {
+        (aRawExp + aShift).compareTo(bRawExp + bShift)
+    } else {
+        val aExpStr = addSignedIntStrings(
+            if (aExpIdx == -1) "0" else aRaw.substring(aExpIdx + 1),
+            aShift.toString()
+        )
+        val bExpStr = addSignedIntStrings(
+            if (bExpIdx == -1) "0" else bRaw.substring(bExpIdx + 1),
+            bShift.toString()
+        )
+        compareSignedIntStrings(aExpStr, bExpStr)
+    }
+
+    if (expCmp != 0) return if (aNeg) -expCmp else expCmp
+
+    var ai = aFirst
+    var bi = bFirst
+    while (ai <= aLast && bi <= bLast) {
+        val ca = aRaw[ai]
+        if (ca == '.') {
+            ai++
+            continue
+        }
+        val cb = bRaw[bi]
+        if (cb == '.') {
+            bi++
+            continue
+        }
+        if (ca != cb) {
+            val magCmp = if (ca < cb) -1 else 1
+            return if (aNeg) -magCmp else magCmp
+        }
+        ai++
+        bi++
+    }
+
+    val magCmp = when {
+        ai <= aLast -> 1
+        bi <= bLast -> -1
+        else -> 0
+    }
+    return if (aNeg) -magCmp else magCmp
 }
 
 private fun negateDecimalString(raw: String): String {

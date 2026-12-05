@@ -135,6 +135,8 @@ val orphanOrders = orders
 // -> [{"orphanOrderId": 104}]
 
 // 3. Exact revenue rollup by tier (19.95 + 0.05 == 20.00 with zero float drift)
+// Tip: when grouping by untyped numeric fields (where 1, 1L, 1.0, JsonNumber("1.00") may mix),
+// use `groupBy { Json.key(it["customerId"]) }` so numerically equal values share the same bucket.
 val revenueByTier = orders
     .filter { it.str("status") != "refunded" }
     .innerJoin(customers, leftPath = "customerId", rightPath = "id", asKey = "customer")
@@ -208,12 +210,14 @@ val baseDeployment = shape {
 
 val prodOverride = shape {
     """metadata.annotations."kubernetes.io/ingress.class"""" to "alb"
+    """metadata.annotations."prometheus.io/scrape"""" to null // ignored below when ignoreNulls = true
     "spec.replicas" to 6
     "spec.containers[0].image" to "registry.internal/payments:1.5.0"
 }
 
-// 1. Iterative deep-merge base + prod without mutating either template
-val desiredProd = baseDeployment.mergeWith(prodOverride)
+// 1. Iterative deep override merge: ignoreNulls = true keeps base values when override has null
+//    and strips null keys from newly added nested maps (pass deepCopy = false for fast shallow branch cloning)
+val desiredProd = baseDeployment.mergeWith(prodOverride, ignoreNulls = true)
 desiredProd.putAt("spec.containers[0].env[0].value", "WARN")
 
 // 2. Compare live cluster state against desired manifest
@@ -438,6 +442,7 @@ val dump = Json.parseObject(
 )
 
 // 1. Lazy DFS walk — `.path` is formatted on demand only for the matched node
+//    (iterates live without snapshotting; materialize via `.toList()` before mutating the document)
 val firstErrNode = dump.walk().firstOrNull { it.key == "level" && it.value == "error" }
 println("First error at: ${firstErrNode?.path}")
 // -> services."auth.v2".logs[1].level

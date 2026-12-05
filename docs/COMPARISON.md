@@ -145,9 +145,12 @@ Neither library ships a built-in recursive deep merge for `JsonObject` / `Object
 ### `jsonlite`
 ```kotlin
 val finalConfig = baseConfig.mergeWith(prodOverride)
+
+// Need to ignore null overrides (at every map level) or avoid copying untouched subtrees?
+val patchedFast = baseConfig.mergeWith(prodOverride, ignoreNulls = true, deepCopy = false)
 ```
 
-> **Why it matters:** `mergeWith` is iterative (no `StackOverflowError` on deep trees), cycle-safe, and guarantees full deep-copy isolation of maps, lists, sets, and arrays.
+> **Why it matters:** `mergeWith` is an iterative, cycle-safe deep override merge (explicit `null`s overwrite by default—not RFC 7396 deletion—unless `ignoreNulls = true` is set) with full deep-copy isolation by default and a `deepCopy = false` escape hatch for large documents.
 
 ---
 

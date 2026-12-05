@@ -11,6 +11,9 @@ package jsonlite
  * Path strings are constructed lazily only when [JsonNode.path] is accessed, avoiding
  * string allocations for skipped nodes.
  *
+ * Iterates live over the underlying maps and lists without snapshotting; do not mutate the
+ * document while consuming the sequence (materialize via `.toList()` first if you plan to mutate).
+ *
  * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
  */
 fun JMap.walk(): Sequence<JsonNode> = evalWalkSequence(this)
@@ -18,6 +21,9 @@ fun JMap.walk(): Sequence<JsonNode> = evalWalkSequence(this)
 /**
  * Lazily yields all values associated with [key] anywhere in this JSON object in pre-order DFS,
  * stopping immediately when downstream stops pulling.
+ *
+ * Iterates live over the underlying containers without snapshotting; do not mutate the document
+ * while consuming the sequence (use [findAll] or `.toList()` before mutating).
  *
  * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
  */
@@ -43,19 +49,23 @@ internal class PathLink(
     val index: Int?
 ) {
     fun format(): String {
-        val chain = ArrayList<PathLink>()
+        var depth = 0
         var cur: PathLink? = this
         while (cur != null) {
-            chain += cur
+            depth++
             cur = cur.parent
         }
-        val sb = StringBuilder(chain.size * 12)
-        for (i in chain.lastIndex downTo 0) {
-            val link = chain[i]
+        val chain = arrayOfNulls<PathLink>(depth)
+        cur = this
+        for (i in depth - 1 downTo 0) {
+            chain[i] = cur
+            cur = cur!!.parent
+        }
+        val sb = StringBuilder(depth * 12)
+        for (i in 0 until depth) {
+            val link = chain[i]!!
             if (link.key != null) {
-                val seg = appendKeyPath("", link.key)
-                if (sb.isNotEmpty()) sb.append('.')
-                sb.append(seg)
+                appendKeySegment(sb, link.key)
             } else {
                 sb.append('[').append(link.index).append(']')
             }
@@ -129,10 +139,13 @@ internal fun evalWalkSequence(root: Any?): Sequence<JsonNode> = sequence {
                         "Maximum walk nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
                     )
                 }
-                for (frame in stack) {
-                    if (frame.container === node) {
+                var i = 0
+                val depth = stack.size
+                while (i < depth) {
+                    if (stack[i].container === node) {
                         throw IllegalArgumentException("Circular reference detected during walk")
                     }
+                    i++
                 }
                 if (node.isNotEmpty()) {
                     stack += WalkFrame.MapFrame(node, link, node.entries.iterator())
@@ -144,10 +157,13 @@ internal fun evalWalkSequence(root: Any?): Sequence<JsonNode> = sequence {
                         "Maximum walk nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
                     )
                 }
-                for (frame in stack) {
-                    if (frame.container === node) {
+                var i = 0
+                val depth = stack.size
+                while (i < depth) {
+                    if (stack[i].container === node) {
                         throw IllegalArgumentException("Circular reference detected during walk")
                     }
+                    i++
                 }
                 if (node.isNotEmpty()) {
                     stack += WalkFrame.ListFrame(node, link, node)
@@ -220,10 +236,13 @@ internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> = sequ
                         "Maximum findAll nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
                     )
                 }
-                for (frame in stack) {
-                    if (frame.container === node) {
+                var i = 0
+                val depth = stack.size
+                while (i < depth) {
+                    if (stack[i].container === node) {
                         throw IllegalArgumentException("Circular reference detected during findAll")
                     }
+                    i++
                 }
                 if (node.isNotEmpty()) {
                     stack += FindFrame.MapFrame(node, node.entries.iterator())
@@ -235,10 +254,13 @@ internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> = sequ
                         "Maximum findAll nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
                     )
                 }
-                for (frame in stack) {
-                    if (frame.container === node) {
+                var i = 0
+                val depth = stack.size
+                while (i < depth) {
+                    if (stack[i].container === node) {
                         throw IllegalArgumentException("Circular reference detected during findAll")
                     }
+                    i++
                 }
                 if (node.isNotEmpty()) {
                     stack += FindFrame.ListFrame(node, node)

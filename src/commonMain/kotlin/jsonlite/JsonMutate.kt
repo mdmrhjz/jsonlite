@@ -71,10 +71,13 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
                 "Maximum deepCopy nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
             )
         }
-        for (frame in stack) {
-            if (frame.source === container) {
+        var i = 0
+        val depth = stack.size
+        while (i < depth) {
+            if (stack[i].source === container) {
                 throw IllegalArgumentException("Circular reference detected during deepCopy")
             }
+            i++
         }
     }
 
@@ -348,15 +351,32 @@ private class MergeFrame(
 )
 
 /**
- * Iteratively merges [override] into a deep copy of this map with cycle and depth guards.
+ * Iteratively performs a deep override merge of [override] onto this map with cycle and depth guards.
+ *
+ * This is a deep override merge (not RFC 7396 JSON Merge Patch): when [ignoreNulls] is `false`,
+ * `null` entries in [override] write explicit `null` values rather than deleting keys.
  *
  * - Nested maps present in both maps are merged recursively (iteratively on the heap).
- * - All other values (primitives, lists, nulls) from [override] replace values in this map.
- * - All nested containers are deep-copied so mutating the result never mutates
- *   either the receiver or [override].
+ * - All other values (primitives, lists, and explicit `null`s when [ignoreNulls] is `false`)
+ *   from [override] replace values in this map.
+ * - Neither the receiver nor [override] is ever mutated.
+ *
+ * @param override Patch map whose entries take precedence over this map.
+ * @param ignoreNulls When `true`, skips every `null` map entry in [override] at every map nesting
+ * depth (preserving existing keys in this map and omitting `null` fields from newly introduced
+ * nested maps), while leaving `null` elements inside lists untouched. Defaults to `false`.
+ * @param deepCopy When `true` (default, unlike [shape], because merging combines two existing
+ * documents), all containers from both maps are deeply copied so mutating the result never aliases
+ * either input. When `false`, only the root map and merged/filtered map branches are shallow-cloned
+ * so untouched subtrees and non-map values are shared by reference.
+ * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
  */
-fun JMap.mergeWith(override: JMap): JMMap {
-    val out = deepCopy()
+fun JMap.mergeWith(
+    override: JMap,
+    ignoreNulls: Boolean = false,
+    deepCopy: Boolean = true
+): JMMap {
+    val out: JMMap = if (deepCopy) deepCopy() else shallowCopyMap(this)
     if (override.isEmpty()) return out
 
     val stack = ArrayList<MergeFrame>()
@@ -370,32 +390,66 @@ fun JMap.mergeWith(override: JMap): JMMap {
         }
 
         val entry = frame.iterator.next()
-        val key = entry.key?.toString() ?: continue
+        val rawKey = entry.key ?: continue
+        val key = if (rawKey is String) rawKey else rawKey.toString()
         val v = entry.value
+
+        if (ignoreNulls && v == null) continue
+
         val existing = frame.target[key]
 
-        if (existing is MutableMap<*, *> && v is Map<*, *>) {
+        if (v is Map<*, *> && (existing is Map<*, *> || ignoreNulls)) {
             if (stack.size >= MAX_TRAVERSAL_DEPTH) {
                 throw IllegalArgumentException(
                     "Maximum mergeWith nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
                 )
             }
-            for (active in stack) {
-                if (active.source === v) {
+            var i = 0
+            val depth = stack.size
+            while (i < depth) {
+                if (stack[i].source === v) {
                     throw IllegalArgumentException("Circular reference detected during mergeWith")
                 }
+                i++
             }
-            if (v.isNotEmpty()) {
-                @Suppress("UNCHECKED_CAST")
-                stack += MergeFrame(existing as JMMap, v, v.entries.iterator())
+
+            if (existing is Map<*, *>) {
+                if (v.isNotEmpty()) {
+                    @Suppress("UNCHECKED_CAST")
+                    val childTarget: JMMap = if (deepCopy) {
+                        existing as JMMap
+                    } else {
+                        shallowCopyMap(existing).also { frame.target[key] = it }
+                    }
+                    stack += MergeFrame(childTarget, v, v.entries.iterator())
+                }
+            } else {
+                // ignoreNulls == true and existing is absent or non-map: create a fresh map and filter v recursively
+                val childTarget: JMMap = LinkedHashMap(mapCapacity(v.size))
+                frame.target[key] = childTarget
+                if (v.isNotEmpty()) {
+                    stack += MergeFrame(childTarget, v, v.entries.iterator())
+                }
             }
-        } else {
+        } else if (deepCopy) {
             val remaining = (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(0)
             frame.target[key] = deepCopyBounded(v, remaining)
+        } else {
+            frame.target[key] = v
         }
     }
 
     return out
+}
+
+private fun shallowCopyMap(source: Map<*, *>): JMMap {
+    val copy: JMMap = LinkedHashMap(mapCapacity(source.size))
+    for (entry in source.entries) {
+        val rawKey = entry.key ?: continue
+        val k = if (rawKey is String) rawKey else rawKey.toString()
+        copy[k] = entry.value
+    }
+    return copy
 }
 
 // -----------------------------------------------------------------------------

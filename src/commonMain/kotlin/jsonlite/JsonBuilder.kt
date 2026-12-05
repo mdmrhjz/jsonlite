@@ -16,6 +16,10 @@ package jsonlite
  * }
  * ```
  *
+ * **Note on `to` shadowing:** [ShapeBuilder.to] shadows `kotlin.to` (`Pair`) inside `shape { ... }`.
+ * Writing `listOf("a" to 1)` invokes [ShapeBuilder.to], which writes `"a": 1` onto the root object
+ * and yields `List<Unit>`. Use `Pair("a", 1)` explicitly if you need a [Pair] inside a `shape` block.
+ *
  * @param deepCopy When `true`, every assigned value is deeply copied via [Json.copy] so reshaping
  * existing documents never aliases nested lists or maps. Defaults to `false` for zero overhead
  * when constructing fresh objects.

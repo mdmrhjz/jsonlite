@@ -47,8 +47,15 @@ private sealed interface ParseFrame {
 }
 
 private const val LONG_MULT_MIN = Long.MIN_VALUE / 10L // -922337203685477580L
-private const val KEY_CACHE_MASK = 127
+private const val KEY_BUCKET_MASK = 63 // 64 buckets x 2 ways = 128 slots
 private const val MAX_CACHED_KEY_LEN = 64
+private const val MAX_FAST_DOUBLE_SIG_DIGITS = 15
+
+// Exact powers of 10 in IEEE 754 binary64 (10^0..10^15 all fit with 0 rounding error)
+private val POW10_DOUBLE = doubleArrayOf(
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+    1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+)
 
 /**
  * Iterative RFC 8259 JSON parser using an explicit heap stack (zero call-stack recursion).
@@ -61,7 +68,7 @@ private class JsonParser(
     private val len = src.length
     private var pos = 0
 
-    // Per-parse direct-mapped key table (lazy-allocated on first object): O(1) lookup, zero global retention.
+    // Per-parse 2-way set-associative key table (64 buckets x 2 ways, lazy-allocated on first object).
     private var keyCache: Array<String?>? = null
 
     fun parseRoot(): Any? {
@@ -193,7 +200,7 @@ private class JsonParser(
     }
 
     /**
-     * Parses an object key using a direct-mapped per-parser cache so repeated keys across
+     * Parses an object key using a 2-way set-associative per-parser cache so repeated keys across
      * arrays of objects reuse the exact same [String] instance with zero allocation.
      */
     private fun parseKey(): String {
@@ -208,14 +215,19 @@ private class JsonParser(
                 pos++
                 if (keyLen == 0) return ""
                 if (keyLen <= MAX_CACHED_KEY_LEN) {
-                    val cache = keyCache ?: arrayOfNulls<String>(KEY_CACHE_MASK + 1).also { keyCache = it }
-                    val slot = hash and KEY_CACHE_MASK
-                    val cached = cache[slot]
-                    if (cached != null && cached.length == keyLen && regionMatches(cached, start, keyLen)) {
-                        return cached
+                    val cache = keyCache ?: arrayOfNulls<String>((KEY_BUCKET_MASK + 1) shl 1).also { keyCache = it }
+                    val base = (hash and KEY_BUCKET_MASK) shl 1
+                    val w0 = cache[base]
+                    if (w0 != null && w0.length == keyLen && regionMatches(w0, start, keyLen)) {
+                        return w0
+                    }
+                    val w1 = cache[base + 1]
+                    if (w1 != null && w1.length == keyLen && regionMatches(w1, start, keyLen)) {
+                        return w1
                     }
                     val fresh = src.substring(start, start + keyLen)
-                    cache[slot] = fresh
+                    cache[base + 1] = w0
+                    cache[base] = fresh
                     return fresh
                 }
                 return src.substring(start, start + keyLen)
@@ -394,9 +406,12 @@ private class JsonParser(
     }
 
     /**
-     * Zero-allocation integer fast path using negative accumulation (handles `Long.MIN_VALUE`
-     * cleanly without overflow), falling back to substring slicing only for decimals, exponents,
-     * `-0`, or >64-bit integers.
+     * Zero-allocation integer and bit-exact IEEE 754 `Double` fast path:
+     * - Plain integers accumulate negatively (handling `Long.MIN_VALUE` cleanly) with zero substring slicing.
+     * - Under [NumberMode.STANDARD], decimals/exponents with <=15 significant digits and net base-10
+     *   exponent in `-15..15` compute via a single exact IEEE 754 multiply/divide (Clinger's theorem).
+     * - Complex decimals, >15 significant digits, extreme exponents, `-0`, >64-bit integers, and
+     *   [NumberMode.EXACT] decimals fall back to exact substring slicing.
      */
     private fun parseNumber(): Any {
         val start = pos
@@ -404,6 +419,7 @@ private class JsonParser(
         if (isNeg) pos++
 
         if (pos >= len) fail("Incomplete number")
+        val intStart = pos
         var acc = 0L
         var overflow = false
 
@@ -434,37 +450,124 @@ private class JsonParser(
             else -> fail("Invalid number")
         }
 
+        // Fast exit for plain integers (keeps parseNumber small enough for JIT inlining)
+        if (pos < len) {
+            val next = src[pos]
+            if (next == '.' || next == 'e' || next == 'E') {
+                return parseDecimalNumber(start, intStart, isNeg, acc, overflow, hasDot = next == '.')
+            }
+        }
+
+        if (isNeg && acc == 0L) return JsonNumber("-0")
+        if (!overflow) {
+            if (isNeg) {
+                return if (acc >= Int.MIN_VALUE.toLong()) acc.toInt() else acc
+            } else if (acc != Long.MIN_VALUE) {
+                val positive = -acc
+                return if (positive <= Int.MAX_VALUE.toLong()) positive.toInt() else positive
+            }
+        }
+        return JsonNumber(src.substring(start, pos))
+    }
+
+    /**
+     * Out-of-line decimal & exponent parser using a bit-exact zero-allocation IEEE 754 `Double`
+     * fast path (Clinger's theorem: <=15 significant digits and net exponent in `-15..15`).
+     */
+    private fun parseDecimalNumber(
+        start: Int,
+        intStart: Int,
+        isNeg: Boolean,
+        acc: Long,
+        overflow: Boolean,
+        hasDot: Boolean
+    ): Any {
+        var fastDoubleOk = options.numberMode == NumberMode.STANDARD
+        var mantissa = 0L
+        var sigDigits = 0
+        if (fastDoubleOk && acc != 0L) {
+            val intLen = pos - intStart
+            if (!overflow && intLen <= MAX_FAST_DOUBLE_SIG_DIGITS) {
+                mantissa = -acc
+                sigDigits = intLen
+            } else {
+                fastDoubleOk = false
+            }
+        }
+
         // Optional fractional part: '.' [0-9]+
-        var isDecimal = false
-        if (pos < len && src[pos] == '.') {
-            isDecimal = true
+        var fracCount = 0
+        if (hasDot) {
             pos++
             val fracStart = pos
-            while (pos < len && src[pos] in '0'..'9') pos++
+            while (pos < len) {
+                val c = src[pos]
+                if (c !in '0'..'9') break
+                if (fastDoubleOk) {
+                    fracCount++
+                    if (fracCount > 1000) {
+                        fastDoubleOk = false
+                    } else {
+                        val d = c.code - '0'.code
+                        if (mantissa == 0L) {
+                            if (d != 0) {
+                                mantissa = d.toLong()
+                                sigDigits = 1
+                            }
+                        } else if (sigDigits < MAX_FAST_DOUBLE_SIG_DIGITS) {
+                            mantissa = mantissa * 10L + d
+                            sigDigits++
+                        } else {
+                            fastDoubleOk = false
+                        }
+                    }
+                }
+                pos++
+            }
             if (pos == fracStart) fail("Expected digit after decimal point")
         }
 
         // Optional exponent part: [eE] [+-]? [0-9]+
+        var expNeg = false
+        var expVal = 0
         if (pos < len && (src[pos] == 'e' || src[pos] == 'E')) {
-            isDecimal = true
             pos++
-            if (pos < len && (src[pos] == '+' || src[pos] == '-')) pos++
+            if (pos < len) {
+                val signCh = src[pos]
+                if (signCh == '-') {
+                    expNeg = true
+                    pos++
+                } else if (signCh == '+') {
+                    pos++
+                }
+            }
             val expStart = pos
-            while (pos < len && src[pos] in '0'..'9') pos++
+            while (pos < len) {
+                val c = src[pos]
+                if (c !in '0'..'9') break
+                if (fastDoubleOk) {
+                    expVal = expVal * 10 + (c.code - '0'.code)
+                    if (expVal > 1000) fastDoubleOk = false
+                }
+                pos++
+            }
             if (pos == expStart) fail("Expected digit in exponent")
         }
 
-        if (!isDecimal) {
-            if (isNeg && acc == 0L) return JsonNumber("-0")
-            if (!overflow) {
-                if (isNeg) {
-                    return if (acc >= Int.MIN_VALUE.toLong()) acc.toInt() else acc
-                } else if (acc != Long.MIN_VALUE) {
-                    val positive = -acc
-                    return if (positive <= Int.MAX_VALUE.toLong()) positive.toInt() else positive
-                }
+        if (fastDoubleOk) {
+            if (mantissa == 0L) {
+                return if (isNeg) -0.0 else 0.0
             }
-            return JsonNumber(src.substring(start, pos))
+            val signedExp = if (expNeg) -expVal else expVal
+            val netExp = signedExp - fracCount
+            if (netExp in -15..15) {
+                val absVal = when {
+                    netExp > 0 -> mantissa.toDouble() * POW10_DOUBLE[netExp]
+                    netExp < 0 -> mantissa.toDouble() / POW10_DOUBLE[-netExp]
+                    else -> mantissa.toDouble()
+                }
+                return if (isNeg) -absVal else absVal
+            }
         }
 
         val token = src.substring(start, pos)

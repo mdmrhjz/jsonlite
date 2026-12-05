@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "com.github.mdmrhjz"
-version = "0.8.1"
+version = "0.8.2"
 
 repositories {
     mavenCentral()
@@ -20,7 +20,13 @@ kotlin {
     linuxX64()
     js(IR) {
         browser()
-        nodejs()
+        nodejs {
+            testTask {
+                useMocha {
+                    timeout = "10s"
+                }
+            }
+        }
     }
 
     sourceSets {

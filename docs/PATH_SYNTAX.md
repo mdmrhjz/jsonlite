@@ -71,7 +71,7 @@ doc.bool("""meta\.v1.ok""")   // -> true               (backslash-escaped dot)
 doc.int("items[0].id")        // -> 1
 doc.int("items[-1].id")       // -> 2                  (negative index = from end)
 doc.pick("items[0..1].id")    // -> [1, 2]             (inclusive slice)
-doc.pick("items[0,1].id")     // -> [1, 2]             (multi-index)
+doc.pick("items[0,1].id")     // -> [1, 2]             (multi-index; preserves in-bounds nulls like [*] and [a..b])
 doc.pick("items[*].id")       // -> [1, 2]             (wildcard projection)
 doc.list("items[0].tags")     // -> ["a", "b"]         (typed List<Any?> accessor)
 doc.pick("items[*].tags[*]")  // -> [["a", "b"], ["c"]] (nested lists are preserved, not flattened)
@@ -163,6 +163,8 @@ Write operations use the exact same key and index syntax (including negative ind
 
 1. Paths must start with a map key (not `[0]`).
 2. Read-only projections (`[*]`, `[0..1]`, `[0,1]`) are rejected with `IllegalArgumentException`.
+
+> **Tip (`shape` `to` shadowing):** Inside `shape { ... }`, `ShapeBuilder.to` shadows `kotlin.to` (`Pair`). Use `Pair("a", 1)` explicitly if you need a `Pair` inside a `shape` block.
 
 ```kotlin
 val cfg = shape {

@@ -60,12 +60,18 @@ interface JsonScope {
     /**
      * Lazily walks every node in this JSON tree in iterative pre-order DFS.
      *
+     * Iterates live over the underlying containers without snapshotting; materialize via `.toList()`
+     * before mutating the structure.
+     *
      * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
      */
     fun Any?.walk(): Sequence<JsonNode> = evalWalkSequence(this)
 
     /**
      * Lazily yields all values associated with [key] anywhere in this structure in pre-order DFS.
+     *
+     * Iterates live over the underlying containers without snapshotting; use [findAll] or `.toList()`
+     * before mutating the structure.
      *
      * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
      */

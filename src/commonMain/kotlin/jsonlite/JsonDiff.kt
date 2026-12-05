@@ -111,10 +111,14 @@ fun JMap.diff(
                 "Maximum diff nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
             )
         }
-        for (frame in stack) {
+        var i = 0
+        val depth = stack.size
+        while (i < depth) {
+            val frame = stack[i]
             if (frame.left === left || frame.right === right) {
                 throw IllegalArgumentException("Circular reference detected during diff")
             }
+            i++
         }
     }
 
@@ -563,9 +567,15 @@ private fun computeLinearMyersLcs(
 /**
  * Atomically applies a list of [MapDiff] operations to this map in place and returns `this`.
  *
- * All operations are staged on a deep copy and committed only if every step succeeds. If any
- * path is invalid, conflicts with an existing scalar/container, or exceeds padding limits,
- * an exception is thrown and this map remains completely untouched.
+ * All operations are staged on a full [deepCopy] (O(document) time and memory) and
+ * committed only if every step succeeds. If any path is invalid, conflicts with an existing
+ * scalar/container, or exceeds padding limits, an exception is thrown and this map remains
+ * completely untouched.
+ *
+ * **Reference note:** While the top-level receiver identity stays unchanged, committing the
+ * staged copy replaces every nested map and list inside it with new instances. Any previously
+ * saved references to child containers (e.g., `val profile = doc["profile"]`) will continue to
+ * point to the old unpatched objects.
  *
  * Within each path depth (shallowest first):
  * 1. Map removals execute, and list removals execute in descending index order per list.
