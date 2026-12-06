@@ -1,3 +1,5 @@
+[README](../README.md) · [Path Syntax](PATH_SYNTAX.md) · [Numbers & Equality](NUMBERS_AND_EQUALITY.md) · [Mutation & Diff](MUTATION_AND_DIFF.md) · [Joins & Streams](JOINS_AND_STREAMS.md) · [API Reference](API_REFERENCE.md) · [Examples](EXAMPLES.md) · **Comparison**
+
 # jsonlite vs. Pure Kotlin & Other JSON Libraries
 
 `jsonlite` is built for **schemaless, dynamic, and evolving JSON**—webhooks, layered configs, telemetry pipelines, BFF payload shaping, test fixtures, and state diffing. If you have a fixed, static API contract, `@Serializable` DTOs in `kotlinx.serialization` or Jackson data-binding remain the best fit.
@@ -248,3 +250,7 @@ check(patched == after)
 | **Lazy `Sequence` joins & tree `walk()`**              |           Manual           |             No             |            No             | **Built-in** |
 | **Linear-space Myers LCS `diff` & atomic `applyDiff`** |           Manual           |             No             |     Separate library      | **Built-in** |
 | **Static DTO codegen / schema validation**             |             No             |        **Best fit**        |       **Best fit**        | Out of scope |
+
+---
+
+[README](../README.md) · [Path Syntax](PATH_SYNTAX.md) · [Numbers & Equality](NUMBERS_AND_EQUALITY.md) · [Mutation & Diff](MUTATION_AND_DIFF.md) · [Joins & Streams](JOINS_AND_STREAMS.md) · [API Reference](API_REFERENCE.md) · [Examples](EXAMPLES.md) · **Comparison**

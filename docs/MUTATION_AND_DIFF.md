@@ -1,0 +1,97 @@
+[README](../README.md) · [Path Syntax](PATH_SYNTAX.md) · [Numbers & Equality](NUMBERS_AND_EQUALITY.md) · **Mutation & Diff** · [Joins & Streams](JOINS_AND_STREAMS.md) · [API Reference](API_REFERENCE.md) · [Examples](EXAMPLES.md) · [Comparison](COMPARISON.md)
+
+# Shaping, Mutation, Merging & Structural Diff
+
+All mutation, copying, merging, and diffing engines run iteratively on explicit heap stacks with reference-identity (`===`) cycle detection and a `4096` nesting-depth ceiling.
+
+---
+
+## 1. Path-Based Builder (`shape`)
+
+`shape(deepCopy = false) { ... }` creates a `JMMap` (`LinkedHashMap<String, Any?>`) using flat path assignments. `ShapeBuilder` implements `JsonScope`, so `Any?` accessors (`str`, `int`, `obj`, `list`, `objs`) work inside `shape` without wrapping in `withJson`.
+
+```kotlin
+val event = shape(deepCopy = true) {
+    "id" to rawAny.str("event.id")
+    "routes['/api/v1.0'].timeoutMs" to 3000
+    "routes['/api/v1.0'].methods[0]" to "GET"
+    "optionalCoupon" toIfNotNull rawAny.str("discount.code") // omitted when null
+}
+```
+
+- **`deepCopy` default (`false`):** Defaults to `false` for zero overhead when constructing fresh objects. Set `deepCopy = true` when copying subtrees out of an existing document so mutating the new object never aliases the source.
+- **`to` shadowing caveat:** Inside `shape { ... }`, `ShapeBuilder.to` shadows `kotlin.to` (`Pair`). Writing `listOf("a" to 1)` writes `"a": 1` onto the root object and produces `List<Unit>`. Use `Pair("a", 1)` explicitly whenever you need a `Pair` inside a `shape` block.
+
+---
+
+## 2. Atomic Path Mutation (`putAt`, `removeAt`)
+
+`putAt` validates the **entire path** before mutating any container—if any error occurs, the document stays completely untouched:
+
+```kotlin
+val doc = shape { "tags[0]" to "edge"; "tags[1]" to "tls" }
+doc.putAt("tags[-1]", "mtls")        // overwrites "tls"
+doc.putAt("meta.retries", 3)         // auto-creates missing intermediate maps
+doc.removeAt("tags[0]")              // removes "edge"; missing paths are a safe no-op
+```
+
+- **Strict container conflict checks:** Traversing through an existing non-null scalar or incompatible container (e.g., `putAt("a.b", 1)` when `a` is `5` or a `List`) throws `IllegalStateException` without modifying the document. Explicit `null` values count as absent and can be replaced by a new container.
+- **Negative-index underflow:** Negative indices below `-list.size` throw `IndexOutOfBoundsException`.
+- **List-padding cap:** Positive out-of-range indices pad with `null` up to a safety limit of `100,000` elements (`IllegalArgumentException` beyond that).
+
+---
+
+## 3. Isolated Cloning (`deepCopy`, `Json.copy`)
+
+- `JMap.deepCopy()`, `List<JMap>.deepCopy()`, and `Json.copy(any)` clone maps (`LinkedHashMap`), lists/sets/sequences (`ArrayList`), object arrays, and primitive arrays deeply.
+- **Shared siblings vs. cycles:** Reusing the same list or map in two sibling fields is allowed and produces two independent copies; ancestor self-references throw `IllegalArgumentException`.
+
+---
+
+## 4. Deep Override Merging (`mergeWith`)
+
+```kotlin
+val finalConfig = baseConfig.mergeWith(
+    override = prodOverride,
+    ignoreNulls = true, // default false
+    deepCopy = true     // default true
+)
+```
+
+- **Deep override merge (not RFC 7396):** Nested maps present in both inputs merge iteratively; lists and scalars from `override` replace base values. When `ignoreNulls = false` (default), explicit `null` entries in `override` write `null` rather than deleting keys.
+- **`ignoreNulls = true`:** Skips every `null` map entry in `override` at every map nesting depth (preserving existing base keys and stripping `null` fields from newly introduced nested maps), while leaving `null` elements inside lists untouched.
+- **`deepCopy = true` vs. `false`:** Defaults to `true` (unlike `shape`) because merging combines two existing documents and isolates the result from both. Set `deepCopy = false` to shallow-clone only the root and merged/filtered branches while sharing untouched subtrees by reference (neither input is ever mutated).
+
+---
+
+## 5. Structural Diffing (`diff`)
+
+```kotlin
+val diffs = before.diff(
+    after,
+    listMode = ListDiffMode.LCS, // default ListDiffMode.INDEX
+    matchBy = { it["id"] }       // optional identity key for objects inside lists
+)
+```
+
+- **`ListDiffMode.INDEX`:** Compares lists index-by-index (`ADDED`, `REMOVED`, `CHANGED`).
+- **`ListDiffMode.LCS`:** Uses linear-space ($O(N+M)$ memory) Myers divide-and-conquer LCS to emit minimal `REMOVED` and `INSERTED` ops at any edit distance. Passing `matchBy` aligns moved/shifted objects by business key (e.g., `id`, `sku`) so changes inside them emit fine-grained field diffs instead of whole-element replacements.
+- **Special keys & numbers:** Keys with dots, brackets, quotes, or backslashes are quoted automatically in `MapDiff.path` so `applyDiff` round-trips losslessly. Numbers compare by mathematical value (`1 == 1L == 1.0 == JsonNumber("1.00")`).
+- **Zero-reflection boundary:** Because `jsonlite` never uses reflection, non-`Map`/`List` objects (such as Kotlin `data class` values placed directly in a map) are compared as opaque leaves via `==`. Map domain classes to `JMap` at boundaries for field-level diffs—see **[Example #10](EXAMPLES.md#10-working-with-typed-domain-classes-at-the-boundaries-obj--extension-mappers)**.
+
+---
+
+## 6. Atomic In-Place Patching (`applyDiff`)
+
+```kotlin
+val patched = before.deepCopy().applyDiff(diffs)
+check(patched == after)
+```
+
+- **All-or-nothing atomicity:** Every path is parsed upfront, and all operations are staged on a full `deepCopy` (`O(document)` time and memory). If any operation fails (invalid syntax, container conflict, padding cap), an exception is thrown and the receiver map stays completely untouched.
+- **Order per depth (shallowest first):** Map removals + descending list removals → ascending list `INSERTED` ops → `ADDED` and `CHANGED` ops (writing deep-copied values).
+- **Child-reference caveat:** While the top-level receiver map keeps the same reference identity, committing replaces every nested map and list inside it with new instances. Previously saved child references (e.g., `val profile = doc["profile"]`) continue pointing to the old unpatched objects.
+
+---
+
+[README](../README.md) · [Path Syntax](PATH_SYNTAX.md) · [Numbers & Equality](NUMBERS_AND_EQUALITY.md) · **Mutation & Diff** · [Joins & Streams](JOINS_AND_STREAMS.md) · [API Reference](API_REFERENCE.md) · [Examples](EXAMPLES.md) · [Comparison](COMPARISON.md)

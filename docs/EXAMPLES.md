@@ -1,6 +1,20 @@
+[README](../README.md) · [Path Syntax](PATH_SYNTAX.md) · [Numbers & Equality](NUMBERS_AND_EQUALITY.md) · [Mutation & Diff](MUTATION_AND_DIFF.md) · [Joins & Streams](JOINS_AND_STREAMS.md) · [API Reference](API_REFERENCE.md) · **Examples** · [Comparison](COMPARISON.md)
+
 # jsonlite Examples
 
 Production-grade recipes showing how `jsonlite` pairs schemaless JSON operations with idiomatic Kotlin standard library collections (`filter`, `map`, `groupBy`, `sortedByDescending`, and `Sequence`). Every example is pure Kotlin Multiplatform (`commonMain`).
+
+### Recipes
+1. [E-Commerce Cart Sync & Financial Ledger](#1-real-time-e-commerce-cart-sync--financial-ledger-numbermodeexact--myers-lcs--matchby)
+2. [Relational JSON Analytics & Exact Revenue Rollups](#2-relational-json-analytics-fluent-joins-stdlib-grouping--exact-revenue-rollups)
+3. [Polymorphic & Root-Array Responses (`withJson`)](#3-handling-polymorphic--root-array-responses-jsonparseany--withjson)
+4. [Kubernetes Config Merging & Drift Detection](#4-multi-environment-kubernetes-config-merging--drift-detection)
+5. [Observability Telemetry Auditing & PII Redaction](#5-observability-telemetry-auditing--pii-redaction-pipeline)
+6. [Webhook Normalization & Reshaping (`shape`)](#6-webhook-normalization--reshaping-list--shapedeepcopy--true)
+7. [Snapshot Testing & Golden-File Assertions](#7-snapshot-testing--golden-file-assertions)
+8. [High-Throughput Lazy Pipelines & Zero-Copy Serialization](#8-high-throughput-lazy-pipelines-joins--zero-copy-serialization-objs--sequence)
+9. [Lazy Tree Walking & Short-Circuiting Log Triage](#9-lazy-tree-walking--short-circuiting-log-triage-walk-findallseq-objs)
+10. [Typed Domain Classes at the Boundaries (`obj` + Extension Mappers)](#10-working-with-typed-domain-classes-at-the-boundaries-obj--extension-mappers)
 
 ---
 
@@ -468,6 +482,7 @@ val firstTwoLeads = org.objs("depts").asSequence()
     .toList()
 // -> [2, 3] (employee 4 is never visited)
 ```
+
 ---
 
 ## 10. Working with Typed Domain Classes at the Boundaries (`obj` + Extension Mappers)
@@ -559,3 +574,7 @@ fun JMap.toCoordinateLenient(): Coordinate? = Coordinate(
     y = intOrString("y") ?: return null
 )
 ```
+
+---
+
+[README](../README.md) · [Path Syntax](PATH_SYNTAX.md) · [Numbers & Equality](NUMBERS_AND_EQUALITY.md) · [Mutation & Diff](MUTATION_AND_DIFF.md) · [Joins & Streams](JOINS_AND_STREAMS.md) · [API Reference](API_REFERENCE.md) · **Examples** · [Comparison](COMPARISON.md)
