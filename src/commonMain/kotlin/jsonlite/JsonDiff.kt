@@ -89,6 +89,9 @@ private sealed interface DiffFrame {
  *
  * - Keys present with `null` values are distinguished from absent keys.
  * - Numbers are compared by mathematical value (`1 == 1L == 1.0 == JsonNumber("1.00")`).
+ * - Because `jsonlite` uses zero reflection, non-`Map`/`List` objects (e.g., Kotlin `data class`
+ *   values placed directly in a map) are compared as opaque leaves via `==`; map domain objects
+ *   to [JMap] at boundaries for field-level diffs.
  * - Keys containing dots, brackets, quotes, or backslashes are quoted automatically
  *   so [applyDiff] round-trips losslessly.
  *

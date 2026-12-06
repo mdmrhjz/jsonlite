@@ -2037,4 +2037,67 @@ class JsonLiteContractTest {
             assertEquals(-exp, sgn(JsonNumber(b).compareTo(JsonNumber(a))), "$b <=> $a")
         }
     }
+
+    @Test
+    fun objAccessorExtractsNestedObjectsCleanlyOnJMapAndJsonScope() {
+        val doc = parseJsonObject(
+            """
+            {
+              "": { "secret": 42 },
+              "hosts": {
+                "192.168.1.1": { "port": 8080, "tls": { "enabled": true } }
+              },
+              "users": [
+                { "id": 1, "name": "Ada" },
+                null,
+                "not-an-object"
+              ],
+              "empty": {},
+              "arr": [1, 2],
+              "scalar": "hello",
+              "nil": null
+            }
+            """.trimIndent()
+        )
+
+        // Direct JMap.obj reads: simple, nested, quoted, indexed, empty object
+        val host = doc.obj("hosts.\"192.168.1.1\"")
+        assertEquals(8080, host?.int("port"))
+        assertEquals(true, host?.obj("tls")?.bool("enabled"))
+        assertEquals("Ada", doc.obj("users[0]")?.str("name"))
+        assertEquals(42, doc.obj("\"\"")?.int("secret"))
+        assertEquals(emptyMap<String, Any?>(), doc.obj("empty"))
+
+        // Non-maps, missing paths, wildcards, and empty path "" all return null
+        assertNull(doc.obj(""))
+        assertNull(doc.obj("missing"))
+        assertNull(doc.obj("nil"))
+        assertNull(doc.obj("scalar"))
+        assertNull(doc.obj("arr"))
+        assertNull(doc.obj("users"))
+        assertNull(doc.obj("users[1]"))
+        assertNull(doc.obj("users[2]"))
+        assertNull(doc.obj("users[*]"))
+        assertNull(doc.obj("a["))
+
+        // JsonScope (withJson + root array + null receiver)
+        val rootArr: Any? = parseJsonAny("""[{"x": 1, "y": 2}, null, 99]""")
+        val nullRoot: Any? = null
+        withJson {
+            assertEquals(1, rootArr.obj("[0]")?.int("x"))
+            assertNull(rootArr.obj(""))
+            assertNull(rootArr.obj("[1]"))
+            assertNull(rootArr.obj("[2]"))
+            assertNull(nullRoot.obj("a"))
+            assertEquals(8080, (doc as Any?).obj("hosts['192.168.1.1']")?.int("port"))
+        }
+
+        // Works seamlessly inside shape { } (which implements JsonScope)
+        val reshaped = shape {
+            "hostPort" to doc.obj("hosts['192.168.1.1']")?.int("port")
+            "firstUser" to rootArr.obj("[0]")?.int("y")
+        }
+        assertEquals(8080, reshaped.int("hostPort"))
+        assertEquals(2, reshaped.int("firstUser"))
+    }
 }

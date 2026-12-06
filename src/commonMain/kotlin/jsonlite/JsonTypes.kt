@@ -19,8 +19,12 @@ internal const val MAX_TRAVERSAL_DEPTH = 4096
 enum class NumberMode {
     /**
      * Parses integers as `Int` -> `Long` -> [JsonNumber] (no precision loss on huge integers),
-     * and decimals as `Double` (falling back to [JsonNumber] on overflow or underflow).
-     * Negative zero (`-0`) is preserved as [JsonNumber].
+     * and ordinary decimals as IEEE 754 `Double` (rounding beyond ~15–17 significant digits, and
+     * falling back to [JsonNumber] only on `Double` overflow or underflow).
+     *
+     * Negative integer zero (`-0`) is preserved as `JsonNumber("-0")`, while `-0.0` / `-0e0`
+     * parse as `Double(-0.0)`; both keep their sign on output and compare equal under [Json.equals].
+     * Use [EXACT] for currency or decimals exceeding ~15 significant digits.
      */
     STANDARD,
 
@@ -83,6 +87,10 @@ object Json {
      * Serializes any JSON-compatible value (maps, lists, sequences, arrays, primitives,
      * [JsonNumber], or `null`) into a JSON string using an iterative, cycle-safe traversal.
      *
+     * Unknown object types fall back to their [toString] representation as JSON strings.
+     * Prefer [Double] or [JsonNumber] over [Float] for consistent text across JVM, Native, and JS
+     * (`Float.toString()` varies by platform).
+     *
      * @param value Value to serialize.
      * @param pretty When `true`, formats output with newlines and indentation.
      * @param indent Indentation unit used per nesting level when [pretty] is `true`.
@@ -104,6 +112,8 @@ object Json {
      * Deep structural JSON equality that compares numbers by mathematical value
      * (`1`, `1L`, `1.0`, `JsonNumber("1.00")`) while keeping types like `1` vs `"1"` distinct.
      *
+     * Prefer [Double] or [JsonNumber] over [Float]: [Float] values widen to [Double] on JVM/Native
+     * (so binary32 `1.1f != 1.1`), whereas Kotlin/JS erases [Float] to a 64-bit JS number.
      * Runs iteratively with cycle and depth guards.
      */
     fun equals(left: Any?, right: Any?): Boolean = jsonValuesEqual(left, right)
@@ -113,6 +123,8 @@ object Json {
      * (`1`, `1L`, `1.0`, `JsonNumber("1.00")`) share identical `equals` and `hashCode`
      * across JVM, Native, and JS, while strings (`"1"`) remain distinct.
      *
+     * Prefer [Double] or [JsonNumber] over [Float] for cross-platform numeric key parity
+     * (binary32 [Float] widens to [Double] on JVM/Native but erases to 64-bit JS number on JS).
      * Useful when grouping or deduplicating untyped mixed-numeric values with standard Kotlin
      * `groupBy { Json.key(it["id"]) }` or `distinctBy { Json.key(it["id"]) }`.
      */

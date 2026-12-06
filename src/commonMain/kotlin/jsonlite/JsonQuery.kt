@@ -39,7 +39,12 @@ fun JMap.long(path: String): Long? = evalLong(evalPick(this, path))
 /** Returns the finite [Double] at [path], or `null` if missing, non-numeric, or non-finite. */
 fun JMap.dbl(path: String): Double? = evalDbl(evalPick(this, path))
 
-/** Returns a lossless [JsonNumber] at [path], or `null` if missing or not a finite number. */
+/**
+ * Returns a lossless [JsonNumber] at [path], or `null` if missing or not a finite number.
+ *
+ * Prefer [Double] or [JsonNumber] over [Float] in hand-built maps: [Float] formats via
+ * `Float.toString()` (which varies by platform and can differ from `Float.toDouble()` in [Json.equals]).
+ */
 fun JMap.num(path: String): JsonNumber? = evalNum(evalPick(this, path))
 
 /** Returns the [Boolean] at [path], or `null` if missing or not a boolean. */
@@ -47,6 +52,12 @@ fun JMap.bool(path: String): Boolean? = evalPick(this, path) as? Boolean
 
 /** Returns the JSON array at [path] as a [List], or `null` if missing, `null`, or not a list. */
 fun JMap.list(path: String): List<Any?>? = evalPick(this, path) as? List<*>
+
+/**
+ * Returns the JSON object at [path] as a [JMap], or `null` if [path] is empty, missing, `null`,
+ * or not an object map (eliminating unchecked `pick(...) as? JMap` casts).
+ */
+fun JMap.obj(path: String): JMap? = evalObj(this, path)
 
 /**
  * Returns a lightweight read-only [List] view of all JSON object maps in the list at [path],
@@ -444,6 +455,13 @@ internal fun evalNum(value: Any?): JsonNumber? = when (value) {
         }
     }
     else -> null
+}
+
+/** Resolves [path] against [root] as a [JMap], or returns `null` if missing or not a map. */
+@Suppress("UNCHECKED_CAST")
+internal fun evalObj(root: Any?, path: String): JMap? {
+    val value = evalPick(root, path)
+    return if (value is Map<*, *>) value as JMap else null
 }
 
 /**

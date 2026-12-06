@@ -10,6 +10,10 @@ package jsonlite
  * to preserve lossless JSON round-tripping, whereas [compareTo] and [numericallyEquals] compare
  * exact numeric value (`JsonNumber("1.0").compareTo(JsonNumber("1.00")) == 0`).
  *
+ * Exact addition/subtraction ([plus], [minus], `sumExact`) preserve decimal scale (trailing zeros,
+ * e.g., `"19.95" + "0.05" == "20.00"`), so compare computed totals with [numericallyEquals] or
+ * [Json.equals] rather than `==`, and note the 100,000-digit expansion safety limit.
+ *
  * @property raw Valid RFC 8259 JSON number text (e.g., `"19.95"` or `"999999999999999999999999999999"`).
  * @throws IllegalArgumentException if [raw] is not a valid RFC 8259 JSON number.
  */
@@ -53,16 +57,19 @@ data class JsonNumber(val raw: String) : Comparable<JsonNumber> {
     operator fun unaryMinus(): JsonNumber = JsonNumber(negateDecimalString(this.raw))
 
     /**
-     * Lossless exact addition of two JSON numbers without floating-point drift.
+     * Lossless exact addition of two JSON numbers without floating-point drift, preserving
+     * decimal scale (e.g., `"19.95" + "0.05"` yields `JsonNumber("20.00")`). Compare results by
+     * value using [numericallyEquals] or [Json.equals].
      *
-     * @throws IllegalArgumentException if expanding an extreme exponent would exceed the safety limit.
+     * @throws IllegalArgumentException if expanding an extreme exponent would exceed the 100,000-digit safety limit.
      */
     operator fun plus(other: JsonNumber): JsonNumber = JsonNumber(addDecimalStrings(this.raw, other.raw))
 
     /**
-     * Lossless exact subtraction of two JSON numbers without floating-point drift.
+     * Lossless exact subtraction of two JSON numbers without floating-point drift, preserving
+     * decimal scale. Compare results by value using [numericallyEquals] or [Json.equals].
      *
-     * @throws IllegalArgumentException if expanding an extreme exponent would exceed the safety limit.
+     * @throws IllegalArgumentException if expanding an extreme exponent would exceed the 100,000-digit safety limit.
      */
     operator fun minus(other: JsonNumber): JsonNumber = this + (-other)
 
@@ -911,21 +918,44 @@ private fun addSignedIntStrings(aRaw: String, bRaw: String): String {
 // Exact Decimal Summation Helpers (Strictly on JsonNumber & JMap collections)
 // -----------------------------------------------------------------------------
 
-/** Losslessly sums all [JsonNumber] elements in this collection without floating-point drift. */
+/**
+ * Losslessly sums all [JsonNumber] elements in this collection without floating-point drift.
+ *
+ * Results preserve decimal scale (e.g., `"20.00"`); compare by value with
+ * [JsonNumber.numericallyEquals] or [Json.equals].
+ *
+ * @throws IllegalArgumentException if any element's expanded digits exceed the 100,000-digit safety limit.
+ */
 fun Iterable<JsonNumber>.sum(): JsonNumber {
     var total = JsonNumber.ZERO
     for (n in this) total += n
     return total
 }
 
-/** Losslessly sums all [JsonNumber] elements in this sequence without floating-point drift. */
+/**
+ * Losslessly sums all [JsonNumber] elements in this sequence without floating-point drift.
+ *
+ * Results preserve decimal scale (e.g., `"20.00"`); compare by value with
+ * [JsonNumber.numericallyEquals] or [Json.equals].
+ *
+ * @throws IllegalArgumentException if any element's expanded digits exceed the 100,000-digit safety limit.
+ */
 fun Sequence<JsonNumber>.sum(): JsonNumber {
     var total = JsonNumber.ZERO
     for (n in this) total += n
     return total
 }
 
-/** Losslessly sums finite numeric values at [path] across all JSON objects in this collection. */
+/**
+ * Losslessly sums finite numeric values at [path] across all JSON objects in this collection
+ * (missing, `null`, and non-finite entries are skipped).
+ *
+ * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
+ * [JsonNumber.numericallyEquals] or [Json.equals].
+ *
+ * @throws IllegalArgumentException if any single value's expanded digits exceed the 100,000-digit safety limit
+ * (aborting the sum).
+ */
 fun Iterable<JMap>.sumExact(path: String): JsonNumber {
     if (isSimpleKey(path)) {
         var total = JsonNumber.ZERO
@@ -944,7 +974,16 @@ fun Iterable<JMap>.sumExact(path: String): JsonNumber {
     return total
 }
 
-/** Losslessly sums finite numeric values at [path] across all JSON objects in this sequence. */
+/**
+ * Losslessly sums finite numeric values at [path] across all JSON objects in this sequence
+ * (missing, `null`, and non-finite entries are skipped).
+ *
+ * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
+ * [JsonNumber.numericallyEquals] or [Json.equals].
+ *
+ * @throws IllegalArgumentException if any single value's expanded digits exceed the 100,000-digit safety limit
+ * (aborting the sum).
+ */
 fun Sequence<JMap>.sumExact(path: String): JsonNumber {
     if (isSimpleKey(path)) {
         var total = JsonNumber.ZERO
@@ -963,7 +1002,14 @@ fun Sequence<JMap>.sumExact(path: String): JsonNumber {
     return total
 }
 
-/** Losslessly sums [JsonNumber] values extracted by [selector] across this collection (nulls count as `0`). */
+/**
+ * Losslessly sums [JsonNumber] values extracted by [selector] across this collection (nulls count as `0`).
+ *
+ * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
+ * [JsonNumber.numericallyEquals] or [Json.equals].
+ *
+ * @throws IllegalArgumentException if any extracted value's expanded digits exceed the 100,000-digit safety limit.
+ */
 fun Iterable<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNumber {
     var total = JsonNumber.ZERO
     for (row in this) {
@@ -973,7 +1019,14 @@ fun Iterable<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNu
     return total
 }
 
-/** Losslessly sums [JsonNumber] values extracted by [selector] across this sequence (nulls count as `0`). */
+/**
+ * Losslessly sums [JsonNumber] values extracted by [selector] across this sequence (nulls count as `0`).
+ *
+ * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
+ * [JsonNumber.numericallyEquals] or [Json.equals].
+ *
+ * @throws IllegalArgumentException if any extracted value's expanded digits exceed the 100,000-digit safety limit.
+ */
 fun Sequence<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNumber {
     var total = JsonNumber.ZERO
     for (row in this) {

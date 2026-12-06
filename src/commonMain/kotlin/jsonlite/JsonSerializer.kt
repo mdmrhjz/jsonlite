@@ -8,6 +8,9 @@ package jsonlite
 /**
  * Serializes this JSON object into a JSON string using an iterative, cycle-safe traversal.
  *
+ * Unknown object types fall back to their [toString] representation as JSON strings.
+ * Prefer [Double] or [JsonNumber] over [Float] for identical text across JVM, Native, and JS.
+ *
  * @param pretty When `true`, formats output with newlines and indentation.
  * @param indent Indentation unit used per nesting level when [pretty] is `true`.
  * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,

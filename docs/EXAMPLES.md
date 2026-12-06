@@ -468,3 +468,94 @@ val firstTwoLeads = org.objs("depts").asSequence()
     .toList()
 // -> [2, 3] (employee 4 is never visited)
 ```
+---
+
+## 10. Working with Typed Domain Classes at the Boundaries (`obj` + Extension Mappers)
+
+**Scenario:** A multiplayer world server (or spatial warehouse grid) uses typed Kotlin classes (`Coordinate`, `Tile`) in memory for fast `Map<Coordinate, Tile>` lookups, while syncing patches, layering overrides, and auditing field-level state changes over JSON.
+
+Because `jsonlite` uses zero reflection, placing a `data class` directly inside a `JMap` treats it as an opaque leaf (`diff` reports whole-object replacement and `Json.stringify` falls back to `toString()`). The idiomatic pattern is to keep intermediate documents as plain `JMap`s and write tiny Kotlin extension mappers at the boundaries—giving you full control over laziness, validation, and messy inputs with zero framework boilerplate.
+
+```kotlin
+data class Coordinate(val x: Int, val y: Int)
+data class Tile(val id: String, val coord: Coordinate, val biome: String, val level: Int)
+
+// 1. Write boundary mappers once as plain Kotlin extensions (zero reflection, zero magic)
+fun Coordinate.toJson(): JMMap = shape {
+    "x" to x
+    "y" to y
+}
+
+fun JMap.toCoordinate(): Coordinate? = Coordinate(
+    x = int("x") ?: return null,
+    y = int("y") ?: return null
+)
+
+fun Tile.toJson(): JMMap = shape {
+    "id" to id
+    "coord" to coord.toJson()
+    "biome" to biome
+    "level" to level
+}
+
+fun JMap.toTile(): Tile? = Tile(
+    id = str("id") ?: return null,
+    coord = obj("coord")?.toCoordinate() ?: return null, // obj() avoids unchecked `pick(...) as? JMap`
+    biome = str("biome") ?: return null,
+    level = int("level") ?: return null
+)
+
+// 2. Enter jsonlite as pure JMaps to unlock field-level Myers LCS diff, atomic patch & mergeWith
+val oldWorld = shape {
+    "zone" to "alpha"
+    "tiles" to listOf(
+        Tile("t1", Coordinate(1, 2), "forest", level = 1),
+        Tile("t2", Coordinate(3, 4), "desert", level = 2)
+    ).map { it.toJson() }
+}
+
+val newWorld = shape {
+    "zone" to "alpha"
+    "tiles" to listOf(
+        Tile("t1", Coordinate(1, 5), "forest", level = 3), // nested coord.y & level changed
+        Tile("t2", Coordinate(3, 4), "desert", level = 2),
+        Tile("t3", Coordinate(9, 0), "tundra", level = 1)  // new tile added
+    ).map { it.toJson() }
+}
+
+val diffs = oldWorld.diff(newWorld, listMode = ListDiffMode.LCS, matchBy = { it["id"] })
+// -> [INSERTED] tiles[2]: null -> {id=t3, coord={x=9, y=0}, biome=tundra, level=1}
+// -> [CHANGED]  tiles[0].coord.y: 2 -> 5
+// -> [CHANGED]  tiles[0].level: 1 -> 3
+
+val syncedJson = oldWorld.deepCopy().applyDiff(diffs).toJsonString()
+val received = Json.parseObject(syncedJson)
+
+// 3. Map back to typed objects—and typed-key Map<Coordinate, Tile>—at the boundary
+val movedCoord: Coordinate? = received.obj("tiles[0].coord")?.toCoordinate()
+// -> Coordinate(x=1, y=5)
+
+// Lazy decode skipping malformed entries, then index by Coordinate key
+val worldByCoord: Map<Coordinate, Tile> = received.objs("tiles")
+    .asSequence()
+    .mapNotNull { it.toTile() }
+    .associateBy { it.coord }
+
+val forest: Tile? = worldByCoord[Coordinate(1, 5)]
+// -> Tile(id="t1", coord=Coordinate(x=1, y=5), biome="forest", level=3)
+
+// Or fail fast when strict schema validation is required:
+val strictTiles: List<Tile> = received.objs("tiles").map { node ->
+    node.toTile() ?: error("Malformed tile: ${node.toJsonString()}")
+}
+
+// 4. Optional local helper when an upstream sends messy stringified integers (e.g., "x": "1")
+//    while keeping jsonlite's core `int()` strict and fast
+private fun JMap.intOrString(path: String): Int? =
+    int(path) ?: str(path)?.trim()?.toIntOrNull()
+
+fun JMap.toCoordinateLenient(): Coordinate? = Coordinate(
+    x = intOrString("x") ?: return null,
+    y = intOrString("y") ?: return null
+)
+```

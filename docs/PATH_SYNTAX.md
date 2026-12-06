@@ -1,6 +1,6 @@
 # Path Syntax Guide
 
-> **Key Rule:** `objs("")` is the **ONLY** method where `""` means **"this root list"** (when called on a `List`). Every other read method (`pick("")`, `list("")`, `str("")`, `int("")`, `long("")`, `dbl("")`, `num("")`, `bool("")`) always returns `null` for `""`. To read a JSON property whose key is literally `""`, quote it (`"\"\""` or `"''"`).
+> **Key Rule:** `objs("")` is the **ONLY** method where `""` means **"this root list"** (when called on a `List`). Every other read method (`pick("")`, `obj("")`, `list("")`, `str("")`, `int("")`, `long("")`, `dbl("")`, `num("")`, `bool("")`) always returns `null` for `""`. To read a JSON property whose key is literally `""`, quote it (`"\"\""` or `"''"`).
 
 ### Empty (`""`) vs. Quoted-Empty (`"\"\""` / `"''"`) Matrix
 
@@ -26,7 +26,7 @@ Given these two root inputs:
 |:----------------------------------------------------------------------------|:----------------------------------------------------------------|:---------------------------------------------------------------|
 | **`pick("")`**                                                              | `null`                                                          | `null`                                                         |
 | **`list("")`**                                                              | `null`                                                          | `null`                                                         |
-| **`str("")` / `int("")` / `long("")` / `dbl("")` / `num("")` / `bool("")`** | `null`                                                          | `null`                                                         |
+| **`obj("")` / `str("")` / `int("")` / `long("")` / `dbl("")` / `num("")` / `bool("")`** | `null`                                              | `null`                                                         |
 | **`objs("")`**                                                              | `[]` *(not a root `List`)*                                      | `[{"id": 1}]` *(filters root `List` for `JMap`s; skips `"x"`)* |
 | **`pick("\"\"")` / `pick("''")`**                                           | `["a", {"id": 2}]` *(reads literal `""` key)*                   | `null` *(a `List` has no map keys)*                            |
 | **`list("\"\"")`**                                                          | `["a", {"id": 2}]`                                              | `null`                                                         |
@@ -73,6 +73,7 @@ doc.int("items[-1].id")       // -> 2                  (negative index = from en
 doc.pick("items[0..1].id")    // -> [1, 2]             (inclusive slice)
 doc.pick("items[0,1].id")     // -> [1, 2]             (multi-index; preserves in-bounds nulls like [*] and [a..b])
 doc.pick("items[*].id")       // -> [1, 2]             (wildcard projection)
+doc.obj("items[0]")           // -> {id=1, tags=[...]} (typed JMap? object accessor)
 doc.list("items[0].tags")     // -> ["a", "b"]         (typed List<Any?> accessor)
 doc.pick("items[*].tags[*]")  // -> [["a", "b"], ["c"]] (nested lists are preserved, not flattened)
 
@@ -107,6 +108,7 @@ withJson {
     rootList.objs("").asSequence() // -> Sequence of both maps        (zero-copy lazy iteration)
 
     // 2. Array Indexing, Slices & Wildcards
+    rootList.obj("[0]")            // -> {id=10, name="Ada"}        (typed JMap? at index 0)
     rootList.pick("[0]")           // -> {id=10, name="Ada"}        (single item at index 0)
     rootList.str("[0].name")       // -> "Ada"
     rootList.str("[-1].name")      // -> "Grace"
