@@ -2,39 +2,50 @@
 
 # Lazy Streams, Hash Joins & Tree Walking
 
-`jsonlite` deliberately avoids wrapping Kotlin's standard library (`filter`, `map`, `groupBy`, `sortedBy`, `take`, `firstOrNull`). Instead, it provides zero-copy entry points that plug straight into Kotlin's native `Sequence` pipelines.
+`jsonlite` deliberately avoids wrapping Kotlin's standard library (`filter`, `map`, `groupBy`, `sortedBy`, `take`, `firstOrNull`). Instead, it provides live read-only views that plug straight into Kotlin's native `Sequence` pipelines.
 
 ---
 
-## 1. Zero-Copy Object Views (`objs` + `.asSequence()`)
+## 1. Live Object & Dictionary Views (`objs`, `*Map` + `.asSequence()`)
 
 ```kotlin
+// Array of objects -> lazy Sequence pipeline
 val activeNames = doc.objs("users").asSequence()
     .filter { it.bool("active") == true }
     .mapNotNull { it.str("name") }
     .take(10)
     .toList()
+
+// Keyed dictionaries -> lazy Map.asSequence() + O(1) sibling lookups
+val quotas = doc.objMap("quotas")
+val envVars = doc.objMap("services").asSequence()
+    .flatMap { (name, svc) ->
+        val maxRps = quotas[name]?.int("maxRps")
+        svc.strMap("env").asSequence().map { (k, v) -> "$name($maxRps): $k=$v" }
+    }
+    .take(5)
+    .toList()
 ```
 
-- **Backed directly by the underlying `List`:** `objs(path)` returns a lightweight `FilteredObjList` view that skips non-map elements without copying the array.
-- **Zero-allocation streaming:** Sequential iteration (`for`, `.asSequence()`) streams straight over the source list without building an index array. Indexed access (`size`, `get(i)`) computes an index table lazily once (and allocates nothing if every element is already a map).
-- **Live view contract:** Safe to initialize concurrently; do not mutate the underlying list while iterating or indexing the returned view.
+- **Backed directly by the source container:** Both `objs(path)` (`FilteredObjList`) and `*Map(path)` (`FilteredValueMap`) read straight from the underlying `List` or `Map` without copying.
+- **Lazy indexing & $O(1)$ lookups:** Sequential iteration streams directly over the backing container; `*Map` `get`/`containsKey` run in $O(1)$, `isEmpty()` short-circuits on the first match, and `size` is computed lazily once only if requested.
+- **Live view contract:** Safe to initialize concurrently; do not mutate the underlying list or map while iterating, indexing, or sizing the returned view.
 
 ---
 
 ## 2. Fluent Hash Joins (`innerJoin`, `leftJoin`)
 
-Joins are available on both **`Sequence<JMap>`** (lazy, zero-copy) and **`Iterable<JMap>`** (eager, isolated).
+Joins are available on both **`Sequence<JMap>`** (lazy) and **`Iterable<JMap>`** (eager, isolated).
 
-| Mode                               | Receiver         | Return Type      | Memory & Isolation                                                                             |
-|:-----------------------------------|:-----------------|:-----------------|:-----------------------------------------------------------------------------------------------|
-| **Lazy zero-copy** *(recommended)* | `Sequence<JMap>` | `Sequence<JMap>` | Wraps each match in an $O(1)$ read-only `JoinedRowView` overlay; builds right index on demand. |
-| **Eager isolated**                 | `Iterable<JMap>` | `List<JMMap>`    | Deep-copies every output row so mutating results never aliases source documents.               |
+| Mode                         | Receiver         | Return Type      | Memory & Isolation                                                                     |
+|:-----------------------------|:-----------------|:-----------------|:---------------------------------------------------------------------------------------|
+| **Lazy** *(recommended)*     | `Sequence<JMap>` | `Sequence<JMap>` | Wraps each match in an $O(1)$ read-only `JoinedRowView` overlay; indexes right lazily. |
+| **Eager isolated**           | `Iterable<JMap>` | `List<JMMap>`    | Deep-copies every output row so mutating results never aliases source documents.       |
 
 ### Path Shorthands vs. `JsonScope` Lambdas
 
 ```kotlin
-// 1. Lazy zero-copy pipeline (short-circuits after 3 matches and streams straight to JSON)
+// 1. Lazy pipeline (short-circuits after 3 matches and streams straight to JSON)
 val top3Json = db.objs("orders").asSequence()
     .filter { it.str("status") == "paid" }
     .innerJoin(
@@ -65,7 +76,7 @@ val matched = leftRows.asSequence().innerJoin(
 
 - **SQL `NULL != NULL`:** Rows with a `null` join key never match (dropped in `innerJoin`, emitted with `asKey -> null` in `leftJoin`).
 - **Numeric value matching:** Keys compare via `Json.key(...)`, so `1`, `1L`, `1.0`, and `JsonNumber("1.00")` join seamlessly.
-- **1-to-many fan-out:** Multiple matches on the right expand into one emitted row per match (1-to-1 keys store the right `JMap` directly in the hash index without allocating a bucket `ArrayList`).
+- **1-to-many fan-out:** Multiple matches on the right expand into one emitted row per match (1-to-1 keys store the right `JMap` directly in the index without allocating a bucket `ArrayList`).
 - **Alias safety:** Empty `asKey` or an `asKey` colliding with an existing key in any left row throws `IllegalArgumentException`.
 
 ---
@@ -73,7 +84,7 @@ val matched = leftRows.asSequence().innerJoin(
 ## 3. Lazy Tree Walking & Recursive Search (`walk`, `findAllSeq`, `findAll`)
 
 ```kotlin
-// Find the first error node and format its path on demand (zero path strings built for skipped nodes)
+// Find the first error node and format its path on demand (no path strings built for skipped nodes)
 val firstError = dump.walk().firstOrNull { it.key == "level" && it.value == "error" }
 println(firstError?.path) // e.g., services."auth.v2".logs[1].level
 
@@ -85,13 +96,13 @@ val allPorts = dump.findAll("port")
 ```
 
 - **Live iteration:** `walk()` and `findAllSeq()` traverse containers live without snapshotting. Materialize via `.toList()` (or use `findAll`) before mutating the document.
-- **Safe at any depth:** Both are 100% iterative with cycle detection and the shared `4096` depth limit.
+- **Safe at any depth:** Both are iterative with cycle detection and the shared `4096` depth limit.
 
 ---
 
 ## 4. Streaming `Sequence<JMap>.toJsonString()`
 
-Calling `.toJsonString()` on a `Sequence<JMap>` (including directly after `objs(...).asSequence().innerJoin(...).filter(...).take(n)`) streams elements straight into the output `StringBuilder` without allocating an intermediate `List` or deep-copying rows.
+Calling `.toJsonString()` on a `Sequence<JMap>` (including directly after `objs(...).asSequence().innerJoin(...).filter(...).take(n)`) writes elements straight into the output `StringBuilder` without allocating an intermediate `List` or deep-copying rows.
 
 ---
 

@@ -2100,4 +2100,221 @@ class JsonLiteContractTest {
         assertEquals(8080, reshaped.int("hostPort"))
         assertEquals(2, reshaped.int("firstUser"))
     }
+
+    @Test
+    fun typedMapViewsNavigateDictionaryTreesWithZeroCastingAndO1Lookups() {
+        val doc = parseJsonObject(
+            """
+            {
+              "services": {
+                "auth": {
+                  "region": "us-east-1",
+                  "env": {
+                    "LOG_LEVEL": "INFO",
+                    "ISSUER": "https://auth.example.com",
+                    "badNull": null,
+                    "badNum": 99
+                  }
+                },
+                "billing": {
+                  "region": "eu-west-1",
+                  "env": {
+                    "LOG_LEVEL": "WARN"
+                  }
+                },
+                "meta": "skip-non-object",
+                "nil": null
+              },
+              "quotas": {
+                "auth": { "maxRps": 1200 },
+                "billing": { "maxRps": 400 }
+              },
+              "": {
+                "inner": { "ok": true }
+              }
+            }
+            """.trimIndent()
+        )
+
+        // Nested dictionary traversal (no `as? JMap` or `as? String` casts)
+        val collected = ArrayList<String>()
+        val quotas = doc.objMap("quotas")
+        for ((serviceId, service) in doc.objMap("services")) {
+            val maxRps = quotas[serviceId]?.int("maxRps")
+            for ((envKey, envVal) in service.strMap("env")) {
+                collected += "$serviceId:$envKey($maxRps)=$envVal"
+            }
+        }
+        assertEquals(
+            listOf(
+                "auth:LOG_LEVEL(1200)=INFO",
+                "auth:ISSUER(1200)=https://auth.example.com",
+                "billing:LOG_LEVEL(400)=WARN"
+            ),
+            collected
+        )
+
+        // O(1) lookup, containsKey, size, isEmpty, keys, values, entries.contains, equals, hashCode
+        val services = doc.objMap("services")
+        assertFalse(services.isEmpty())
+        assertEquals(2, services.size)
+        assertTrue(services.containsKey("auth"))
+        assertFalse(services.containsKey("meta"))
+        assertFalse(services.containsKey("nil"))
+        assertFalse(services.containsKey("missing"))
+        assertNull(services["meta"])
+        assertEquals(setOf("auth", "billing"), services.keys)
+
+        val authEnv = services["auth"]!!.strMap("env")
+        val expectedAuthEnv = mapOf("LOG_LEVEL" to "INFO", "ISSUER" to "https://auth.example.com")
+        assertEquals(expectedAuthEnv, authEnv)
+        assertEquals(authEnv, expectedAuthEnv)
+        assertEquals(expectedAuthEnv.hashCode(), authEnv.hashCode())
+        assertTrue(authEnv.entries.contains(expectedAuthEnv.entries.first()))
+        assertFalse(authEnv.entries.contains(mapOf("LOG_LEVEL" to "wrong").entries.first()))
+
+        // Root map default path "" vs quoted empty key "\"\"" / "''"
+        val rootObjs = doc.objMap()
+        assertEquals(setOf("services", "quotas", ""), rootObjs.keys)
+        assertEquals(rootObjs, doc.objMap(""))
+        assertEquals(setOf("inner"), doc.objMap("\"\"").keys)
+        assertEquals(setOf("inner"), doc.objMap("''").keys)
+        assertEquals(true, doc.objMap("\"\"")["inner"]?.bool("ok"))
+
+        // Lazy short-circuiting via Map.asSequence()
+        var visited = 0
+        val firstTwo = doc.objMap("services").asSequence()
+            .flatMap { (sid, s) ->
+                s.strMap("env").asSequence().map { (k, v) ->
+                    visited++
+                    "$sid:$k=$v"
+                }
+            }
+            .take(2)
+            .toList()
+        assertEquals(listOf("auth:LOG_LEVEL=INFO", "auth:ISSUER=https://auth.example.com"), firstTwo)
+        assertEquals(2, visited)
+
+        // Strict all-fields validation idiom using raw obj() + typed *Map()
+        val rawAuthEnv = doc.obj("services.auth.env")!!
+        val typedAuthEnv = rawAuthEnv.strMap()
+        assertTrue(typedAuthEnv.size != rawAuthEnv.size)
+        assertEquals("badNull", rawAuthEnv.keys.first { it !in typedAuthEnv })
+
+        val rawBillingEnv = doc.obj("services.billing.env")!!
+        assertEquals(rawBillingEnv.size, rawBillingEnv.strMap().size)
+    }
+
+    @Test
+    fun allEightTypedMapViewsRespectStrictConversionsAndJsonScope() {
+        val doc: JMap = linkedMapOf(
+            "ints" to linkedMapOf<Any?, Any?>(
+                "a" to 1,
+                "b" to 2L,
+                "c" to 3.0,
+                "d" to JsonNumber("4.00"),
+                "e" to JsonNumber("1e2"),
+                "negZero" to JsonNumber("-0"),
+                "frac" to 1.5,
+                "oob" to 2147483648L,
+                "str" to "5",
+                "nil" to null,
+                123 to 99,      // non-String key must be ignored
+                null to 88      // null key must be ignored
+            ),
+            "longs" to linkedMapOf<String, Any?>(
+                "max" to Long.MAX_VALUE,
+                "min" to JsonNumber("-9223372036854775808"),
+                "tooBig" to JsonNumber("9223372036854775808"),
+                "frac" to 2.5,
+                "ok" to 42
+            ),
+            "dbls" to linkedMapOf<String, Any?>(
+                "a" to 1.5,
+                "b" to JsonNumber("2.25"),
+                "c" to 3,
+                "nan" to Double.NaN,
+                "inf" to Double.POSITIVE_INFINITY,
+                "bad" to "1.5"
+            ),
+            "nums" to linkedMapOf<String, Any?>(
+                "p1" to JsonNumber("19.95"),
+                "p2" to JsonNumber("0.05"),
+                "int" to 10,
+                "nan" to Double.NaN,
+                "bad" to "10"
+            ),
+            "bools" to linkedMapOf<String, Any?>(
+                "on" to true,
+                "off" to false,
+                "str" to "true",
+                "num" to 1,
+                "nil" to null
+            ),
+            "lists" to linkedMapOf<String, Any?>(
+                "tags" to listOf("a", "b"),
+                "empty" to emptyList<Any?>(),
+                "notList" to mapOf("x" to 1),
+                "nil" to null
+            ),
+            "onlyBad" to linkedMapOf<String, Any?>(
+                "a" to null,
+                "b" to "nope"
+            ),
+            "arr" to listOf(1, 2, 3)
+        )
+
+        assertEquals(
+            mapOf("a" to 1, "b" to 2, "c" to 3, "d" to 4, "e" to 100, "negZero" to 0),
+            doc.intMap("ints")
+        )
+        assertEquals(
+            mapOf("max" to Long.MAX_VALUE, "min" to Long.MIN_VALUE, "ok" to 42L),
+            doc.longMap("longs")
+        )
+        assertEquals(
+            mapOf("a" to 1.5, "b" to 2.25, "c" to 3.0),
+            doc.dblMap("dbls")
+        )
+        val nums = doc.numMap("nums")
+        assertEquals(setOf("p1", "p2", "int"), nums.keys)
+        assertTrue(nums.values.sum().numericallyEquals(JsonNumber("30")))
+        assertEquals(mapOf("on" to true, "off" to false), doc.boolMap("bools"))
+        assertEquals(mapOf("tags" to listOf<Any?>("a", "b"), "empty" to emptyList<Any?>()), doc.listMap("lists"))
+
+        // Empty / non-matching / non-map / missing paths
+        val emptyInt = doc.intMap("onlyBad")
+        assertTrue(emptyInt.isEmpty())
+        assertTrue(emptyInt.entries.isEmpty())
+        assertEquals(0, emptyInt.size)
+        assertEquals(emptyMap<String, Int>(), emptyInt)
+        assertEquals(0, emptyInt.hashCode())
+        assertEquals(emptyMap<String, Int>(), doc.intMap("arr"))
+        assertEquals(emptyMap<String, Int>(), doc.intMap("missing"))
+        assertEquals(emptyMap<String, Int>(), doc.intMap("a["))
+
+        // Composition with JMap extensions (Map<String, V> is a JMap)
+        assertEquals("""{"on":true,"off":false}""", doc.boolMap("bools").toJsonString())
+        assertEquals(mapOf<String, Any?>("on" to true, "off" to false), doc.boolMap("bools").deepCopy())
+        assertTrue(doc.boolMap("bools").diff(mapOf("on" to true, "off" to false)).isEmpty())
+
+        // JsonScope (withJson + root array + null receiver + shape)
+        val rootArr: Any? = parseJsonAny("""[{"a": 1, "b": "x"}, {"k": "v"}]""")
+        val nullRoot: Any? = null
+        withJson {
+            assertEquals(mapOf("a" to 1), rootArr.intMap("[0]"))
+            assertEquals(mapOf("b" to "x"), rootArr.strMap("[0]"))
+            assertEquals(mapOf("k" to "v"), rootArr.strMap("[1]"))
+            assertEquals(emptyMap<String, Int>(), rootArr.intMap())
+            assertEquals(emptyMap<String, String>(), nullRoot.strMap())
+            assertEquals(emptyMap<String, JMap>(), nullRoot.objMap("a"))
+        }
+
+        val reshaped = shape {
+            "firstCount" to rootArr.intMap("[0]")["a"]
+            "flagKeys" to doc.boolMap("bools").keys.toList()
+        }
+        assertEquals(1, reshaped.int("firstCount"))
+        assertEquals(listOf("on", "off"), reshaped.list("flagKeys"))
+    }
 }

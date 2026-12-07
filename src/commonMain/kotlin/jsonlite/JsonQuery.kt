@@ -70,6 +70,61 @@ fun JMap.obj(path: String): JMap? = evalObj(this, path)
  */
 fun JMap.objs(path: String): List<JMap> = evalObjs(this, path)
 
+/**
+ * Returns a zero-copy read-only [Map] view of all [String] entries in the JSON object at [path],
+ * skipping `null` and non-string values. Defaults to `""` (this root map); quote `"\"\""` to read a literal `""` key.
+ * Do not mutate the underlying map while iterating or sizing the returned view.
+ */
+fun JMap.strMap(path: String = ""): Map<String, String> = evalStrMap(this, path)
+
+/**
+ * Returns a zero-copy read-only [Map] view of all exact [Int] entries in the JSON object at [path]
+ * (never wraps or saturates), skipping `null`, fractional, non-numeric, and out-of-range values.
+ * Defaults to `""` (this root map).
+ */
+fun JMap.intMap(path: String = ""): Map<String, Int> = evalIntMap(this, path)
+
+/**
+ * Returns a zero-copy read-only [Map] view of all exact [Long] entries in the JSON object at [path]
+ * (never wraps or saturates), skipping `null`, fractional, non-numeric, and out-of-range values.
+ * Defaults to `""` (this root map).
+ */
+fun JMap.longMap(path: String = ""): Map<String, Long> = evalLongMap(this, path)
+
+/**
+ * Returns a zero-copy read-only [Map] view of all finite [Double] entries in the JSON object at [path],
+ * skipping `null`, non-numeric, and non-finite values. Defaults to `""` (this root map).
+ */
+fun JMap.dblMap(path: String = ""): Map<String, Double> = evalDblMap(this, path)
+
+/**
+ * Returns a zero-copy read-only [Map] view of all lossless [JsonNumber] entries in the JSON object at [path],
+ * skipping `null`, non-numeric, and non-finite values. Defaults to `""` (this root map).
+ */
+fun JMap.numMap(path: String = ""): Map<String, JsonNumber> = evalNumMap(this, path)
+
+/**
+ * Returns a zero-copy read-only [Map] view of all [Boolean] entries in the JSON object at [path],
+ * skipping `null` and non-boolean values. Defaults to `""` (this root map).
+ */
+fun JMap.boolMap(path: String = ""): Map<String, Boolean> = evalBoolMap(this, path)
+
+/**
+ * Returns a zero-copy read-only [Map] view of all JSON array ([List]) entries in the JSON object at [path],
+ * skipping `null` and non-list values. Defaults to `""` (this root map).
+ */
+fun JMap.listMap(path: String = ""): Map<String, List<Any?>> = evalListMap(this, path)
+
+/**
+ * Returns a zero-copy read-only [Map] view of all nested JSON object ([JMap]) entries in the JSON object
+ * at [path], skipping `null` and non-map values. Defaults to `""` (this root map); quote `"\"\""` to read
+ * a literal `""` key.
+ *
+ * Ideal for dictionary-shaped JSON trees (e.g., `for ((id, item) in doc.objMap("items"))`) with O(1)
+ * key lookups and zero copying. Do not mutate the underlying map while iterating or sizing the returned view.
+ */
+fun JMap.objMap(path: String = ""): Map<String, JMap> = evalObjMap(this, path)
+
 // -----------------------------------------------------------------------------
 // Internal evaluation engines (shared with JsonScope & JsonJoin)
 // -----------------------------------------------------------------------------
@@ -564,4 +619,140 @@ private class FilteredObjList(private val raw: List<*>) : AbstractList<JMap>() {
             done()
         }
     }
+}
+
+// -----------------------------------------------------------------------------
+// Zero-copy typed dictionary views (*Map)
+// -----------------------------------------------------------------------------
+
+private val AS_STRING: (Any?) -> String? = { it as? String }
+private val AS_INT: (Any?) -> Int? = ::evalInt
+private val AS_LONG: (Any?) -> Long? = ::evalLong
+private val AS_DBL: (Any?) -> Double? = ::evalDbl
+private val AS_NUM: (Any?) -> JsonNumber? = ::evalNum
+private val AS_BOOL: (Any?) -> Boolean? = { it as? Boolean }
+private val AS_LIST: (Any?) -> List<Any?>? = { it as? List<*> }
+@Suppress("UNCHECKED_CAST")
+private val AS_OBJ: (Any?) -> JMap? = { if (it is Map<*, *>) it as JMap else null }
+
+internal fun evalStrMap(root: Any?, path: String): Map<String, String> = wrapTypedMap(root, path, AS_STRING)
+
+internal fun evalIntMap(root: Any?, path: String): Map<String, Int> = wrapTypedMap(root, path, AS_INT)
+
+internal fun evalLongMap(root: Any?, path: String): Map<String, Long> = wrapTypedMap(root, path, AS_LONG)
+
+internal fun evalDblMap(root: Any?, path: String): Map<String, Double> = wrapTypedMap(root, path, AS_DBL)
+
+internal fun evalNumMap(root: Any?, path: String): Map<String, JsonNumber> = wrapTypedMap(root, path, AS_NUM)
+
+internal fun evalBoolMap(root: Any?, path: String): Map<String, Boolean> = wrapTypedMap(root, path, AS_BOOL)
+
+internal fun evalListMap(root: Any?, path: String): Map<String, List<Any?>> = wrapTypedMap(root, path, AS_LIST)
+
+internal fun evalObjMap(root: Any?, path: String): Map<String, JMap> = wrapTypedMap(root, path, AS_OBJ)
+
+private fun <V : Any> wrapTypedMap(root: Any?, path: String, convert: (Any?) -> V?): Map<String, V> {
+    if (root == null) return emptyMap()
+    val raw = if (path.isEmpty()) root as? Map<*, *> else evalPick(root, path) as? Map<*, *>
+    if (raw == null || raw.isEmpty()) return emptyMap()
+    return FilteredValueMap(raw, convert)
+}
+
+/**
+ * Zero-copy read-only [Map] view filtering [raw] to [String]-keyed entries whose values convert
+ * to non-null [V] via [convert] (safe to initialize concurrently; the source map must not be mutated):
+ * - [get] and [containsKey] run in O(1) directly against [raw] with zero scanning or copying.
+ * - [isEmpty] short-circuits on the first matching entry.
+ * - Sequential iteration (`for`, `.asSequence()`) streams directly over [raw] without copying.
+ * - [size] is computed lazily once only when requested.
+ */
+private class FilteredValueMap<V : Any>(
+    private val raw: Map<*, *>,
+    private val convert: (Any?) -> V?
+) : AbstractMap<String, V>() {
+
+    private val cachedSize: Int by lazy {
+        var count = 0
+        for (entry in raw.entries) {
+            if (entry.key is String) {
+                val rawVal = entry.value
+                if (rawVal != null && convert(rawVal) != null) {
+                    count++
+                }
+            }
+        }
+        count
+    }
+
+    override val size: Int
+        get() = cachedSize
+
+    override fun isEmpty(): Boolean {
+        for (entry in raw.entries) {
+            if (entry.key is String) {
+                val rawVal = entry.value
+                if (rawVal != null && convert(rawVal) != null) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    override fun containsKey(key: String): Boolean {
+        val rawVal = raw[key] ?: return false
+        return convert(rawVal) != null
+    }
+
+    override fun get(key: String): V? {
+        val rawVal = raw[key] ?: return null
+        return convert(rawVal)
+    }
+
+    override val entries: Set<Map.Entry<String, V>>
+        get() = FilteredEntrySet()
+
+    private inner class FilteredEntrySet : AbstractSet<Map.Entry<String, V>>() {
+        override val size: Int
+            get() = this@FilteredValueMap.size
+
+        override fun isEmpty(): Boolean = this@FilteredValueMap.isEmpty()
+
+        override fun contains(element: Map.Entry<String, V>): Boolean {
+            val v = this@FilteredValueMap[element.key] ?: return false
+            return v == element.value
+        }
+
+        override fun iterator(): Iterator<Map.Entry<String, V>> =
+            object : AbstractIterator<Map.Entry<String, V>>() {
+                private val rawIter = raw.entries.iterator()
+
+                override fun computeNext() {
+                    while (rawIter.hasNext()) {
+                        val entry = rawIter.next()
+                        val k = entry.key as? String ?: continue
+                        val rawVal = entry.value ?: continue
+                        val converted = convert(rawVal)
+                        if (converted != null) {
+                            setNext(FilteredMapEntry(k, converted))
+                            return
+                        }
+                    }
+                    done()
+                }
+            }
+    }
+}
+
+private class FilteredMapEntry<V>(
+    override val key: String,
+    override val value: V
+) : Map.Entry<String, V> {
+    override fun equals(other: Any?): Boolean =
+        other is Map.Entry<*, *> && key == other.key && value == other.value
+
+    override fun hashCode(): Int =
+        key.hashCode() xor (value?.hashCode() ?: 0)
+
+    override fun toString(): String = "$key=$value"
 }

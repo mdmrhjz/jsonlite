@@ -67,6 +67,30 @@ interface JsonScope {
      */
     fun Any?.objs(path: String): List<JMap> = evalObjs(this, path)
 
+    /** Returns a zero-copy read-only [Map] view of all [String] entries at [path] (defaults to `""`). */
+    fun Any?.strMap(path: String = ""): Map<String, String> = evalStrMap(this, path)
+
+    /** Returns a zero-copy read-only [Map] view of all exact [Int] entries at [path] (defaults to `""`). */
+    fun Any?.intMap(path: String = ""): Map<String, Int> = evalIntMap(this, path)
+
+    /** Returns a zero-copy read-only [Map] view of all exact [Long] entries at [path] (defaults to `""`). */
+    fun Any?.longMap(path: String = ""): Map<String, Long> = evalLongMap(this, path)
+
+    /** Returns a zero-copy read-only [Map] view of all finite [Double] entries at [path] (defaults to `""`). */
+    fun Any?.dblMap(path: String = ""): Map<String, Double> = evalDblMap(this, path)
+
+    /** Returns a zero-copy read-only [Map] view of all lossless [JsonNumber] entries at [path] (defaults to `""`). */
+    fun Any?.numMap(path: String = ""): Map<String, JsonNumber> = evalNumMap(this, path)
+
+    /** Returns a zero-copy read-only [Map] view of all [Boolean] entries at [path] (defaults to `""`). */
+    fun Any?.boolMap(path: String = ""): Map<String, Boolean> = evalBoolMap(this, path)
+
+    /** Returns a zero-copy read-only [Map] view of all JSON array entries at [path] (defaults to `""`). */
+    fun Any?.listMap(path: String = ""): Map<String, List<Any?>> = evalListMap(this, path)
+
+    /** Returns a zero-copy read-only [Map] view of all nested [JMap] entries at [path] (defaults to `""`). */
+    fun Any?.objMap(path: String = ""): Map<String, JMap> = evalObjMap(this, path)
+
     /**
      * Lazily walks every node in this JSON tree in iterative pre-order DFS.
      *

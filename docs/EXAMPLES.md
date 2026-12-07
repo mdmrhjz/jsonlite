@@ -12,9 +12,10 @@ Production-grade recipes showing how `jsonlite` pairs schemaless JSON operations
 5. [Observability Telemetry Auditing & PII Redaction](#5-observability-telemetry-auditing--pii-redaction-pipeline)
 6. [Webhook Normalization & Reshaping (`shape`)](#6-webhook-normalization--reshaping-list--shapedeepcopy--true)
 7. [Snapshot Testing & Golden-File Assertions](#7-snapshot-testing--golden-file-assertions)
-8. [High-Throughput Lazy Pipelines & Zero-Copy Serialization](#8-high-throughput-lazy-pipelines-joins--zero-copy-serialization-objs--sequence)
+8. [High-Throughput Lazy Pipelines & Streaming Serialization](#8-high-throughput-lazy-pipelines-joins--streaming-serialization-objs--sequence)
 9. [Lazy Tree Walking & Short-Circuiting Log Triage](#9-lazy-tree-walking--short-circuiting-log-triage-walk-findallseq-objs)
 10. [Typed Domain Classes at the Boundaries (`obj` + Extension Mappers)](#10-working-with-typed-domain-classes-at-the-boundaries-obj--extension-mappers)
+11. [Dictionary-Shaped JSON Trees & Sibling Lookups (`objMap`, `strMap`, `numMap`)](#11-dictionary-shaped-json-trees--sibling-lookups-objmap-strmap-nummap)
 
 ---
 
@@ -377,7 +378,7 @@ fun assertJsonMatches(expectedJson: String, actualJson: String) {
 
 ---
 
-## 8. High-Throughput Lazy Pipelines, Joins & Zero-Copy Serialization (`objs` + `Sequence`)
+## 8. High-Throughput Lazy Pipelines, Joins & Streaming Serialization (`objs` + `Sequence`)
 
 **Scenario:** A large payload contains thousands of `customers` and `orders`. We want to filter `customers` lazily, join `orders` against that filtered `Sequence`, and serialize or short-circuit with `.take(n)`—without allocating intermediate `List` buffers or deep-copying filtered-out rows.
 
@@ -405,7 +406,7 @@ val db = Json.parseObject(
 val proCustomers = db.objs("customers").asSequence()
     .filter { it.str("tier") == "pro" }
 
-// 2. Lazy zero-copy join (JoinedRowView overlays) — nothing runs until a terminal executes
+// 2. Lazy join (JoinedRowView overlays) — nothing runs until a terminal executes
 val proPaidOrders = db.objs("orders").asSequence()
     .filter { it.str("status") == "paid" }
     .innerJoin(proCustomers, leftPath = "cid", rightPath = "id", asKey = "cust")
@@ -487,92 +488,161 @@ val firstTwoLeads = org.objs("depts").asSequence()
 
 ## 10. Working with Typed Domain Classes at the Boundaries (`obj` + Extension Mappers)
 
-**Scenario:** A multiplayer world server (or spatial warehouse grid) uses typed Kotlin classes (`Coordinate`, `Tile`) in memory for fast `Map<Coordinate, Tile>` lookups, while syncing patches, layering overrides, and auditing field-level state changes over JSON.
+**Scenario:** A service discovery registry keeps typed Kotlin objects (`Endpoint`, `ServiceNode`) in memory for fast `Map<Endpoint, ServiceNode>` routing lookups, while syncing cluster snapshots, layering overrides, and auditing field-level drift over JSON.
 
-Because `jsonlite` uses zero reflection, placing a `data class` directly inside a `JMap` treats it as an opaque leaf (`diff` reports whole-object replacement and `Json.stringify` falls back to `toString()`). The idiomatic pattern is to keep intermediate documents as plain `JMap`s and write tiny Kotlin extension mappers at the boundaries—giving you full control over laziness, validation, and messy inputs with zero framework boilerplate.
+Because `jsonlite` uses zero reflection, placing a `data class` directly inside a `JMap` treats it as an opaque leaf (`diff` reports whole-object replacement and `Json.stringify` falls back to `toString()`). Keep intermediate documents as plain `JMap`s and write small Kotlin extension mappers at the boundaries—giving you full control over laziness, validation, and messy inputs with zero framework boilerplate.
 
 ```kotlin
-data class Coordinate(val x: Int, val y: Int)
-data class Tile(val id: String, val coord: Coordinate, val biome: String, val level: Int)
+data class Endpoint(val host: String, val port: Int)
+data class ServiceNode(val id: String, val endpoint: Endpoint, val region: String, val weight: Int)
 
-// 1. Write boundary mappers once as plain Kotlin extensions (zero reflection, zero magic)
-fun Coordinate.toJson(): JMMap = shape {
-    "x" to x
-    "y" to y
+// 1. Define boundary mappers once as plain Kotlin extensions
+fun Endpoint.toJson(): JMMap = shape {
+    "host" to host
+    "port" to port
 }
 
-fun JMap.toCoordinate(): Coordinate? = Coordinate(
-    x = int("x") ?: return null,
-    y = int("y") ?: return null
+fun JMap.toEndpoint(): Endpoint? = Endpoint(
+    host = str("host") ?: return null,
+    port = int("port") ?: return null
 )
 
-fun Tile.toJson(): JMMap = shape {
+fun ServiceNode.toJson(): JMMap = shape {
     "id" to id
-    "coord" to coord.toJson()
-    "biome" to biome
-    "level" to level
+    "endpoint" to endpoint.toJson()
+    "region" to region
+    "weight" to weight
 }
 
-fun JMap.toTile(): Tile? = Tile(
+fun JMap.toServiceNode(): ServiceNode? = ServiceNode(
     id = str("id") ?: return null,
-    coord = obj("coord")?.toCoordinate() ?: return null, // obj() avoids unchecked `pick(...) as? JMap`
-    biome = str("biome") ?: return null,
-    level = int("level") ?: return null
+    endpoint = obj("endpoint")?.toEndpoint() ?: return null, // obj() avoids unchecked `pick(...) as? JMap`
+    region = str("region") ?: return null,
+    weight = int("weight") ?: return null
 )
 
 // 2. Enter jsonlite as pure JMaps to unlock field-level Myers LCS diff, atomic patch & mergeWith
-val oldWorld = shape {
-    "zone" to "alpha"
-    "tiles" to listOf(
-        Tile("t1", Coordinate(1, 2), "forest", level = 1),
-        Tile("t2", Coordinate(3, 4), "desert", level = 2)
+val currentCluster = shape {
+    "service" to "checkout-api"
+    "nodes" to listOf(
+        ServiceNode("n1", Endpoint("10.0.1.10", 8080), "us-east-1", weight = 50),
+        ServiceNode("n2", Endpoint("10.0.1.11", 8080), "us-east-1", weight = 50)
     ).map { it.toJson() }
 }
 
-val newWorld = shape {
-    "zone" to "alpha"
-    "tiles" to listOf(
-        Tile("t1", Coordinate(1, 5), "forest", level = 3), // nested coord.y & level changed
-        Tile("t2", Coordinate(3, 4), "desert", level = 2),
-        Tile("t3", Coordinate(9, 0), "tundra", level = 1)  // new tile added
+val targetCluster = shape {
+    "service" to "checkout-api"
+    "nodes" to listOf(
+        ServiceNode("n1", Endpoint("10.0.1.10", 8443), "us-east-1", weight = 70), // port & weight changed
+        ServiceNode("n2", Endpoint("10.0.1.11", 8080), "us-east-1", weight = 50),
+        ServiceNode("n3", Endpoint("10.0.2.15", 8443), "eu-west-1", weight = 30)  // new node added
     ).map { it.toJson() }
 }
 
-val diffs = oldWorld.diff(newWorld, listMode = ListDiffMode.LCS, matchBy = { it["id"] })
-// -> [INSERTED] tiles[2]: null -> {id=t3, coord={x=9, y=0}, biome=tundra, level=1}
-// -> [CHANGED]  tiles[0].coord.y: 2 -> 5
-// -> [CHANGED]  tiles[0].level: 1 -> 3
+val diffs = currentCluster.diff(targetCluster, listMode = ListDiffMode.LCS, matchBy = { it["id"] })
+// -> [INSERTED] nodes[2]: null -> {id=n3, endpoint={host=10.0.2.15, port=8443}, region=eu-west-1, weight=30}
+// -> [CHANGED]  nodes[0].endpoint.port: 8080 -> 8443
+// -> [CHANGED]  nodes[0].weight: 50 -> 70
 
-val syncedJson = oldWorld.deepCopy().applyDiff(diffs).toJsonString()
+val syncedJson = currentCluster.deepCopy().applyDiff(diffs).toJsonString()
 val received = Json.parseObject(syncedJson)
 
-// 3. Map back to typed objects—and typed-key Map<Coordinate, Tile>—at the boundary
-val movedCoord: Coordinate? = received.obj("tiles[0].coord")?.toCoordinate()
-// -> Coordinate(x=1, y=5)
+// 3. Map back to typed objects—and typed-key Map<Endpoint, ServiceNode>—at the boundary
+val updatedEndpoint: Endpoint? = received.obj("nodes[0].endpoint")?.toEndpoint()
+// -> Endpoint(host="10.0.1.10", port=8443)
 
-// Lazy decode skipping malformed entries, then index by Coordinate key
-val worldByCoord: Map<Coordinate, Tile> = received.objs("tiles")
+// Lazy decode skipping malformed entries, then index by Endpoint key
+val routingTable: Map<Endpoint, ServiceNode> = received.objs("nodes")
     .asSequence()
-    .mapNotNull { it.toTile() }
-    .associateBy { it.coord }
+    .mapNotNull { it.toServiceNode() }
+    .associateBy { it.endpoint }
 
-val forest: Tile? = worldByCoord[Coordinate(1, 5)]
-// -> Tile(id="t1", coord=Coordinate(x=1, y=5), biome="forest", level=3)
+val primaryNode: ServiceNode? = routingTable[Endpoint("10.0.1.10", 8443)]
+// -> ServiceNode(id="n1", endpoint=Endpoint(host="10.0.1.10", port=8443), region="us-east-1", weight=70)
 
 // Or fail fast when strict schema validation is required:
-val strictTiles: List<Tile> = received.objs("tiles").map { node ->
-    node.toTile() ?: error("Malformed tile: ${node.toJsonString()}")
+val strictNodes: List<ServiceNode> = received.objs("nodes").map { node ->
+    node.toServiceNode() ?: error("Malformed service node: ${node.toJsonString()}")
 }
 
-// 4. Optional local helper when an upstream sends messy stringified integers (e.g., "x": "1")
+// 4. Optional local helper when an upstream sends stringified ports (e.g., "port": "8443")
 //    while keeping jsonlite's core `int()` strict and fast
 private fun JMap.intOrString(path: String): Int? =
     int(path) ?: str(path)?.trim()?.toIntOrNull()
 
-fun JMap.toCoordinateLenient(): Coordinate? = Coordinate(
-    x = intOrString("x") ?: return null,
-    y = intOrString("y") ?: return null
+fun JMap.toEndpointLenient(): Endpoint? = Endpoint(
+    host = str("host") ?: return null,
+    port = intOrString("port") ?: return null
 )
+```
+
+---
+
+## 11. Dictionary-Shaped JSON Trees & Sibling Lookups (`objMap`, `strMap`, `numMap`)
+
+**Scenario:** Service manifests, Firebase/Realtime DB exports, and localization (i18n) bundles commonly encode collections as keyed objects (`{"services": {"auth": {"env": {"LOG_LEVEL": "INFO"}}}}`) rather than JSON arrays. Using `objMap`, `strMap`, and `numMap` eliminates manual `as? JMap` and `as? String` casts while preserving $O(1)$ key lookups across sibling dictionaries and lazy `Sequence` streaming.
+
+```kotlin
+val manifest = Json.parseObject(
+    """
+    {
+      "services": {
+        "auth": {
+          "region": "us-east-1",
+          "env": {
+            "LOG_LEVEL": "INFO",
+            "JWT_ISSUER": "https://auth.example.com"
+          }
+        },
+        "billing": {
+          "region": "eu-west-1",
+          "env": {
+            "LOG_LEVEL": "WARN"
+          }
+        }
+      },
+      "quotas": {
+        "auth":    { "maxRps": 1200 },
+        "billing": { "maxRps": 400 }
+      },
+      "monthlyCostUsd": {
+        "auth": 19.95,
+        "billing": 30.05
+      }
+    }
+    """.trimIndent(),
+    JsonParseOptions(numberMode = NumberMode.EXACT)
+)
+
+// 1. Nested dictionary traversal + O(1) sibling lookup
+val quotas = manifest.objMap("quotas")
+for ((serviceName, service) in manifest.objMap("services")) {
+    val maxRps = quotas[serviceName]?.int("maxRps") ?: 0
+    for ((envKey, envVal) in service.strMap("env")) {
+        println("$serviceName [maxRps=$maxRps] $envKey=$envVal")
+    }
+}
+
+// 2. Lazy streaming across nested dictionaries with early short-circuit
+val preview = manifest.objMap("services").asSequence()
+    .flatMap { (serviceName, service) ->
+        service.strMap("env").asSequence()
+            .map { (k, v) -> "$serviceName:$k=$v" }
+    }
+    .take(2)
+    .toList()
+
+// 3. Exact numeric dictionary totals via numMap + JsonNumber.sum()
+val totalCost = manifest.numMap("monthlyCostUsd").values.sum() // JsonNumber("50.00")
+check(totalCost.numericallyEquals(JsonNumber("50")))
+
+// 4. Strict all-fields validation when malformed entries must fail fast
+val rawEnv = manifest.obj("services.auth.env") ?: error("Missing env")
+val typedEnv = rawEnv.strMap()
+require(typedEnv.size == rawEnv.size) {
+    val badKey = rawEnv.keys.first { it !in typedEnv }
+    "Expected String at services.auth.env.$badKey, got ${rawEnv[badKey]}"
+}
 ```
 
 ---
