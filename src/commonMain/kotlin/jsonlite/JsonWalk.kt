@@ -115,7 +115,14 @@ private sealed interface WalkFrame {
         val iterator: Iterator<Map.Entry<*, *>>
     ) : WalkFrame
 
-    class ListFrame(
+    class RandomListFrame(
+        override val container: Any,
+        override val link: PathLink?,
+        val items: List<*>,
+        var index: Int = 0
+    ) : WalkFrame
+
+    class IterListFrame(
         override val container: Any,
         override val link: PathLink?,
         val iterator: Iterator<*>,
@@ -166,9 +173,15 @@ internal fun evalWalkSequence(root: Any?): Sequence<JsonNode> = sequence {
                     }
                     i++
                 }
-                val iter = node.iterator()
-                if (iter.hasNext()) {
-                    stack += WalkFrame.ListFrame(node, link, iter)
+                if (node is RandomAccess) {
+                    if (node.isNotEmpty()) {
+                        stack += WalkFrame.RandomListFrame(node, link, node)
+                    }
+                } else {
+                    val iter = node.iterator()
+                    if (iter.hasNext()) {
+                        stack += WalkFrame.IterListFrame(node, link, iter)
+                    }
                 }
             }
         }
@@ -192,7 +205,18 @@ internal fun evalWalkSequence(root: Any?): Sequence<JsonNode> = sequence {
                     pushIfContainer(entry.value, childLink)
                 }
             }
-            is WalkFrame.ListFrame -> {
+            is WalkFrame.RandomListFrame -> {
+                if (frame.index == frame.items.size) {
+                    stack.removeAt(stack.lastIndex)
+                } else {
+                    val idx = frame.index++
+                    val item = frame.items[idx]
+                    val childLink = PathLink(frame.link, key = null, index = idx)
+                    yield(JsonNode(childLink, key = null, index = idx, depth = depth, value = item))
+                    pushIfContainer(item, childLink)
+                }
+            }
+            is WalkFrame.IterListFrame -> {
                 if (!frame.iterator.hasNext()) {
                     stack.removeAt(stack.lastIndex)
                 } else {
@@ -215,7 +239,13 @@ private sealed interface FindFrame {
         val iterator: Iterator<Map.Entry<*, *>>
     ) : FindFrame
 
-    class ListFrame(
+    class RandomListFrame(
+        override val container: Any,
+        val items: List<*>,
+        var index: Int = 0
+    ) : FindFrame
+
+    class IterListFrame(
         override val container: Any,
         val iterator: Iterator<*>
     ) : FindFrame
@@ -265,9 +295,15 @@ internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> = sequ
                     }
                     i++
                 }
-                val iter = node.iterator()
-                if (iter.hasNext()) {
-                    stack += FindFrame.ListFrame(node, iter)
+                if (node is RandomAccess) {
+                    if (node.isNotEmpty()) {
+                        stack += FindFrame.RandomListFrame(node, node)
+                    }
+                } else {
+                    val iter = node.iterator()
+                    if (iter.hasNext()) {
+                        stack += FindFrame.IterListFrame(node, iter)
+                    }
                 }
             }
         }
@@ -286,7 +322,14 @@ internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> = sequ
                     pushContainer(entry.value)
                 }
             }
-            is FindFrame.ListFrame -> {
+            is FindFrame.RandomListFrame -> {
+                if (frame.index == frame.items.size) {
+                    stack.removeAt(stack.lastIndex)
+                } else {
+                    pushContainer(frame.items[frame.index++])
+                }
+            }
+            is FindFrame.IterListFrame -> {
                 if (!frame.iterator.hasNext()) {
                     stack.removeAt(stack.lastIndex)
                 } else {

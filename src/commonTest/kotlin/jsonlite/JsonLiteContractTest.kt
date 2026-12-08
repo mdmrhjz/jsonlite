@@ -2639,6 +2639,15 @@ class JsonLiteContractTest {
         val rowsOut = StringBuilder()
         listOf<JMap>(mapOf("id" to 1), mapOf("id" to 2)).writeJsonTo(rowsOut)
         assertEquals("""[{"id":1},{"id":2}]""", rowsOut.toString())
+
+        // Multi-chunk flush test (> 12 KB payload + long string into CustomAppendable)
+        val bigPayload = linkedMapOf<String, Any?>(
+            "longText" to ("abc\"def\\ghi\n".repeat(1_000)),
+            "rows" to (1..300).map { i -> mapOf("id" to i, "label" to "row-$i") }
+        )
+        val bigCustom = CustomAppendable()
+        bigPayload.writeJsonTo(bigCustom)
+        assertEquals(bigPayload.toJsonString(), bigCustom.sb.toString())
     }
 
     @Test

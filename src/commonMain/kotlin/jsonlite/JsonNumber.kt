@@ -307,7 +307,14 @@ private fun canonicalContainersEqual(rootA: Any, rootB: Any): Boolean {
 private sealed interface CanonFrame {
     val source: Any
 
-    class ListFrame(
+    class RandomListFrame(
+        override val source: Any,
+        val target: CanonicalList,
+        val items: List<*>,
+        var index: Int = 0
+    ) : CanonFrame
+
+    class IterListFrame(
         override val source: Any,
         val target: CanonicalList,
         val iterator: Iterator<*>
@@ -361,14 +368,24 @@ internal fun canonicalizeKey(value: Any?, maxDepth: Int = MAX_TRAVERSAL_DEPTH): 
         return when (v) {
             is List<*> -> {
                 checkEnter(v)
-                val iter = v.iterator()
-                val target = CanonicalList(if (v is RandomAccess) ArrayList(v.size) else ArrayList())
-                if (iter.hasNext()) {
-                    stack += CanonFrame.ListFrame(v, target, iter)
+                if (v is RandomAccess) {
+                    val target = CanonicalList(ArrayList(v.size))
+                    if (v.isNotEmpty()) {
+                        stack += CanonFrame.RandomListFrame(v, target, v)
+                    } else {
+                        target.finalizeHash()
+                    }
+                    target
                 } else {
-                    target.finalizeHash()
+                    val iter = v.iterator()
+                    val target = CanonicalList(ArrayList())
+                    if (iter.hasNext()) {
+                        stack += CanonFrame.IterListFrame(v, target, iter)
+                    } else {
+                        target.finalizeHash()
+                    }
+                    target
                 }
-                target
             }
             is Map<*, *> -> {
                 checkEnter(v)
@@ -388,7 +405,16 @@ internal fun canonicalizeKey(value: Any?, maxDepth: Int = MAX_TRAVERSAL_DEPTH): 
 
     while (stack.isNotEmpty()) {
         when (val frame = stack.last()) {
-            is CanonFrame.ListFrame -> {
+            is CanonFrame.RandomListFrame -> {
+                if (frame.index == frame.items.size) {
+                    frame.target.finalizeHash()
+                    stack.removeAt(stack.lastIndex)
+                } else {
+                    val elem = frame.items[frame.index++]
+                    frame.target.items += prepare(elem)
+                }
+            }
+            is CanonFrame.IterListFrame -> {
                 if (!frame.iterator.hasNext()) {
                     frame.target.finalizeHash()
                     stack.removeAt(stack.lastIndex)
@@ -436,7 +462,13 @@ private sealed interface EqFrame {
         var seenLeftNonString: HashSet<Any?>? = null
     ) : EqFrame
 
-    class ListFrame(
+    class RandomListFrame(
+        override val left: List<*>,
+        override val right: List<*>,
+        var index: Int = 0
+    ) : EqFrame
+
+    class IterListFrame(
         override val left: List<*>,
         override val right: List<*>,
         val leftIter: Iterator<*>,
@@ -501,6 +533,21 @@ internal fun jsonValuesEqual(
             if (l is RandomAccess && r is RandomAccess) {
                 if (l.size != r.size) return 0
                 if (l.isEmpty()) return 1
+                val st = stack ?: ArrayList<EqFrame>().also { stack = it }
+                if (st.size >= maxDepth) {
+                    throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
+                }
+                var i = 0
+                val depth = st.size
+                while (i < depth) {
+                    val frame = st[i]
+                    if (frame.left === l || frame.right === r) {
+                        throw IllegalArgumentException("Circular reference detected during value comparison")
+                    }
+                    i++
+                }
+                st += EqFrame.RandomListFrame(l, r)
+                return 2
             }
             val lIter = l.iterator()
             val rIter = r.iterator()
@@ -519,7 +566,7 @@ internal fun jsonValuesEqual(
                 }
                 i++
             }
-            st += EqFrame.ListFrame(l, r, lIter, rIter)
+            st += EqFrame.IterListFrame(l, r, lIter, rIter)
             return 2
         }
 
@@ -584,7 +631,24 @@ internal fun jsonValuesEqual(
                     st.removeAt(st.lastIndex)
                 }
             }
-            is EqFrame.ListFrame -> {
+            is EqFrame.RandomListFrame -> {
+                val lList = frame.left
+                val rList = frame.right
+                val size = lList.size
+                var pushed = false
+                while (frame.index < size) {
+                    val i = frame.index++
+                    when (compareOrPush(lList[i], rList[i])) {
+                        0 -> return false
+                        2 -> {
+                            pushed = true
+                            break
+                        }
+                    }
+                }
+                if (!pushed) st.removeAt(st.lastIndex)
+            }
+            is EqFrame.IterListFrame -> {
                 val lIter = frame.leftIter
                 val rIter = frame.rightIter
                 var pushed = false

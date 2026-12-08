@@ -300,18 +300,7 @@ private fun sliceView(list: List<*>, start: Int, end: Int): List<*> {
     return when {
         list is ContiguousListView -> ContiguousListView(list.backing, list.offset + start, count)
         list is RandomAccess -> ContiguousListView(list, start, count)
-        else -> {
-            val out = ArrayList<Any?>(count)
-            var i = 0
-            for (item in list) {
-                if (i >= start) {
-                    if (i > end) break
-                    out.add(item)
-                }
-                i++
-            }
-            out
-        }
+        else -> copyRange(list, start, end)
     }
 }
 
@@ -319,7 +308,14 @@ private fun copyRange(list: List<*>, start: Int, end: Int): ArrayList<Any?> {
     if (start > end) return ArrayList(0)
     val count = end - start + 1
     val out = ArrayList<Any?>(count)
-    if (list is RandomAccess) {
+    if (list is ArrayList<*>) {
+        var i = start
+        val endExclusive = end + 1
+        while (i < endExclusive) {
+            out.add(list[i])
+            i++
+        }
+    } else if (list is RandomAccess) {
         var i = start
         val endExclusive = end + 1
         while (i < endExclusive) {
@@ -346,7 +342,14 @@ private fun projectKeyRange(
     keyName: String
 ): ArrayList<Any?> {
     val out = ArrayList<Any?>(endExclusive - start)
-    if (list is RandomAccess) {
+    if (list is ArrayList<*>) {
+        var i = start
+        while (i < endExclusive) {
+            val item = list[i]
+            out.add(if (item is Map<*, *>) item[keyName] else null)
+            i++
+        }
+    } else if (list is RandomAccess) {
         var i = start
         while (i < endExclusive) {
             val item = list[i]
@@ -379,14 +382,149 @@ private class FanOutFrame(
 }
 
 /**
- * Fully iterative path evaluator supporting arbitrarily deep paths and chained wildcards/slices
- * without call-stack recursion. Terminal slices and wildcards always detach from source lists.
+ * Compact iterative path evaluator: keeps straight-line `Key`/`Index` walks and single-key
+ * projections (`events[*].statusCode`) small and fast for JIT inlining, delegating deeper
+ * fan-out chains to [evalStepsWithFanOut] with zero call-stack recursion.
  */
 internal fun evalSteps(root: Any?, steps: List<ReadStep>): Any? {
     val totalSteps = steps.size
-    var stack: ArrayList<FanOutFrame>? = null
     var node: Any? = root
     var stepIndex = 0
+
+    while (stepIndex < totalSteps) {
+        val current = node ?: return null
+        when (val step = steps[stepIndex]) {
+            is ReadStep.Key -> {
+                val map = current as? Map<*, *> ?: return null
+                node = map[step.name]
+                stepIndex++
+            }
+            is ReadStep.Index -> {
+                val list = current as? List<*> ?: return null
+                val resolved = resolveExistingIndex(list.size, step.index) ?: return null
+                node = list[resolved]
+                stepIndex++
+            }
+            is ReadStep.Wildcard -> {
+                val list = current as? List<*> ?: return null
+                val nextIdx = stepIndex + 1
+                if (nextIdx == totalSteps) return copyRange(list, 0, list.lastIndex)
+                val nextStep = steps[nextIdx]
+                if (nextStep is ReadStep.Key) {
+                    if (list.isEmpty()) return emptyList<Any?>()
+                    if (nextIdx + 1 == totalSteps) {
+                        return projectKeyRange(list, 0, list.size, nextStep.name)
+                    }
+                    val frame = if (list is RandomAccess) {
+                        FanOutFrame(list, null, 0, list.size, nextIdx, ArrayList(list.size))
+                    } else {
+                        FanOutFrame(list, list.iterator(), 0, 0, nextIdx, ArrayList())
+                    }
+                    return evalStepsWithFanOut(frame, steps)
+                }
+                node = list
+                stepIndex = nextIdx
+            }
+            is ReadStep.Slice -> {
+                val list = current as? List<*> ?: return null
+                val size = list.size
+                val rawStart = step.start
+                val rawEnd = step.end
+                val start = if (size == 0) 0 else {
+                    (if (rawStart == null) 0 else if (rawStart < 0) size + rawStart else rawStart)
+                        .coerceAtLeast(0)
+                }
+                val end = if (size == 0) -1 else {
+                    (if (rawEnd == null) size - 1 else if (rawEnd < 0) size + rawEnd else rawEnd)
+                        .coerceAtMost(size - 1)
+                }
+                val nextIdx = stepIndex + 1
+                if (nextIdx == totalSteps) {
+                    return if (start > end) emptyList<Any?>() else copyRange(list, start, end)
+                }
+                val nextStep = steps[nextIdx]
+                if (nextStep is ReadStep.Key) {
+                    if (start > end) return emptyList<Any?>()
+                    if (nextIdx + 1 == totalSteps) {
+                        return projectKeyRange(list, start, end + 1, nextStep.name)
+                    }
+                    val frame = if (list is RandomAccess) {
+                        FanOutFrame(list, null, start, end + 1, nextIdx, ArrayList(end - start + 1))
+                    } else {
+                        val sliced = copyRange(list, start, end)
+                        FanOutFrame(sliced, null, 0, sliced.size, nextIdx, ArrayList(sliced.size))
+                    }
+                    return evalStepsWithFanOut(frame, steps)
+                }
+                node = if (start > end) emptyList<Any?>() else sliceView(list, start, end)
+                stepIndex = nextIdx
+            }
+            is ReadStep.MultiIndex -> {
+                val list = current as? List<*> ?: return null
+                val indices = step.indices
+                val source = if (list is RandomAccess || indices.size <= 1) list else ArrayList(list)
+                val listSize = source.size
+                val nextIdx = stepIndex + 1
+                if (nextIdx == totalSteps) {
+                    val out = ArrayList<Any?>(indices.size)
+                    for (k in indices.indices) {
+                        val raw = indices[k]
+                        val resolved = if (raw < 0) listSize + raw else raw
+                        if (resolved in 0 until listSize) out.add(source[resolved])
+                    }
+                    return out
+                }
+                val nextStep = steps[nextIdx]
+                if (nextStep is ReadStep.Key) {
+                    if (nextIdx + 1 == totalSteps) {
+                        val out = ArrayList<Any?>(indices.size)
+                        val keyName = nextStep.name
+                        for (k in indices.indices) {
+                            val raw = indices[k]
+                            val resolved = if (raw < 0) listSize + raw else raw
+                            if (resolved in 0 until listSize) {
+                                val item = source[resolved]
+                                out.add(if (item is Map<*, *>) item[keyName] else null)
+                            }
+                        }
+                        return out
+                    }
+                    val selected = ArrayList<Any?>(indices.size)
+                    for (k in indices.indices) {
+                        val raw = indices[k]
+                        val resolved = if (raw < 0) listSize + raw else raw
+                        if (resolved in 0 until listSize) selected.add(source[resolved])
+                    }
+                    if (selected.isEmpty()) return emptyList<Any?>()
+                    return evalStepsWithFanOut(
+                        FanOutFrame(selected, null, 0, selected.size, nextIdx, ArrayList(selected.size)),
+                        steps
+                    )
+                }
+                val selected = ArrayList<Any?>(indices.size)
+                for (k in indices.indices) {
+                    val raw = indices[k]
+                    val resolved = if (raw < 0) listSize + raw else raw
+                    if (resolved in 0 until listSize) selected.add(source[resolved])
+                }
+                node = selected
+                stepIndex = nextIdx
+            }
+        }
+    }
+
+    return node
+}
+
+/**
+ * Out-of-line iterative fan-out driver for multi-step projections (`a[*].b.c`, `a[*].b[*].c`).
+ */
+private fun evalStepsWithFanOut(initialFrame: FanOutFrame, steps: List<ReadStep>): Any? {
+    val totalSteps = steps.size
+    val stack = ArrayList<FanOutFrame>(4)
+    stack += initialFrame
+    var node: Any? = initialFrame.next()
+    var stepIndex = initialFrame.nextStepIndex
 
     while (true) {
         var completed = false
@@ -451,18 +589,15 @@ internal fun evalSteps(root: Any?, steps: List<ReadStep>): Any? {
                             completed = true
                             break
                         }
-                        val st = stack ?: ArrayList<FanOutFrame>().also { stack = it }
-                        st += if (list is RandomAccess) {
+                        stack += if (list is RandomAccess) {
                             FanOutFrame(list, null, 0, list.size, nextIdx, ArrayList(list.size))
                         } else {
                             FanOutFrame(list, list.iterator(), 0, 0, nextIdx, ArrayList())
                         }
-                        break // yield to fan-out driver
-                    } else {
-                        // Next step is Index / Wildcard / Slice / MultiIndex: stay straight-line
-                        node = list
-                        stepIndex = nextIdx
+                        break
                     }
+                    node = list
+                    stepIndex = nextIdx
                 }
                 is ReadStep.Slice -> {
                     val list = current as? List<*>
@@ -500,19 +635,16 @@ internal fun evalSteps(root: Any?, steps: List<ReadStep>): Any? {
                             completed = true
                             break
                         }
-                        val count = end - start + 1
-                        val st = stack ?: ArrayList<FanOutFrame>().also { stack = it }
-                        st += if (list is RandomAccess) {
-                            FanOutFrame(list, null, start, end + 1, nextIdx, ArrayList(count))
+                        stack += if (list is RandomAccess) {
+                            FanOutFrame(list, null, start, end + 1, nextIdx, ArrayList(end - start + 1))
                         } else {
                             val sliced = copyRange(list, start, end)
                             FanOutFrame(sliced, null, 0, sliced.size, nextIdx, ArrayList(sliced.size))
                         }
-                        break // yield to fan-out driver
-                    } else {
-                        node = if (start > end) emptyList<Any?>() else sliceView(list, start, end)
-                        stepIndex = nextIdx
+                        break
                     }
+                    node = if (start > end) emptyList<Any?>() else sliceView(list, start, end)
+                    stepIndex = nextIdx
                 }
                 is ReadStep.MultiIndex -> {
                     val list = current as? List<*>
@@ -564,19 +696,17 @@ internal fun evalSteps(root: Any?, steps: List<ReadStep>): Any? {
                             completed = true
                             break
                         }
-                        val st = stack ?: ArrayList<FanOutFrame>().also { stack = it }
-                        st += FanOutFrame(selected, null, 0, selected.size, nextIdx, ArrayList(selected.size))
-                        break // yield to fan-out driver
-                    } else {
-                        val selected = ArrayList<Any?>(indices.size)
-                        for (k in indices.indices) {
-                            val raw = indices[k]
-                            val resolved = if (raw < 0) listSize + raw else raw
-                            if (resolved in 0 until listSize) selected.add(source[resolved])
-                        }
-                        node = selected
-                        stepIndex = nextIdx
+                        stack += FanOutFrame(selected, null, 0, selected.size, nextIdx, ArrayList(selected.size))
+                        break
                     }
+                    val selected = ArrayList<Any?>(indices.size)
+                    for (k in indices.indices) {
+                        val raw = indices[k]
+                        val resolved = if (raw < 0) listSize + raw else raw
+                        if (resolved in 0 until listSize) selected.add(source[resolved])
+                    }
+                    node = selected
+                    stepIndex = nextIdx
                 }
             }
         }
@@ -586,12 +716,9 @@ internal fun evalSteps(root: Any?, steps: List<ReadStep>): Any? {
             completed = true
         }
 
-        val st = stack
         if (completed) {
-            if (st == null || st.isEmpty()) return result
-            // Deliver result up completed fan-out frames
             while (true) {
-                val top = st.last()
+                val top = stack.last()
                 top.results.add(result)
                 if (top.hasNext()) {
                     node = top.next()
@@ -599,13 +726,12 @@ internal fun evalSteps(root: Any?, steps: List<ReadStep>): Any? {
                     break
                 } else {
                     result = top.results
-                    st.removeAt(st.lastIndex)
-                    if (st.isEmpty()) return result
+                    stack.removeAt(stack.lastIndex)
+                    if (stack.isEmpty()) return result
                 }
             }
         } else {
-            // A fresh FanOutFrame was just pushed; start its first element
-            val top = st!!.last()
+            val top = stack.last()
             node = top.next()
             stepIndex = top.nextStepIndex
         }
@@ -745,8 +871,22 @@ private fun resolveListForView(root: Any?, path: String): List<*>? {
     return evalPick(root, path) as? List<*>
 }
 
-internal fun evalObjs(root: Any?, path: String): List<JMap> =
-    wrapObjList(resolveListForView(root, path))
+internal fun evalObjs(root: Any?, path: String): List<JMap> {
+    if (root == null) return emptyList()
+    if (path.isEmpty() || path == "[*]") {
+        return wrapObjList(root as? List<*>)
+    }
+    if (isSimpleKey(path)) {
+        return wrapObjList((root as? Map<*, *>)?.get(path) as? List<*>)
+    }
+    if (path.endsWith("[*]") && path.length > 3) {
+        val key = path.substring(0, path.length - 3)
+        if (isSimpleKey(key)) {
+            return wrapObjList((root as? Map<*, *>)?.get(key) as? List<*>)
+        }
+    }
+    return wrapObjList(evalPick(root, path) as? List<*>)
+}
 
 internal fun wrapObjList(raw: List<*>?): List<JMap> =
     if (raw == null || raw.isEmpty()) emptyList() else FilteredObjList(raw)
@@ -776,37 +916,62 @@ internal fun <V : Any> wrapTypedListFromRaw(raw: List<*>?, convert: (Any?) -> V?
  * Live read-only [List] view filtering [raw] to [JMap] elements
  * (safe to initialize concurrently; the source list must not be mutated):
  * - Sequential iteration (`.asSequence()`, `for`, `filter`) streams directly over [raw] in O(N)
- *   without building an index array.
+ *   using zero-iterator indexed scanning on [RandomAccess] lists and `iterator()` otherwise.
  * - Indexed access (`size`, `get`) computes [validIndices] lazily once (and stores `null` with no
  *   `IntArray` allocation when all elements in [raw] are already maps).
  */
 private class FilteredObjList(private val raw: List<*>) : AbstractList<JMap>() {
     private val validIndices: IntArray? by lazy {
-        var firstNonMap = -1
-        var i = 0
-        for (item in raw) {
-            if (item !is Map<*, *>) {
-                firstNonMap = i
-                break
-            }
-            i++
-        }
-        if (firstNonMap == -1) {
-            null
-        } else {
-            val indices = IntArray(raw.size - 1)
-            var count = 0
-            for (k in 0 until firstNonMap) {
-                indices[count++] = k
-            }
-            var idx = 0
-            for (item in raw) {
-                if (idx > firstNonMap && item is Map<*, *>) {
-                    indices[count++] = idx
+        if (raw is RandomAccess) {
+            var firstNonMap = -1
+            for (i in raw.indices) {
+                if (raw[i] !is Map<*, *>) {
+                    firstNonMap = i
+                    break
                 }
-                idx++
             }
-            indices.copyOf(count)
+            if (firstNonMap == -1) {
+                null
+            } else {
+                val indices = IntArray(raw.size - 1)
+                var count = 0
+                for (k in 0 until firstNonMap) {
+                    indices[count++] = k
+                }
+                for (i in (firstNonMap + 1) until raw.size) {
+                    if (raw[i] is Map<*, *>) {
+                        indices[count++] = i
+                    }
+                }
+                indices.copyOf(count)
+            }
+        } else {
+            var firstNonMap = -1
+            var i = 0
+            for (item in raw) {
+                if (item !is Map<*, *>) {
+                    firstNonMap = i
+                    break
+                }
+                i++
+            }
+            if (firstNonMap == -1) {
+                null
+            } else {
+                val indices = IntArray(raw.size - 1)
+                var count = 0
+                for (k in 0 until firstNonMap) {
+                    indices[count++] = k
+                }
+                var idx = 0
+                for (item in raw) {
+                    if (idx > firstNonMap && item is Map<*, *>) {
+                        indices[count++] = idx
+                    }
+                    idx++
+                }
+                indices.copyOf(count)
+            }
         }
     }
 
@@ -814,6 +979,12 @@ private class FilteredObjList(private val raw: List<*>) : AbstractList<JMap>() {
         get() = validIndices?.size ?: raw.size
 
     override fun isEmpty(): Boolean {
+        if (raw is RandomAccess) {
+            for (i in raw.indices) {
+                if (raw[i] is Map<*, *>) return false
+            }
+            return true
+        }
         for (item in raw) {
             if (item is Map<*, *>) return false
         }
@@ -835,26 +1006,45 @@ private class FilteredObjList(private val raw: List<*>) : AbstractList<JMap>() {
         return raw[idx[index]] as JMap
     }
 
-    override fun iterator(): Iterator<JMap> = object : AbstractIterator<JMap>() {
-        private val rawIter = raw.iterator()
+    override fun iterator(): Iterator<JMap> = if (raw is RandomAccess) {
+        object : AbstractIterator<JMap>() {
+            private var cursor = 0
 
-        @Suppress("UNCHECKED_CAST")
-        override fun computeNext() {
-            while (rawIter.hasNext()) {
-                val item = rawIter.next()
-                if (item is Map<*, *>) {
-                    setNext(item as JMap)
-                    return
+            @Suppress("UNCHECKED_CAST")
+            override fun computeNext() {
+                while (cursor < raw.size) {
+                    val item = raw[cursor++]
+                    if (item is Map<*, *>) {
+                        setNext(item as JMap)
+                        return
+                    }
                 }
+                done()
             }
-            done()
+        }
+    } else {
+        object : AbstractIterator<JMap>() {
+            private val rawIter = raw.iterator()
+
+            @Suppress("UNCHECKED_CAST")
+            override fun computeNext() {
+                while (rawIter.hasNext()) {
+                    val item = rawIter.next()
+                    if (item is Map<*, *>) {
+                        setNext(item as JMap)
+                        return
+                    }
+                }
+                done()
+            }
         }
     }
 }
 
 /**
  * Live read-only [List] view filtering and converting elements of [raw] via [convert]:
- * - Sequential iteration (`.asSequence()`, `for`) streams directly over [raw] in O(N).
+ * - Sequential iteration (`.asSequence()`, `for`) streams directly over [raw] in O(N)
+ *   using zero-iterator indexed scanning on [RandomAccess] lists and `iterator()` otherwise.
  * - [isEmpty] short-circuits on the first matching element.
  * - Indexed access (`size`, `get`) materializes converted values lazily once so repeated
  *   random lookups run in O(1) without re-running [convert].
@@ -865,10 +1055,20 @@ private class FilteredValueList<V : Any>(
 ) : AbstractList<V>() {
     private val materialized: ArrayList<V> by lazy {
         val out = ArrayList<V>(raw.size)
-        for (item in raw) {
-            if (item != null) {
-                val converted = convert(item)
-                if (converted != null) out.add(converted)
+        if (raw is RandomAccess) {
+            for (i in raw.indices) {
+                val item = raw[i]
+                if (item != null) {
+                    val converted = convert(item)
+                    if (converted != null) out.add(converted)
+                }
+            }
+        } else {
+            for (item in raw) {
+                if (item != null) {
+                    val converted = convert(item)
+                    if (converted != null) out.add(converted)
+                }
             }
         }
         out
@@ -878,6 +1078,13 @@ private class FilteredValueList<V : Any>(
         get() = materialized.size
 
     override fun isEmpty(): Boolean {
+        if (raw is RandomAccess) {
+            for (i in raw.indices) {
+                val item = raw[i]
+                if (item != null && convert(item) != null) return false
+            }
+            return true
+        }
         for (item in raw) {
             if (item != null && convert(item) != null) return false
         }
@@ -886,19 +1093,37 @@ private class FilteredValueList<V : Any>(
 
     override fun get(index: Int): V = materialized[index]
 
-    override fun iterator(): Iterator<V> = object : AbstractIterator<V>() {
-        private val rawIter = raw.iterator()
+    override fun iterator(): Iterator<V> = if (raw is RandomAccess) {
+        object : AbstractIterator<V>() {
+            private var cursor = 0
 
-        override fun computeNext() {
-            while (rawIter.hasNext()) {
-                val item = rawIter.next() ?: continue
-                val converted = convert(item)
-                if (converted != null) {
-                    setNext(converted)
-                    return
+            override fun computeNext() {
+                while (cursor < raw.size) {
+                    val item = raw[cursor++] ?: continue
+                    val converted = convert(item)
+                    if (converted != null) {
+                        setNext(converted)
+                        return
+                    }
                 }
+                done()
             }
-            done()
+        }
+    } else {
+        object : AbstractIterator<V>() {
+            private val rawIter = raw.iterator()
+
+            override fun computeNext() {
+                while (rawIter.hasNext()) {
+                    val item = rawIter.next() ?: continue
+                    val converted = convert(item)
+                    if (converted != null) {
+                        setNext(converted)
+                        return
+                    }
+                }
+                done()
+            }
         }
     }
 }
