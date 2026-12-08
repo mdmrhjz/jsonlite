@@ -2,16 +2,16 @@ package jsonlite
 
 /** Describes how a single value changed between two JSON structures. */
 enum class DiffKind {
-    /** A new map key or trailing list element was added (written via [putAt]). */
+    /** A new map key or trailing list element was added. */
     ADDED,
 
     /** An existing map key or list element was removed. */
     REMOVED,
 
-    /** An existing scalar or container value was replaced. */
+    /** An existing scalar, container, or root value was replaced. */
     CHANGED,
 
-    /** A new element was inserted into a list at its target index (shifting subsequent elements). */
+    /** A new element was inserted into a list at its post-insertion index (shifting subsequent elements). */
     INSERTED
 }
 
@@ -33,12 +33,13 @@ enum class ListDiffMode {
  * Represents a single structural difference at [path].
  *
  * @property path Unambiguous path to the affected field or list element (keys containing dots
- * or special characters are automatically quoted, e.g., `hosts."192.168.1.1".port`).
+ * or special characters are automatically quoted, e.g., `hosts."192.168.1.1".port`; root array
+ * diffs start with `[i]`; incompatible root scalar/container changes use `""`).
  * @property kind Whether the entry was added, removed, changed, or inserted.
- * @property oldValue Value in the source map (`null` for [DiffKind.ADDED]/[DiffKind.INSERTED]).
- * @property newValue Value in the target map (`null` for [DiffKind.REMOVED]).
+ * @property oldValue Value in the source structure (`null` for [DiffKind.ADDED]/[DiffKind.INSERTED]).
+ * @property newValue Value in the target structure (`null` for [DiffKind.REMOVED]).
  */
-data class MapDiff(
+data class JsonDiff(
     val path: String,
     val kind: DiffKind,
     val oldValue: Any?,
@@ -89,23 +90,45 @@ private sealed interface DiffFrame {
  *
  * - Keys present with `null` values are distinguished from absent keys.
  * - Numbers are compared by mathematical value (`1 == 1L == 1.0 == JsonNumber("1.00")`).
- * - Because `jsonlite` uses zero reflection, non-`Map`/`List` objects (e.g., Kotlin `data class`
- *   values placed directly in a map) are compared as opaque leaves via `==`; map domain objects
- *   to [JMap] at boundaries for field-level diffs.
+ * - Because `jsonlite` uses no reflection, non-`Map`/`List` objects (such as Kotlin `data class`
+ *   values placed directly in a map) are compared as opaque leaves via `==`.
  * - Keys containing dots, brackets, quotes, or backslashes are quoted automatically
  *   so [applyDiff] round-trips losslessly.
  *
  * @param other Target map to compare against.
  * @param listMode List comparison strategy ([ListDiffMode.INDEX] by default, or [ListDiffMode.LCS]).
- * @param matchBy Optional identity extractor for objects inside lists when using [ListDiffMode.LCS]
- * (e.g., `{ it["id"] }`) so moved/shifted objects still produce fine-grained field diffs.
+ * @param matchBy Optional [JsonScope] identity extractor for objects inside lists when using
+ * [ListDiffMode.LCS] (e.g., `{ it["id"] }` or `{ it.str("meta.sku") }`).
  */
 fun JMap.diff(
     other: JMap,
     listMode: ListDiffMode = ListDiffMode.INDEX,
-    matchBy: ((JMap) -> Any?)? = null
-): List<MapDiff> {
-    val result = ArrayList<MapDiff>()
+    matchBy: (JsonScope.(JMap) -> Any?)? = null
+): List<JsonDiff> = diffAny(this, other, listMode, matchBy)
+
+/**
+ * Computes a structural diff between this list of JSON objects and [other], emitting real
+ * root-array paths (e.g., `"[0].port"`, `"[2]"`).
+ *
+ * @param other Target list of JSON objects to compare against.
+ * @param listMode List comparison strategy ([ListDiffMode.INDEX] by default, or [ListDiffMode.LCS]).
+ * @param matchBy Optional [JsonScope] identity extractor for objects inside lists when using [ListDiffMode.LCS].
+ */
+fun List<JMap>.diff(
+    other: List<JMap>,
+    listMode: ListDiffMode = ListDiffMode.INDEX,
+    matchBy: (JsonScope.(JMap) -> Any?)? = null
+): List<JsonDiff> = diffAny(this, other, listMode, matchBy)
+
+internal fun diffAny(
+    rootLeft: Any?,
+    rootRight: Any?,
+    listMode: ListDiffMode = ListDiffMode.INDEX,
+    matchBy: (JsonScope.(JMap) -> Any?)? = null
+): List<JsonDiff> {
+    if (rootLeft === rootRight) return emptyList()
+
+    val result = ArrayList<JsonDiff>()
     val stack = ArrayList<DiffFrame>()
 
     fun checkEnter(left: Any, right: Any) {
@@ -134,39 +157,43 @@ fun JMap.diff(
 
     fun pushList(left: List<*>, right: List<*>, prefix: String) {
         checkEnter(left, right)
+        val leftRandom = if (left is RandomAccess) left else ArrayList(left)
+        val rightRandom = if (right is RandomAccess) right else ArrayList(right)
         if (listMode == ListDiffMode.LCS) {
             val remainingDepth = (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)
-            val lcs = computeLinearMyersLcs(left, right, matchBy, remainingDepth)
+            val lcs = computeLinearMyersLcs(leftRandom, rightRandom, matchBy, remainingDepth)
 
-            val matchedLeft = BooleanArray(left.size)
-            val matchedRight = BooleanArray(right.size)
+            val matchedLeft = BooleanArray(leftRandom.size)
+            val matchedRight = BooleanArray(rightRandom.size)
             for (k in 0 until lcs.count) {
                 matchedLeft[lcs.leftIdx[k]] = true
                 matchedRight[lcs.rightIdx[k]] = true
             }
 
             // 1. Emit removals using source indices
-            for (li in left.indices) {
+            for (li in leftRandom.indices) {
                 if (!matchedLeft[li]) {
-                    result += MapDiff("$prefix[$li]", DiffKind.REMOVED, left[li], null)
+                    result += JsonDiff("$prefix[$li]", DiffKind.REMOVED, leftRandom[li], null)
                 }
             }
 
             // 2. Emit insertions using post-alignment target indices
-            for (rj in right.indices) {
+            for (rj in rightRandom.indices) {
                 if (!matchedRight[rj]) {
-                    result += MapDiff("$prefix[$rj]", DiffKind.INSERTED, null, right[rj])
+                    result += JsonDiff("$prefix[$rj]", DiffKind.INSERTED, null, rightRandom[rj])
                 }
             }
 
             // 3. Queue nested diffs for matched pairs using post-alignment target indices
             if (lcs.count > 0) {
-                stack += DiffFrame.MatchedListFrame(left, right, prefix, lcs.leftIdx, lcs.rightIdx, lcs.count)
+                stack += DiffFrame.MatchedListFrame(
+                    leftRandom, rightRandom, prefix, lcs.leftIdx, lcs.rightIdx, lcs.count
+                )
             }
         } else {
-            val maxLen = maxOf(left.size, right.size)
+            val maxLen = maxOf(leftRandom.size, rightRandom.size)
             if (maxLen > 0) {
-                stack += DiffFrame.IndexListFrame(left, right, prefix, maxLen)
+                stack += DiffFrame.IndexListFrame(leftRandom, rightRandom, prefix, maxLen)
             }
         }
     }
@@ -177,12 +204,12 @@ fun JMap.diff(
             left is Map<*, *> && right is Map<*, *> -> pushMap(left, right, path)
             left is List<*> && right is List<*> -> pushList(left, right, path)
             !jsonValuesEqual(left, right, (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)) -> {
-                result += MapDiff(path, DiffKind.CHANGED, left, right)
+                result += JsonDiff(path, DiffKind.CHANGED, left, right)
             }
         }
     }
 
-    pushMap(this, other, prefix = "")
+    diffValues(rootLeft, rootRight, path = "")
 
     while (stack.isNotEmpty()) {
         when (val frame = stack.last()) {
@@ -196,7 +223,7 @@ fun JMap.diff(
                     val key = if (rawKey == null) continue else if (rawKey is String) rawKey else rawKey.toString()
 
                     if (!inRight) {
-                        result += MapDiff(appendKeyPath(frame.prefix, key), DiffKind.REMOVED, entry.value, null)
+                        result += JsonDiff(appendKeyPath(frame.prefix, key), DiffKind.REMOVED, entry.value, null)
                     } else {
                         val lv = entry.value
                         val rv = frame.right[rawKey]
@@ -205,7 +232,7 @@ fun JMap.diff(
                                 lv is Map<*, *> && rv is Map<*, *> -> pushMap(lv, rv, appendKeyPath(frame.prefix, key))
                                 lv is List<*> && rv is List<*> -> pushList(lv, rv, appendKeyPath(frame.prefix, key))
                                 !jsonValuesEqual(lv, rv, (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)) -> {
-                                    result += MapDiff(appendKeyPath(frame.prefix, key), DiffKind.CHANGED, lv, rv)
+                                    result += JsonDiff(appendKeyPath(frame.prefix, key), DiffKind.CHANGED, lv, rv)
                                 }
                             }
                         }
@@ -222,7 +249,7 @@ fun JMap.diff(
                             val rawKey = entry.key ?: continue
                             if (!frame.left.containsKey(rawKey)) {
                                 val key = if (rawKey is String) rawKey else rawKey.toString()
-                                result += MapDiff(appendKeyPath(frame.prefix, key), DiffKind.ADDED, null, entry.value)
+                                result += JsonDiff(appendKeyPath(frame.prefix, key), DiffKind.ADDED, null, entry.value)
                             }
                         }
                     }
@@ -237,8 +264,8 @@ fun JMap.diff(
                     val inRight = i < frame.right.size
 
                     when {
-                        !inLeft && inRight -> result += MapDiff("${frame.prefix}[$i]", DiffKind.ADDED, null, frame.right[i])
-                        inLeft && !inRight -> result += MapDiff("${frame.prefix}[$i]", DiffKind.REMOVED, frame.left[i], null)
+                        !inLeft && inRight -> result += JsonDiff("${frame.prefix}[$i]", DiffKind.ADDED, null, frame.right[i])
+                        inLeft && !inRight -> result += JsonDiff("${frame.prefix}[$i]", DiffKind.REMOVED, frame.left[i], null)
                         else -> {
                             val lv = frame.left[i]
                             val rv = frame.right[i]
@@ -247,7 +274,7 @@ fun JMap.diff(
                                     lv is Map<*, *> && rv is Map<*, *> -> pushMap(lv, rv, "${frame.prefix}[$i]")
                                     lv is List<*> && rv is List<*> -> pushList(lv, rv, "${frame.prefix}[$i]")
                                     !jsonValuesEqual(lv, rv, (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)) -> {
-                                        result += MapDiff("${frame.prefix}[$i]", DiffKind.CHANGED, lv, rv)
+                                        result += JsonDiff("${frame.prefix}[$i]", DiffKind.CHANGED, lv, rv)
                                     }
                                 }
                             }
@@ -308,15 +335,15 @@ private data class MiddleSnake(val x0: Int, val y0: Int, val x1: Int, val y1: In
 /**
  * Computes an exact optimal ascending set of `(leftIndex, rightIndex)` LCS matches
  * in O(N + M) memory using:
- * 1. Separate dense-ID maps for `matchBy` identities vs values (zero wrapper objects)
- * 2. Primitive `BooleanArray` / `IntArray` absent-element pruning (zero `Int` boxing)
+ * 1. Separate dense-ID maps for `matchBy` identities vs values
+ * 2. Primitive `BooleanArray` / `IntArray` absent-element pruning
  * 3. Outer prefix/suffix trimming before lazy Myers buffer allocation
  */
 @Suppress("UNCHECKED_CAST")
 private fun computeLinearMyersLcs(
     left: List<*>,
     right: List<*>,
-    matchBy: ((JMap) -> Any?)?,
+    matchBy: (JsonScope.(JMap) -> Any?)?,
     maxDepth: Int
 ): LcsMatches {
     if (left.isEmpty() || right.isEmpty()) return EMPTY_LCS_MATCHES
@@ -330,7 +357,7 @@ private fun computeLinearMyersLcs(
         val item = left[i]
         var denseId = -1
         if (matchBy != null && item is Map<*, *>) {
-            val rawId = matchBy(item as JMap)
+            val rawId = JsonScope.Default.matchBy(item as JMap)
             if (rawId != null) {
                 val canon = canonicalizeKey(rawId, maxDepth)
                 if (canon != null) {
@@ -356,7 +383,7 @@ private fun computeLinearMyersLcs(
         var denseId: Int? = null
         var usedIdentity = false
         if (matchBy != null && item is Map<*, *>) {
-            val rawId = matchBy(item as JMap)
+            val rawId = JsonScope.Default.matchBy(item as JMap)
             if (rawId != null) {
                 val canon = canonicalizeKey(rawId, maxDepth)
                 if (canon != null) {
@@ -564,50 +591,142 @@ private fun computeLinearMyersLcs(
 }
 
 // -----------------------------------------------------------------------------
-// Atomic applyDiff
+// Atomic applyDiff (JMMap, MutableList<JMMap>, and Json.applyDiff)
 // -----------------------------------------------------------------------------
 
 /**
- * Atomically applies a list of [MapDiff] operations to this map in place and returns `this`.
+ * Atomically applies a list of [JsonDiff] operations to this map in place and returns `this`.
  *
  * All operations are staged on a full [deepCopy] (O(document) time and memory) and
  * committed only if every step succeeds. If any path is invalid, conflicts with an existing
- * scalar/container, or exceeds padding limits, an exception is thrown and this map remains
- * completely untouched.
+ * scalar/container, targets a missing/non-list parent for [DiffKind.INSERTED], or is out of
+ * bounds, an exception is thrown and this map remains completely untouched.
+ *
+ * **Negative `INSERTED` indices:** [DiffKind.INSERTED] resolves negative indices against the
+ * post-insertion list length (`size + 1 + idx`), so `-1` appends to the end (even on `[]`) and
+ * `-2` inserts before the last element. Non-negative insertions run in ascending index order,
+ * followed by negative insertions in caller-supplied order.
  *
  * **Reference note:** While the top-level receiver identity stays unchanged, committing the
- * staged copy replaces every nested map and list inside it with new instances. Any previously
- * saved references to child containers (e.g., `val profile = doc["profile"]`) will continue to
- * point to the old unpatched objects.
- *
- * Within each path depth (shallowest first):
- * 1. Map removals execute, and list removals execute in descending index order per list.
- * 2. List insertions ([DiffKind.INSERTED]) execute in ascending index order per list.
- * 3. Additions ([DiffKind.ADDED]) and changes ([DiffKind.CHANGED]) write deep-copied values.
+ * staged copy replaces every nested map and list inside it with new instances.
  */
-fun JMMap.applyDiff(diffs: List<MapDiff>): JMMap {
+fun JMMap.applyDiff(diffs: List<JsonDiff>): JMMap {
     if (diffs.isEmpty()) return this
 
-    // Parse all paths upfront before copying or mutating
-    val parsed = diffs.map { it to parseWritePath(it.path) }
-
-    // Stage all mutations on an isolated working copy for all-or-nothing atomicity
+    val parsed = diffs.map { it to parseWritePath(it.path, requireLeadingKey = true) }
     val working = this.deepCopy()
+    applyParsedDiffsToRoot(working, parsed, requireMapRootElements = false)
+
+    this.clear()
+    this.putAll(working)
+    return this
+}
+
+/**
+ * Atomically applies a list of root-array [JsonDiff] operations to this mutable list of JSON
+ * objects in place and returns `this`.
+ *
+ * Every path must begin with an array index (e.g., `"[0].port"`, `"[-1]"`). Any root-level
+ * insertion, addition, or replacement whose `newValue` is not a `Map` (or attempts to pad
+ * `null` gaps at root level) throws an exception and leaves this list untouched.
+ */
+@Suppress("UNCHECKED_CAST")
+fun MutableList<JMMap>.applyDiff(diffs: List<JsonDiff>): MutableList<JMMap> {
+    if (diffs.isEmpty()) return this
+
+    val parsed = diffs.map { diff ->
+        val steps = parseWritePath(diff.path, requireLeadingKey = false)
+        require(steps.first() is WriteStep.Index) {
+            "Write path on a JSON array must start with an index: '${diff.path}'"
+        }
+        if (steps.size == 1 && (diff.kind == DiffKind.INSERTED || diff.kind == DiffKind.ADDED || diff.kind == DiffKind.CHANGED)) {
+            if (diff.newValue !is Map<*, *>) {
+                throw IllegalStateException(
+                    "Cannot write non-object ${diff.newValue?.let { it::class.simpleName } ?: "null"} into MutableList<JMMap> at '${diff.path}'"
+                )
+            }
+        }
+        diff to steps
+    }
+
+    val working = deepCopyBounded(this, MAX_TRAVERSAL_DEPTH) as MutableList<Any?>
+    applyParsedDiffsToRoot(working, parsed, requireMapRootElements = true)
+
+    this.clear()
+    this.addAll(working as List<JMMap>)
+    return this
+}
+
+@Suppress("UNCHECKED_CAST")
+internal fun applyDiffAny(target: Any?, diffs: List<JsonDiff>): Any? {
+    if (diffs.isEmpty()) return deepCopyBounded(target, MAX_TRAVERSAL_DEPTH)
+
+    // Handle root-level replacement (path == "")
+    val hasRootOp = diffs.any { it.path.isEmpty() }
+    if (hasRootOp) {
+        require(diffs.size == 1 && diffs[0].kind == DiffKind.CHANGED) {
+            "Root-level diff (path == \"\") must be a single CHANGED operation"
+        }
+        return deepCopyBounded(diffs[0].newValue, MAX_TRAVERSAL_DEPTH)
+    }
+
+    return when (target) {
+        is Map<*, *> -> {
+            val parsed = diffs.map { it to parseWritePath(it.path, requireLeadingKey = true) }
+            val working = deepCopyBounded(target, MAX_TRAVERSAL_DEPTH) as JMMap
+            applyParsedDiffsToRoot(working, parsed, requireMapRootElements = false)
+            working
+        }
+        is List<*> -> {
+            val parsed = diffs.map { diff ->
+                val steps = parseWritePath(diff.path, requireLeadingKey = false)
+                require(steps.first() is WriteStep.Index) {
+                    "Write path on a JSON array must start with an index: '${diff.path}'"
+                }
+                diff to steps
+            }
+            val working = deepCopyBounded(target, MAX_TRAVERSAL_DEPTH) as MutableList<Any?>
+            applyParsedDiffsToRoot(working, parsed, requireMapRootElements = false)
+            working
+        }
+        else -> throw IllegalStateException(
+            "Cannot apply nested diff path '${diffs[0].path}' to non-container root (${target?.let { it::class.simpleName } ?: "null"})"
+        )
+    }
+}
+
+private class ListRemovalBucket(
+    val list: MutableList<Any?>,
+    val indices: LinkedHashSet<Int> = LinkedHashSet()
+)
+
+private class ListInsertionBucket(
+    val list: MutableList<Any?>,
+    val nonNegative: ArrayList<Pair<Int, Any?>> = ArrayList(),
+    val negative: ArrayList<Pair<Int, Any?>> = ArrayList()
+)
+
+private fun applyParsedDiffsToRoot(
+    working: Any,
+    parsed: List<Pair<JsonDiff, List<WriteStep>>>,
+    requireMapRootElements: Boolean
+) {
     val byDepth = parsed.groupBy { it.second.size }
 
     for (depth in byDepth.keys.sorted()) {
         val group = byDepth.getValue(depth)
 
-        // 1. Resolve and apply REMOVED operations at this depth
+        // 1. Resolve and apply REMOVED operations at this depth (O(1) parent-path bucketing)
         val mapRemovals = ArrayList<RemovalTarget.MapEntry>()
-        val listRemovals = IdentityBuckets<MutableList<Any?>, MutableSet<Int>>()
+        val listRemovals = LinkedHashMap<Any, ListRemovalBucket>()
 
         for ((diff, steps) in group) {
             if (diff.kind != DiffKind.REMOVED) continue
-            when (val target = working.resolveRemovalTarget(steps)) {
+            when (val target = resolveRemovalTargetWithKey(working, steps)) {
                 is RemovalTarget.MapEntry -> mapRemovals += target
                 is RemovalTarget.ListItem -> {
-                    listRemovals.getOrPut(target.list) { LinkedHashSet() }.add(target.index)
+                    listRemovals.getOrPut(target.parentKey) { ListRemovalBucket(target.list) }
+                        .indices.add(target.index)
                 }
                 null -> Unit
             }
@@ -616,59 +735,55 @@ fun JMMap.applyDiff(diffs: List<MapDiff>): JMMap {
         for (entry in mapRemovals) {
             entry.map.remove(entry.key)
         }
-        listRemovals.forEach { list, indices ->
-            indices.sortedDescending().forEach { idx ->
+        for (bucket in listRemovals.values) {
+            val list = bucket.list
+            bucket.indices.sortedDescending().forEach { idx ->
                 if (idx in list.indices) list.removeAt(idx)
             }
         }
 
-        // 2. Resolve and apply INSERTED operations in ascending index order per list
-        val listInsertions = IdentityBuckets<MutableList<Any?>, MutableList<Pair<Int, Any?>>>()
+        // 2. Resolve and apply INSERTED operations:
+        //    non-negative indices in ascending order, then negative indices in caller order (size + 1 + idx)
+        val listInsertions = LinkedHashMap<Any, ListInsertionBucket>()
         for ((diff, steps) in group) {
             if (diff.kind != DiffKind.INSERTED) continue
-            val (list, idx) = working.resolveListParent(steps) ?: continue
-            listInsertions.getOrPut(list) { ArrayList() }.add(idx to Json.copy(diff.newValue))
-        }
-
-        listInsertions.forEach { list, entries ->
-            entries.sortedBy { it.first }.forEach { (idx, value) ->
-                val clamped = idx.coerceIn(0, list.size)
-                list.add(clamped, value)
+            val resolvedParent = resolveListParentOrThrowWithKey(working, steps, diff.path)
+            val bucket = listInsertions.getOrPut(resolvedParent.parentKey) {
+                ListInsertionBucket(resolvedParent.list)
+            }
+            val copiedVal = deepCopyBounded(diff.newValue, MAX_TRAVERSAL_DEPTH)
+            if (resolvedParent.rawIndex >= 0) {
+                bucket.nonNegative.add(resolvedParent.rawIndex to copiedVal)
+            } else {
+                bucket.negative.add(resolvedParent.rawIndex to copiedVal)
             }
         }
 
-        // 3. Apply ADDED and CHANGED operations with deep-copied values
-        for ((diff, _) in group) {
+        for (bucket in listInsertions.values) {
+            val list = bucket.list
+            if (bucket.nonNegative.isNotEmpty()) {
+                bucket.nonNegative.sortBy { it.first }
+                for ((idx, value) in bucket.nonNegative) {
+                    val slot = resolveInsertIndex(list.size, idx)
+                    list.add(slot, value)
+                }
+            }
+            for ((idx, value) in bucket.negative) {
+                val slot = resolveInsertIndex(list.size, idx)
+                list.add(slot, value)
+            }
+        }
+
+        // 3. Apply ADDED and CHANGED operations reusing already-parsed steps
+        for ((diff, steps) in group) {
             if (diff.kind == DiffKind.ADDED || diff.kind == DiffKind.CHANGED) {
-                working.putAt(diff.path, Json.copy(diff.newValue))
+                putAtSteps(
+                    root = working,
+                    steps = steps,
+                    value = deepCopyBounded(diff.newValue, MAX_TRAVERSAL_DEPTH),
+                    allowListNullPadding = !(requireMapRootElements && steps.size == 1)
+                )
             }
         }
-    }
-
-    // Commit atomically in place
-    this.clear()
-    this.putAll(working)
-    return this
-}
-
-/**
- * Reference-identity bucket map (`===`) that groups entries by object instance rather than
- * structural equality (`==`), preventing distinct mutable containers with identical contents
- * from colliding.
- */
-private class IdentityBuckets<K : Any, V> {
-    private val entries = ArrayList<Pair<K, V>>()
-
-    fun getOrPut(key: K, defaultValue: () -> V): V {
-        for ((existingKey, value) in entries) {
-            if (existingKey === key) return value
-        }
-        val created = defaultValue()
-        entries += key to created
-        return created
-    }
-
-    fun forEach(action: (K, V) -> Unit) {
-        for ((k, v) in entries) action(k, v)
     }
 }

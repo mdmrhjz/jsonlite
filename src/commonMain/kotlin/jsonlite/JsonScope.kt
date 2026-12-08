@@ -1,17 +1,16 @@
 package jsonlite
 
 /**
- * Opt-in scope providing path navigation, typed accessors, and lazy tree walking on nullable
- * `Any?` values (such as [Json.parseAny] results and root-level arrays) without polluting global
- * IDE autocompletion.
+ * Opt-in read-only scope providing path navigation, typed accessors, collection views, and lazy
+ * tree walking on nullable `Any?` values (such as [Json.parseAny] or [Json.parseArray] results)
+ * without polluting global IDE autocompletion.
  *
- * JSON-object extensions on [JMap] are available directly at top level; [ShapeBuilder] and join
- * key extractors inherit [JsonScope] automatically so you rarely need to write [withJson] inside
- * `jsonlite` blocks.
+ * JSON-object extensions on [JMap] are available directly at top level; [ShapeBuilder], join key
+ * extractors, and [diff] `matchBy` lambdas inherit [JsonScope] automatically.
  *
  * Example:
  * ```kotlin
- * val root = Json.parseAny("""[{"user": {"name": "Ada"}}]""")
+ * val root = Json.parseArray("""[{"user": {"name": "Ada"}}]""")
  * val name = withJson { root.str("[0].user.name") } // "Ada"
  * ```
  */
@@ -62,33 +61,51 @@ interface JsonScope {
     fun Any?.obj(path: String): JMap? = evalObj(this, path)
 
     /**
-     * Returns a lightweight read-only [List] view of all JSON object maps in the list at [path],
-     * ignoring non-map elements. Chain `.asSequence()` for zero-allocation lazy pipelines.
+     * Returns a live read-only [List] view of all JSON object maps in the list at [path],
+     * skipping non-map elements. Defaults to `""` (this root list).
      */
-    fun Any?.objs(path: String): List<JMap> = evalObjs(this, path)
+    fun Any?.objs(path: String = ""): List<JMap> = evalObjs(this, path)
 
-    /** Returns a zero-copy read-only [Map] view of all [String] entries at [path] (defaults to `""`). */
+    /** Returns a live read-only [List] view of all [String] elements at [path] (defaults to `""`). */
+    fun Any?.strList(path: String = ""): List<String> = evalStrList(this, path)
+
+    /** Returns a live read-only [List] view of all exact [Int] elements at [path] (defaults to `""`). */
+    fun Any?.intList(path: String = ""): List<Int> = evalIntList(this, path)
+
+    /** Returns a live read-only [List] view of all exact [Long] elements at [path] (defaults to `""`). */
+    fun Any?.longList(path: String = ""): List<Long> = evalLongList(this, path)
+
+    /** Returns a live read-only [List] view of all finite [Double] elements at [path] (defaults to `""`). */
+    fun Any?.dblList(path: String = ""): List<Double> = evalDblList(this, path)
+
+    /** Returns a live read-only [List] view of all lossless [JsonNumber] elements at [path] (defaults to `""`). */
+    fun Any?.numList(path: String = ""): List<JsonNumber> = evalNumList(this, path)
+
+    /** Returns a live read-only [List] view of all [Boolean] elements at [path] (defaults to `""`). */
+    fun Any?.boolList(path: String = ""): List<Boolean> = evalBoolList(this, path)
+
+    /** Returns a live read-only [Map] view of all [String] entries at [path] (defaults to `""`). */
     fun Any?.strMap(path: String = ""): Map<String, String> = evalStrMap(this, path)
 
-    /** Returns a zero-copy read-only [Map] view of all exact [Int] entries at [path] (defaults to `""`). */
+    /** Returns a live read-only [Map] view of all exact [Int] entries at [path] (defaults to `""`). */
     fun Any?.intMap(path: String = ""): Map<String, Int> = evalIntMap(this, path)
 
-    /** Returns a zero-copy read-only [Map] view of all exact [Long] entries at [path] (defaults to `""`). */
+    /** Returns a live read-only [Map] view of all exact [Long] entries at [path] (defaults to `""`). */
     fun Any?.longMap(path: String = ""): Map<String, Long> = evalLongMap(this, path)
 
-    /** Returns a zero-copy read-only [Map] view of all finite [Double] entries at [path] (defaults to `""`). */
+    /** Returns a live read-only [Map] view of all finite [Double] entries at [path] (defaults to `""`). */
     fun Any?.dblMap(path: String = ""): Map<String, Double> = evalDblMap(this, path)
 
-    /** Returns a zero-copy read-only [Map] view of all lossless [JsonNumber] entries at [path] (defaults to `""`). */
+    /** Returns a live read-only [Map] view of all lossless [JsonNumber] entries at [path] (defaults to `""`). */
     fun Any?.numMap(path: String = ""): Map<String, JsonNumber> = evalNumMap(this, path)
 
-    /** Returns a zero-copy read-only [Map] view of all [Boolean] entries at [path] (defaults to `""`). */
+    /** Returns a live read-only [Map] view of all [Boolean] entries at [path] (defaults to `""`). */
     fun Any?.boolMap(path: String = ""): Map<String, Boolean> = evalBoolMap(this, path)
 
-    /** Returns a zero-copy read-only [Map] view of all JSON array entries at [path] (defaults to `""`). */
+    /** Returns a live read-only [Map] view of all JSON array entries at [path] (defaults to `""`). */
     fun Any?.listMap(path: String = ""): Map<String, List<Any?>> = evalListMap(this, path)
 
-    /** Returns a zero-copy read-only [Map] view of all nested [JMap] entries at [path] (defaults to `""`). */
+    /** Returns a live read-only [Map] view of all nested [JMap] entries at [path] (defaults to `""`). */
     fun Any?.objMap(path: String = ""): Map<String, JMap> = evalObjMap(this, path)
 
     /**
@@ -118,12 +135,12 @@ interface JsonScope {
      */
     fun Any?.findAll(key: String): List<Any?> = evalFindAllSequence(this, key).toList()
 
-    /** Default singleton [JsonScope] instance used by [withJson] and join key extractors. */
+    /** Default singleton [JsonScope] instance used by [withJson], join extractors, and [diff] `matchBy`. */
     companion object Default : JsonScope
 }
 
 /**
  * Executes [block] with [JsonScope] as the receiver, bringing `Any?` JSON path navigation,
- * typed accessors, and lazy tree walking into scope.
+ * typed accessors, collection views, and lazy tree walking into scope.
  */
 inline fun <R> withJson(block: JsonScope.() -> R): R = JsonScope.Default.block()

@@ -1,17 +1,7 @@
 package jsonlite
 
-/**
- * Parses a JSON string whose top-level value must be a JSON object (`{ ... }`).
- *
- * Accepts an optional leading UTF-8 BOM (`\uFEFF`). Uses an iterative heap-stack parser
- * so deep or hostile inputs never cause a `StackOverflowError`.
- *
- * @param json Raw JSON text.
- * @param options Parser configuration (max nesting depth, number precision mode, surrogate handling).
- * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an object.
- */
 @Suppress("UNCHECKED_CAST")
-fun parseJsonObject(json: String, options: JsonParseOptions = JsonParseOptions()): JMMap {
+internal fun parseJsonObjectImpl(json: String, options: JsonParseOptions): JMMap {
     val value = JsonParser(json, options).parseRoot()
     return value as? JMMap
         ?: throw JsonParseException(
@@ -20,26 +10,18 @@ fun parseJsonObject(json: String, options: JsonParseOptions = JsonParseOptions()
         )
 }
 
-/** Convenience overload specifying only [maxDepth]. */
-fun parseJsonObject(json: String, maxDepth: Int): JMMap =
-    parseJsonObject(json, JsonParseOptions(maxDepth = maxDepth))
+@Suppress("UNCHECKED_CAST")
+internal fun parseJsonArrayImpl(json: String, options: JsonParseOptions): MutableList<Any?> {
+    val value = JsonParser(json, options).parseRoot()
+    return value as? MutableList<Any?>
+        ?: throw JsonParseException(
+            "Expected top-level JSON array, got ${value?.let { it::class.simpleName } ?: "null"}",
+            position = 0
+        )
+}
 
-/**
- * Parses any valid JSON value (object, array, string, number, boolean, or `null`).
- *
- * Accepts an optional leading UTF-8 BOM (`\uFEFF`). Uses an iterative heap-stack parser
- * so deep or hostile inputs never cause a `StackOverflowError`.
- *
- * @param json Raw JSON text.
- * @param options Parser configuration (max nesting depth, number precision mode, surrogate handling).
- * @throws JsonParseException if the input is malformed or exceeds `maxDepth`.
- */
-fun parseJsonAny(json: String, options: JsonParseOptions = JsonParseOptions()): Any? =
+internal fun parseJsonAnyImpl(json: String, options: JsonParseOptions): Any? =
     JsonParser(json, options).parseRoot()
-
-/** Convenience overload specifying only [maxDepth]. */
-fun parseJsonAny(json: String, maxDepth: Int): Any? =
-    parseJsonAny(json, JsonParseOptions(maxDepth = maxDepth))
 
 private sealed interface ParseFrame {
     class ObjectFrame(val map: JMMap, var pendingKey: String) : ParseFrame

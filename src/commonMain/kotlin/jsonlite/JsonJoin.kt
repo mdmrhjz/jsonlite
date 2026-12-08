@@ -219,7 +219,7 @@ private class JoinBucket(val rows: ArrayList<JMap>)
 private fun compileJoinPathExtractor(path: String): JsonScope.(JMap) -> Any? {
     if (isSimpleKey(path)) return { it[path] }
     val steps = parseReadPath(path) ?: return { null }
-    return { evalSteps(it, steps, 0) }
+    return { evalSteps(it, steps) }
 }
 
 @Suppress("UNCHECKED_CAST")
@@ -329,6 +329,9 @@ private class JoinedEntrySet(
     private val joined: JMap?
 ) : AbstractSet<Map.Entry<String, Any?>>() {
     override val size: Int get() = baseEntries.size + 1
+
+    override fun contains(element: Map.Entry<String, Any?>): Boolean =
+        if (element.key == alias) element.value == joined else baseEntries.contains(element)
 
     override fun iterator(): Iterator<Map.Entry<String, Any?>> =
         object : Iterator<Map.Entry<String, Any?>> {

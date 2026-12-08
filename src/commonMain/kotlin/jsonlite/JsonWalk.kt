@@ -9,7 +9,7 @@ package jsonlite
  * Lazily walks every node in this JSON object tree in iterative pre-order DFS.
  *
  * Path strings are constructed lazily only when [JsonNode.path] is accessed, avoiding
- * string allocations for skipped nodes.
+ * string allocations for skipped nodes. Entries with `null` map keys are skipped.
  *
  * Iterates live over the underlying maps and lists without snapshotting; do not mutate the
  * document while consuming the sequence (materialize via `.toList()` first if you plan to mutate).
@@ -118,7 +118,7 @@ private sealed interface WalkFrame {
     class ListFrame(
         override val container: Any,
         override val link: PathLink?,
-        val items: List<*>,
+        val iterator: Iterator<*>,
         var index: Int = 0
     ) : WalkFrame
 }
@@ -147,8 +147,9 @@ internal fun evalWalkSequence(root: Any?): Sequence<JsonNode> = sequence {
                     }
                     i++
                 }
-                if (node.isNotEmpty()) {
-                    stack += WalkFrame.MapFrame(node, link, node.entries.iterator())
+                val iter = node.entries.iterator()
+                if (iter.hasNext()) {
+                    stack += WalkFrame.MapFrame(node, link, iter)
                 }
             }
             is List<*> -> {
@@ -165,8 +166,9 @@ internal fun evalWalkSequence(root: Any?): Sequence<JsonNode> = sequence {
                     }
                     i++
                 }
-                if (node.isNotEmpty()) {
-                    stack += WalkFrame.ListFrame(node, link, node)
+                val iter = node.iterator()
+                if (iter.hasNext()) {
+                    stack += WalkFrame.ListFrame(node, link, iter)
                 }
             }
         }
@@ -183,18 +185,19 @@ internal fun evalWalkSequence(root: Any?): Sequence<JsonNode> = sequence {
                     stack.removeAt(stack.lastIndex)
                 } else {
                     val entry = frame.iterator.next()
-                    val k = entry.key?.toString()
-                    val childLink = if (k != null) PathLink(frame.link, key = k, index = null) else frame.link
+                    val rawKey = entry.key ?: continue
+                    val k = if (rawKey is String) rawKey else rawKey.toString()
+                    val childLink = PathLink(frame.link, key = k, index = null)
                     yield(JsonNode(childLink, key = k, index = null, depth = depth, value = entry.value))
                     pushIfContainer(entry.value, childLink)
                 }
             }
             is WalkFrame.ListFrame -> {
-                if (frame.index == frame.items.size) {
+                if (!frame.iterator.hasNext()) {
                     stack.removeAt(stack.lastIndex)
                 } else {
                     val idx = frame.index++
-                    val item = frame.items[idx]
+                    val item = frame.iterator.next()
                     val childLink = PathLink(frame.link, key = null, index = idx)
                     yield(JsonNode(childLink, key = null, index = idx, depth = depth, value = item))
                     pushIfContainer(item, childLink)
@@ -214,8 +217,7 @@ private sealed interface FindFrame {
 
     class ListFrame(
         override val container: Any,
-        val items: List<*>,
-        var index: Int = 0
+        val iterator: Iterator<*>
     ) : FindFrame
 }
 
@@ -244,8 +246,9 @@ internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> = sequ
                     }
                     i++
                 }
-                if (node.isNotEmpty()) {
-                    stack += FindFrame.MapFrame(node, node.entries.iterator())
+                val iter = node.entries.iterator()
+                if (iter.hasNext()) {
+                    stack += FindFrame.MapFrame(node, iter)
                 }
             }
             is List<*> -> {
@@ -262,8 +265,9 @@ internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> = sequ
                     }
                     i++
                 }
-                if (node.isNotEmpty()) {
-                    stack += FindFrame.ListFrame(node, node)
+                val iter = node.iterator()
+                if (iter.hasNext()) {
+                    stack += FindFrame.ListFrame(node, iter)
                 }
             }
         }
@@ -283,10 +287,10 @@ internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> = sequ
                 }
             }
             is FindFrame.ListFrame -> {
-                if (frame.index == frame.items.size) {
+                if (!frame.iterator.hasNext()) {
                     stack.removeAt(stack.lastIndex)
                 } else {
-                    pushContainer(frame.items[frame.index++])
+                    pushContainer(frame.iterator.next())
                 }
             }
         }

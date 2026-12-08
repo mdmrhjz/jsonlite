@@ -465,7 +465,7 @@ println("First error at: ${firstErrNode?.path}")
 // 2. Compose lazy `findAllSeq` with `withJson` and standard Sequence operators to short-circuit on match #1
 val firstErrEntry = withJson {
     dump.findAllSeq("logs")
-        .flatMap { it.objs("").asSequence() }
+        .flatMap { it.objs().asSequence() }
         .firstOrNull { it.str("level") == "error" }
 }
 println("First error message: ${firstErrEntry?.str("msg")}")

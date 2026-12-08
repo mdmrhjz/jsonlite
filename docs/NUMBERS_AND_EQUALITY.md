@@ -2,7 +2,7 @@
 
 # Numbers, Exact Math & Value Equality
 
-JSON has a single `number` type, while Kotlin Multiplatform runs across JVM, Native, JS, and Wasm with different numeric runtimes. `jsonlite` handles exact integer bounds, arbitrary-precision decimals, and cross-platform numeric equality without external dependencies.
+JSON has a single `number` type, while Kotlin Multiplatform runs across JVM, Native, JS, and Wasm with different numeric runtimes. `jsonlite` handles exact integer bounds, arbitrary-precision decimals, mixed numeric arrays, and cross-platform equality without external dependencies.
 
 ---
 
@@ -22,21 +22,27 @@ JSON has a single `number` type, while Kotlin Multiplatform runs across JVM, Nat
 
 ---
 
-## 2. Exact Decimal Arithmetic (`JsonNumber` & `sumExact`)
+## 2. Exact Decimal Arithmetic (`JsonNumber`, `numList`, `sumExact`)
 
 `JsonNumber(raw: String)` validates RFC 8259 number grammar and supports exact $O(N)$ comparison (`compareTo`, `numericallyEquals`), drift-free `+`, `-`, unary `-`, exact conversions (`toIntOrNull()`, `toLongOrNull()`, `toDoubleOrNull()`), and collection summation (`sum()`, `sumExact(path)`, `sumExactOf { ... }`).
 
 ```kotlin
 val invoice = Json.parseObject(
-    """{"subtotal": 19.95, "tax": 1.05, "txId": 999999999999999999999999999999}""",
+    """{"subtotal": 19.95, "tax": 1.05, "prices": [10, 19.95, 0.05], "txId": 999999999999999999999999999999}""",
     JsonParseOptions(numberMode = NumberMode.EXACT)
 )
 
 val total = invoice.num("subtotal")!! + invoice.num("tax")!! // JsonNumber("21.00")
 val txId  = invoice.num("txId")?.raw                         // "999999999999999999999999999999"
 
+// Mixed numeric arrays ([Int(10), JsonNumber("19.95"), JsonNumber("0.05")]) convert uniformly via numList()
+val listTotal = invoice.numList("prices").sum()              // JsonNumber("30.00")
+
+// Loose Any? values from walk() or findAllSeq() convert cleanly via Json.int / Json.long / Json.dbl / Json.num
+val maxPort = dump.findAllSeq("port").mapNotNull(Json::int).maxOrNull()
+
 // Collection / Sequence exact summation (missing, null, and non-finite entries are skipped)
-val orderTotal = orders.sumExact("amount")                   // e.g., JsonNumber("20.00")
+val orderTotal = orders.sumExact("amount")
 val customTotal = orders.asSequence().sumExactOf { it.num("net") }
 ```
 
@@ -44,13 +50,13 @@ val customTotal = orders.asSequence().sumExactOf { it.num("net") }
 
 - **Lexical `==` vs. Numeric `numericallyEquals`:** `JsonNumber` is a `data class` whose `equals` (`==`) compares exact lexical tokens (`JsonNumber("20.00") != JsonNumber("20")`) so JSON round-tripping stays lossless. Because `+`, `-`, and `sumExact` preserve decimal scale (trailing zeros like `"20.00"`), always compare computed totals by value using `numericallyEquals(...)`, `compareTo(...) == 0`, or `Json.equals(...)`.
 - **100,000-Digit Expansion Safety Limit:** Exact addition/subtraction (`+`, `-`, `sum`, `sumExact`, `sumExactOf`) cap expanded decimal representations at `100,000` digits to prevent OOM on hostile exponents (such as `1e999999999 + 1`). One value exceeding that limit throws `IllegalArgumentException` and aborts the sum. (`compareTo` and `numericallyEquals` do not expand exponent zeros and remain $O(N)$ at any exponent size.)
-- **Strict Non-Wrapping Conversions:** `doc.int()`, `doc.long()`, `JsonNumber.toIntOrNull()`, and `JsonNumber.toLongOrNull()` never silently wrap or saturate. Integral decimals (`5.00`, `1e2`, `-0`) convert cleanly, while fractional (`1.5`) or out-of-range values return `null`.
+- **Strict Non-Wrapping Conversions:** `doc.int()`, `doc.long()`, `Json.int()`, `Json.long()`, `JsonNumber.toIntOrNull()`, and `JsonNumber.toLongOrNull()` never silently wrap or saturate. Integral decimals (`5.00`, `1e2`, `-0`) convert cleanly, while fractional (`1.5`) or out-of-range values return `null`.
 
 ---
 
-## 3. Structural Equality & Grouping (`Json.equals`, `Json.key`)
+## 3. Structural Equality & Canonical Grouping (`Json.equals`, `Json.key`)
 
-Standard Kotlin `Map` equality and `groupBy` treat `1`, `1L`, `1.0`, and `JsonNumber("1.00")` as distinct values. `jsonlite` provides iterative, cycle-safe value equality and canonical hashable keys:
+Standard Kotlin `Map` equality and `groupBy` treat `1`, `1L`, `1.0`, and `JsonNumber("1.00")` as distinct values. `jsonlite` provides iterative, cycle-safe value equality and a public `JsonKey` wrapper:
 
 ```kotlin
 Json.equals(1, 1L)                      // true
@@ -62,11 +68,14 @@ Json.equals(1, "1")                     // false (strict type distinction)
 Json.equals(Double.NaN, Float.NaN)      // true  (consistent across JVM, Native, JS)
 
 // Group or deduplicate untyped mixed-numeric keys safely with Kotlin stdlib
-val byCustomer = rows.groupBy { Json.key(it["customerId"]) }
-val uniqueIds  = rows.distinctBy { Json.key(it["id"]) }
+val byCustomer: Map<JsonKey, List<JMap>> = rows.groupBy { Json.key(it["customerId"]) }
+for ((key, bucket) in byCustomer) {
+    println("customerId=${key.value} -> ${bucket.size} rows") // key.value preserves the original value
+}
+val uniqueIds = rows.distinctBy { Json.key(it["id"]) }
 ```
 
-`diff`, `innerJoin`, and `leftJoin` use the same canonical numeric rules automatically.
+`JsonKey` preserves the original value on `.value`, formats cleanly with `toString()`, and aligns with `Json.equals` across numbers, lists, and maps. `diff`, `innerJoin`, and `leftJoin` apply the same canonical rules automatically.
 
 ---
 

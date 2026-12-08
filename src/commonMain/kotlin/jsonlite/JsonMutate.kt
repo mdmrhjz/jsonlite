@@ -1,6 +1,7 @@
 package jsonlite
 
 private const val MAX_LIST_PADDING = 100_000
+private val ROOT_PARENT_KEY = Any()
 
 private sealed interface CopyFrame {
     val source: Any
@@ -11,11 +12,17 @@ private sealed interface CopyFrame {
         val iterator: Iterator<Map.Entry<*, *>>
     ) : CopyFrame
 
-    class ListFrame(
+    class RandomListFrame(
         override val source: Any,
         val target: MutableList<Any?>,
         val items: List<*>,
         var index: Int = 0
+    ) : CopyFrame
+
+    class IterFrame(
+        override val source: Any,
+        val target: MutableList<Any?>,
+        val iterator: Iterator<*>
     ) : CopyFrame
 
     class ArrayFrame(
@@ -85,35 +92,49 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
         null, is String, is Number, is Boolean, is JsonNumber -> value
         is Map<*, *> -> {
             checkEnterContainer(value)
-            val copy: JMMap = LinkedHashMap(mapCapacity(value.size))
-            if (value.isNotEmpty()) {
-                stack += CopyFrame.MapFrame(value, copy, value.entries.iterator())
+            val iter = value.entries.iterator()
+            val copy: JMMap = if (value is HashMap<*, *>) {
+                LinkedHashMap(mapCapacity(value.size))
+            } else {
+                LinkedHashMap()
+            }
+            if (iter.hasNext()) {
+                stack += CopyFrame.MapFrame(value, copy, iter)
             }
             copy
         }
         is List<*> -> {
             checkEnterContainer(value)
-            val copy = ArrayList<Any?>(value.size)
-            if (value.isNotEmpty()) {
-                stack += CopyFrame.ListFrame(value, copy, value)
+            if (value is RandomAccess) {
+                val copy = ArrayList<Any?>(value.size)
+                if (value.isNotEmpty()) {
+                    stack += CopyFrame.RandomListFrame(value, copy, value)
+                }
+                copy
+            } else {
+                val iter = value.iterator()
+                val copy = ArrayList<Any?>()
+                if (iter.hasNext()) {
+                    stack += CopyFrame.IterFrame(value, copy, iter)
+                }
+                copy
             }
-            copy
         }
         is Iterable<*> -> {
             checkEnterContainer(value)
-            val items = value.toList()
-            val copy = ArrayList<Any?>(items.size)
-            if (items.isNotEmpty()) {
-                stack += CopyFrame.ListFrame(value, copy, items)
+            val iter = value.iterator()
+            val copy = if (value is Collection<*>) ArrayList<Any?>(value.size) else ArrayList()
+            if (iter.hasNext()) {
+                stack += CopyFrame.IterFrame(value, copy, iter)
             }
             copy
         }
         is Sequence<*> -> {
             checkEnterContainer(value)
-            val items = value.toList()
-            val copy = ArrayList<Any?>(items.size)
-            if (items.isNotEmpty()) {
-                stack += CopyFrame.ListFrame(value, copy, items)
+            val iter = value.iterator()
+            val copy = ArrayList<Any?>()
+            if (iter.hasNext()) {
+                stack += CopyFrame.IterFrame(value, copy, iter)
             }
             copy
         }
@@ -162,13 +183,32 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
                 }
                 if (!pushed) stack.removeAt(stack.lastIndex)
             }
-            is CopyFrame.ListFrame -> {
+            is CopyFrame.RandomListFrame -> {
                 val items = frame.items
                 val target = frame.target
                 val size = items.size
                 var pushed = false
                 while (frame.index < size) {
                     val v = items[frame.index++]
+                    if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
+                        target.add(v)
+                    } else {
+                        val prevSize = stack.size
+                        target.add(prepare(v))
+                        if (stack.size > prevSize) {
+                            pushed = true
+                            break
+                        }
+                    }
+                }
+                if (!pushed) stack.removeAt(stack.lastIndex)
+            }
+            is CopyFrame.IterFrame -> {
+                val iter = frame.iterator
+                val target = frame.target
+                var pushed = false
+                while (iter.hasNext()) {
+                    val v = iter.next()
                     if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
                         target.add(v)
                     } else {
@@ -215,44 +255,168 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
  *
  * The entire path is validated before any container is mutated: if a type conflict, negative
  * index underflow, or padding-limit violation occurs, the document remains completely unchanged.
+ * Nested read-only `List`/`Map` containers (such as `listOf(...)` or `mapOf(...)` placed via
+ * `shape(deepCopy = false)`) are transparently promoted to mutable copies on write.
  *
  * @throws IllegalArgumentException if [path] is invalid or list padding exceeds the safety limit.
- * @throws IllegalStateException if an intermediate non-null value conflicts with the required container type.
+ * @throws IllegalStateException if an intermediate non-null value conflicts with the required container type
+ * or if the receiver map itself is read-only.
  * @throws IndexOutOfBoundsException if a negative list index underflows below `0`.
  */
 fun JMMap.putAt(path: String, value: Any?) {
     if (isSimpleKey(path)) {
-        this[path] = value
+        try {
+            this[path] = value
+        } catch (e: UnsupportedOperationException) {
+            throw IllegalStateException(
+                "Target JSON object is read-only; call deepCopy() before mutating",
+                e
+            )
+        }
         return
     }
-    val steps = parseWritePath(path)
+    val steps = parseWritePath(path, requireLeadingKey = true)
+    putAtSteps(this, steps, value, allowListNullPadding = true)
+}
 
+/**
+ * Internal root-agnostic write engine supporting both [JMMap] and `MutableList<Any?>` roots
+ * with upfront dry-run validation and transparent copy-on-write for nested read-only containers.
+ */
+@Suppress("UNCHECKED_CAST")
+internal fun putAtSteps(
+    root: Any,
+    steps: List<WriteStep>,
+    value: Any?,
+    allowListNullPadding: Boolean = true
+) {
     // Phase 1: Dry-run validation (zero mutations until the entire path is verified)
-    validatePutPath(steps)
+    validatePutPath(root, steps, allowListNullPadding)
 
-    // Phase 2: Apply mutations cleanly
-    var current: Any = this
-    for (i in 0 until steps.lastIndex) {
-        current = stepOrCreateChild(current, steps[i], steps[i + 1])
+    // Phase 2: Walk, create missing containers, and apply leaf write with read-only promotion
+    val depthCount = steps.size
+    val containers = arrayOfNulls<Any>(depthCount)
+    val resolvedKeys = arrayOfNulls<Any>(depthCount)
+    containers[0] = root
+
+    fun writeSlot(level: Int, newValue: Any?) {
+        var d = level
+        var v = newValue
+        while (d >= 0) {
+            val container = containers[d]!!
+            val key = resolvedKeys[d]!!
+            if (key is String) {
+                if (container is HashMap<*, *>) {
+                    (container as JMMap)[key] = v
+                    return
+                }
+                if (container is MutableMap<*, *>) {
+                    try {
+                        (container as JMMap)[key] = v
+                        return
+                    } catch (_: UnsupportedOperationException) {
+                        // Fall through to copy-on-write promotion
+                    }
+                }
+                if (d == 0) {
+                    throw IllegalStateException(
+                        "Target JSON object is read-only; call deepCopy() before mutating"
+                    )
+                }
+                val promoted = shallowCopyMap(container as Map<*, *>)
+                promoted[key] = v
+                containers[d] = promoted
+                v = promoted
+                d--
+            } else {
+                val idx = key as Int
+                if (container is ArrayList<*>) {
+                    val list = container as MutableList<Any?>
+                    list.ensureSize(idx + 1)
+                    list[idx] = v
+                    return
+                }
+                if (container is MutableList<*>) {
+                    try {
+                        val list = container as MutableList<Any?>
+                        list.ensureSize(idx + 1)
+                        list[idx] = v
+                        return
+                    } catch (_: UnsupportedOperationException) {
+                        // Fall through to copy-on-write promotion
+                    }
+                }
+                if (d == 0) {
+                    throw IllegalStateException(
+                        "Target JSON array is read-only; call deepCopy() before mutating"
+                    )
+                }
+                val promoted = ArrayList<Any?>(container as List<*>)
+                promoted.ensureSize(idx + 1)
+                promoted[idx] = v
+                containers[d] = promoted
+                v = promoted
+                d--
+            }
+        }
     }
 
-    when (val last = steps.last()) {
+    for (i in 0 until steps.lastIndex) {
+        val current = containers[i]!!
+        val step = steps[i]
+        val nextStep = steps[i + 1]
+        val child: Any = when (step) {
+            is WriteStep.Key -> {
+                resolvedKeys[i] = step.name
+                val existing = (current as Map<*, *>)[step.name]
+                if (existing != null) {
+                    existing
+                } else {
+                    val created: Any = when (nextStep) {
+                        is WriteStep.Key -> LinkedHashMap<String, Any?>()
+                        is WriteStep.Index -> ArrayList<Any?>()
+                    }
+                    writeSlot(i, created)
+                    created
+                }
+            }
+            is WriteStep.Index -> {
+                val list = current as List<*>
+                val resolved = resolveWriteIndex(list.size, step.index)
+                resolvedKeys[i] = resolved
+                val existing = if (resolved < list.size) list[resolved] else null
+                if (existing != null) {
+                    existing
+                } else {
+                    val created: Any = when (nextStep) {
+                        is WriteStep.Key -> LinkedHashMap<String, Any?>()
+                        is WriteStep.Index -> ArrayList<Any?>()
+                    }
+                    writeSlot(i, created)
+                    created
+                }
+            }
+        }
+        containers[i + 1] = child
+    }
+
+    val lastIdx = steps.lastIndex
+    when (val last = steps[lastIdx]) {
         is WriteStep.Key -> {
-            @Suppress("UNCHECKED_CAST")
-            (current as JMMap)[last.name] = value
+            resolvedKeys[lastIdx] = last.name
+            writeSlot(lastIdx, value)
         }
         is WriteStep.Index -> {
-            @Suppress("UNCHECKED_CAST")
-            val list = current as MutableList<Any?>
-            val resolved = resolveWriteIndex(list.size, last.index)
-            list.ensureSize(resolved + 1)
-            list[resolved] = value
+            val list = containers[lastIdx] as List<*>
+            resolvedKeys[lastIdx] = resolveWriteIndex(list.size, last.index)
+            writeSlot(lastIdx, value)
         }
     }
 }
 
-private fun JMMap.validatePutPath(steps: List<WriteStep>) {
-    var current: Any? = this
+private fun validatePutPath(root: Any, steps: List<WriteStep>, allowListNullPadding: Boolean) {
+    validateChildContainer(root, "<root>", steps[0])
+    var current: Any? = root
 
     for (i in 0 until steps.lastIndex) {
         val step = steps[i]
@@ -279,6 +443,11 @@ private fun JMMap.validatePutPath(steps: List<WriteStep>) {
                 is WriteStep.Index -> {
                     val list = current as List<*>
                     val resolved = resolveWriteIndex(list.size, step.index)
+                    if (!allowListNullPadding && i == 0 && resolved >= list.size) {
+                        throw IndexOutOfBoundsException(
+                            "Cannot pad typed object list with nulls at index ${step.index} (list size ${list.size})"
+                        )
+                    }
                     checkPaddingLimit((resolved + 1) - list.size)
                     val child = if (resolved < list.size) list[resolved] else null
                     if (child == null) {
@@ -296,6 +465,11 @@ private fun JMMap.validatePutPath(steps: List<WriteStep>) {
     if (last is WriteStep.Index) {
         val listSize = if (current is List<*>) current.size else 0
         val resolved = resolveWriteIndex(listSize, last.index)
+        if (!allowListNullPadding && steps.size == 1 && resolved > listSize) {
+            throw IndexOutOfBoundsException(
+                "Cannot pad typed object list with nulls at index ${last.index} (list size $listSize)"
+            )
+        }
         checkPaddingLimit((resolved + 1) - listSize)
     }
 }
@@ -303,16 +477,16 @@ private fun JMMap.validatePutPath(steps: List<WriteStep>) {
 private fun validateChildContainer(child: Any, label: String, nextStep: WriteStep) {
     when (nextStep) {
         is WriteStep.Key -> {
-            if (child !is MutableMap<*, *>) {
+            if (child !is Map<*, *>) {
                 throw IllegalStateException(
-                    "Path conflict at '$label': expected mutable JSON object, found ${child::class.simpleName}"
+                    "Path conflict at '$label': expected JSON object, found ${child::class.simpleName}"
                 )
             }
         }
         is WriteStep.Index -> {
-            if (child !is MutableList<*>) {
+            if (child !is List<*>) {
                 throw IllegalStateException(
-                    "Path conflict at '$label': expected mutable JSON array, found ${child::class.simpleName}"
+                    "Path conflict at '$label': expected JSON array, found ${child::class.simpleName}"
                 )
             }
         }
@@ -329,18 +503,140 @@ private fun checkPaddingLimit(padCount: Int) {
 
 /**
  * Removes the map entry or list element at [path] if it exists; otherwise does nothing.
+ * Nested read-only `List`/`Map` containers are transparently promoted to mutable copies if modified.
  *
  * @throws IllegalArgumentException if [path] is empty or syntactically invalid.
+ * @throws IllegalStateException if the receiver map itself is read-only.
  */
+@Suppress("UNCHECKED_CAST")
 fun JMMap.removeAt(path: String) {
     if (isSimpleKey(path)) {
-        remove(path)
+        if (!containsKey(path)) return
+        try {
+            remove(path)
+        } catch (e: UnsupportedOperationException) {
+            throw IllegalStateException(
+                "Target JSON object is read-only; call deepCopy() before mutating",
+                e
+            )
+        }
         return
     }
-    when (val target = resolveRemovalTarget(parseWritePath(path))) {
-        is RemovalTarget.MapEntry -> target.map.remove(target.key)
-        is RemovalTarget.ListItem -> target.list.removeAt(target.index)
-        null -> Unit
+    val steps = parseWritePath(path, requireLeadingKey = true)
+    val depthCount = steps.size
+    val containers = arrayOfNulls<Any>(depthCount)
+    val resolvedKeys = arrayOfNulls<Any>(depthCount)
+    var current: Any? = this
+
+    for (i in 0 until steps.lastIndex) {
+        containers[i] = current ?: return
+        current = when (val step = steps[i]) {
+            is WriteStep.Key -> {
+                resolvedKeys[i] = step.name
+                (current as? Map<*, *>)?.get(step.name) ?: return
+            }
+            is WriteStep.Index -> {
+                val list = current as? List<*> ?: return
+                val resolved = resolveExistingIndex(list.size, step.index) ?: return
+                resolvedKeys[i] = resolved
+                list[resolved] ?: return
+            }
+        }
+    }
+
+    val lastIdx = steps.lastIndex
+    containers[lastIdx] = current ?: return
+
+    fun propagateUp(fromLevel: Int, updated: Any) {
+        var d = fromLevel
+        var v: Any = updated
+        while (d >= 0) {
+            val parent = containers[d]!!
+            val key = resolvedKeys[d]!!
+            if (key is String) {
+                if (parent is HashMap<*, *>) {
+                    (parent as JMMap)[key] = v
+                    return
+                }
+                if (parent is MutableMap<*, *>) {
+                    try {
+                        (parent as JMMap)[key] = v
+                        return
+                    } catch (_: UnsupportedOperationException) {
+                        // Promote below
+                    }
+                }
+                if (d == 0) {
+                    throw IllegalStateException("Target JSON object is read-only; call deepCopy() before mutating")
+                }
+                val promoted = shallowCopyMap(parent as Map<*, *>)
+                promoted[key] = v
+                v = promoted
+                d--
+            } else {
+                val idx = key as Int
+                if (parent is ArrayList<*>) {
+                    (parent as MutableList<Any?>)[idx] = v
+                    return
+                }
+                if (parent is MutableList<*>) {
+                    try {
+                        (parent as MutableList<Any?>)[idx] = v
+                        return
+                    } catch (_: UnsupportedOperationException) {
+                        // Promote below
+                    }
+                }
+                val promoted = ArrayList<Any?>(parent as List<*>)
+                promoted[idx] = v
+                v = promoted
+                d--
+            }
+        }
+    }
+
+    when (val last = steps[lastIdx]) {
+        is WriteStep.Key -> {
+            val map = current as? Map<*, *> ?: return
+            if (!map.containsKey(last.name)) return
+            if (map is HashMap<*, *>) {
+                (map as JMMap).remove(last.name)
+                return
+            }
+            if (map is MutableMap<*, *>) {
+                try {
+                    (map as JMMap).remove(last.name)
+                    return
+                } catch (_: UnsupportedOperationException) {
+                    // Promote below
+                }
+            }
+            if (lastIdx == 0) {
+                throw IllegalStateException("Target JSON object is read-only; call deepCopy() before mutating")
+            }
+            val promoted = shallowCopyMap(map)
+            promoted.remove(last.name)
+            propagateUp(lastIdx - 1, promoted)
+        }
+        is WriteStep.Index -> {
+            val list = current as? List<*> ?: return
+            val resolved = resolveExistingIndex(list.size, last.index) ?: return
+            if (list is ArrayList<*>) {
+                (list as MutableList<Any?>).removeAt(resolved)
+                return
+            }
+            if (list is MutableList<*>) {
+                try {
+                    (list as MutableList<Any?>).removeAt(resolved)
+                    return
+                } catch (_: UnsupportedOperationException) {
+                    // Promote below
+                }
+            }
+            val promoted = ArrayList<Any?>(list)
+            promoted.removeAt(resolved)
+            propagateUp(lastIdx - 1, promoted)
+        }
     }
 }
 
@@ -424,7 +720,6 @@ fun JMap.mergeWith(
                     stack += MergeFrame(childTarget, v, v.entries.iterator())
                 }
             } else {
-                // ignoreNulls == true and existing is absent or non-map: create a fresh map and filter v recursively
                 val childTarget: JMMap = LinkedHashMap(mapCapacity(v.size))
                 frame.target[key] = childTarget
                 if (v.isNotEmpty()) {
@@ -443,7 +738,7 @@ fun JMap.mergeWith(
 }
 
 private fun shallowCopyMap(source: Map<*, *>): JMMap {
-    val copy: JMMap = LinkedHashMap(mapCapacity(source.size))
+    val copy: JMMap = if (source is HashMap<*, *>) LinkedHashMap(mapCapacity(source.size)) else LinkedHashMap()
     for (entry in source.entries) {
         val rawKey = entry.key ?: continue
         val k = if (rawKey is String) rawKey else rawKey.toString()
@@ -453,27 +748,41 @@ private fun shallowCopyMap(source: Map<*, *>): JMMap {
 }
 
 // -----------------------------------------------------------------------------
-// Internal traversal helpers (shared with JsonDiff)
+// Internal traversal helpers (shared with JsonDiff; O(1) parent-path keys)
 // -----------------------------------------------------------------------------
 
 internal sealed interface RemovalTarget {
-    data class MapEntry(val map: JMMap, val key: String) : RemovalTarget
-    data class ListItem(val list: MutableList<Any?>, val index: Int) : RemovalTarget
+    class MapEntry(val map: JMMap, val key: String) : RemovalTarget
+    class ListItem(val parentKey: Any, val list: MutableList<Any?>, val index: Int) : RemovalTarget
 }
 
+internal class ResolvedListParent(
+    val parentKey: Any,
+    val list: MutableList<Any?>,
+    val rawIndex: Int
+)
+
 /**
- * Resolves parsed [steps] to their concrete mutable container and key/index without mutating anything.
+ * Resolves parsed [steps] against a deep-copied mutable tree [root] (`JMMap` or `MutableList<Any?>`)
+ * to its concrete removal target and O(1) parent-path key without mutating anything.
  */
 @Suppress("UNCHECKED_CAST")
-internal fun JMMap.resolveRemovalTarget(steps: List<WriteStep>): RemovalTarget? {
-    var current: Any? = this
+internal fun resolveRemovalTargetWithKey(root: Any, steps: List<WriteStep>): RemovalTarget? {
+    var current: Any? = root
+    val depth = steps.size
+    val keyParts = if (depth >= 3) ArrayList<Any>(depth - 1) else null
+    var singleParentKey: Any = ROOT_PARENT_KEY
 
     for (i in 0 until steps.lastIndex) {
         current = when (val step = steps[i]) {
-            is WriteStep.Key -> (current as? Map<*, *>)?.get(step.name) ?: return null
+            is WriteStep.Key -> {
+                if (keyParts != null) keyParts.add(step.name) else singleParentKey = step.name
+                (current as? Map<*, *>)?.get(step.name) ?: return null
+            }
             is WriteStep.Index -> {
                 val list = current as? List<*> ?: return null
                 val resolved = resolveExistingIndex(list.size, step.index) ?: return null
+                if (keyParts != null) keyParts.add(resolved) else singleParentKey = resolved
                 list[resolved] ?: return null
             }
         }
@@ -487,66 +796,69 @@ internal fun JMMap.resolveRemovalTarget(steps: List<WriteStep>): RemovalTarget? 
         is WriteStep.Index -> {
             val list = current as? MutableList<Any?> ?: return null
             val resolved = resolveExistingIndex(list.size, last.index) ?: return null
-            RemovalTarget.ListItem(list, resolved)
+            RemovalTarget.ListItem(keyParts ?: singleParentKey, list, resolved)
         }
     }
 }
 
 /**
- * Resolves the parent list and target index for a list insertion step (used by [applyDiff]).
+ * Resolves the parent list, O(1) parent-path key, and raw target index for a [DiffKind.INSERTED] op
+ * against a deep-copied mutable tree [root] (`JMMap` or `MutableList<Any?>`).
+ *
+ * Throws instead of silently skipping if the path does not end in a list index, if any intermediate
+ * segment is missing/incompatible, or if the resolved parent is not a list.
  */
 @Suppress("UNCHECKED_CAST")
-internal fun JMMap.resolveListParent(steps: List<WriteStep>): Pair<MutableList<Any?>, Int>? {
-    val last = steps.last() as? WriteStep.Index ?: return null
-    var current: Any? = this
+internal fun resolveListParentOrThrowWithKey(
+    root: Any,
+    steps: List<WriteStep>,
+    originalPath: String
+): ResolvedListParent {
+    val last = steps.last() as? WriteStep.Index
+        ?: throw IllegalArgumentException("INSERTED diff path must end with a list index: '$originalPath'")
+
+    var current: Any? = root
+    val depth = steps.size
+    val keyParts = if (depth >= 3) ArrayList<Any>(depth - 1) else null
+    var singleParentKey: Any = ROOT_PARENT_KEY
 
     for (i in 0 until steps.lastIndex) {
         current = when (val step = steps[i]) {
-            is WriteStep.Key -> (current as? Map<*, *>)?.get(step.name) ?: return null
+            is WriteStep.Key -> {
+                if (keyParts != null) keyParts.add(step.name) else singleParentKey = step.name
+                val map = current as? Map<*, *>
+                    ?: throw IllegalStateException(
+                        "Cannot apply INSERTED diff at '$originalPath': expected JSON object before '${step.name}'"
+                    )
+                map[step.name]
+                    ?: throw IllegalStateException(
+                        "Cannot apply INSERTED diff at '$originalPath': missing parent '${step.name}'"
+                    )
+            }
             is WriteStep.Index -> {
-                val list = current as? List<*> ?: return null
-                val resolved = resolveExistingIndex(list.size, step.index) ?: return null
-                list[resolved] ?: return null
+                val list = current as? List<*>
+                    ?: throw IllegalStateException(
+                        "Cannot apply INSERTED diff at '$originalPath': expected JSON array before '[${step.index}]'"
+                    )
+                val resolved = resolveExistingIndex(list.size, step.index)
+                    ?: throw IndexOutOfBoundsException(
+                        "Parent index ${step.index} out of bounds for list of size ${list.size} in '$originalPath'"
+                    )
+                if (keyParts != null) keyParts.add(resolved) else singleParentKey = resolved
+                list[resolved]
+                    ?: throw IllegalStateException(
+                        "Cannot apply INSERTED diff at '$originalPath': null parent at '[$resolved]'"
+                    )
             }
         }
     }
 
-    val list = current as? MutableList<Any?> ?: return null
-    return list to last.index
+    val list = current as? MutableList<Any?>
+        ?: throw IllegalStateException(
+            "Cannot apply INSERTED diff at '$originalPath': expected JSON array, found ${current?.let { it::class.simpleName } ?: "null"}"
+        )
+    return ResolvedListParent(keyParts ?: singleParentKey, list, last.index)
 }
-
-@Suppress("UNCHECKED_CAST")
-private fun stepOrCreateChild(current: Any, step: WriteStep, nextStep: WriteStep): Any =
-    when (step) {
-        is WriteStep.Key -> {
-            val map = current as JMMap
-            when (nextStep) {
-                is WriteStep.Key -> {
-                    map[step.name] as? JMMap
-                        ?: LinkedHashMap<String, Any?>().also { map[step.name] = it }
-                }
-                is WriteStep.Index -> {
-                    map[step.name] as? MutableList<Any?>
-                        ?: ArrayList<Any?>().also { map[step.name] = it }
-                }
-            }
-        }
-        is WriteStep.Index -> {
-            val list = current as MutableList<Any?>
-            val resolved = resolveWriteIndex(list.size, step.index)
-            list.ensureSize(resolved + 1)
-            when (nextStep) {
-                is WriteStep.Key -> {
-                    list[resolved] as? JMMap
-                        ?: LinkedHashMap<String, Any?>().also { list[resolved] = it }
-                }
-                is WriteStep.Index -> {
-                    list[resolved] as? MutableList<Any?>
-                        ?: ArrayList<Any?>().also { list[resolved] = it }
-                }
-            }
-        }
-    }
 
 private fun MutableList<Any?>.ensureSize(minSize: Int) {
     while (size < minSize) add(null)

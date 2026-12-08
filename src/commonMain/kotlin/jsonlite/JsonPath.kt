@@ -1,6 +1,140 @@
 package jsonlite
 
 /**
+ * Immutable pre-compiled JSON read path for reusing complex quoted, escaped, wildcard,
+ * or slice paths across tight loops without re-lexing on every lookup.
+ *
+ * Construct via [JsonPath.compile]:
+ * ```kotlin
+ * val portPath = JsonPath.compile("""hosts."192.168.1.1".port""")
+ * val ports = snapshots.mapNotNull { portPath.int(it) }
+ * ```
+ *
+ * @property raw Original path string compiled into this instance.
+ */
+class JsonPath private constructor(
+    val raw: String,
+    internal val steps: List<ReadStep>
+) {
+    private val singleKey: String? = (steps.singleOrNull() as? ReadStep.Key)?.name
+
+    companion object {
+        /**
+         * Parses and validates [path] once, returning a reusable, thread-safe [JsonPath].
+         *
+         * @throws IllegalArgumentException if [path] is empty or syntactically invalid.
+         */
+        fun compile(path: String): JsonPath {
+            require(path.isNotEmpty()) { "JSON path must not be empty" }
+            val parsed = parseReadPath(path)
+                ?: throw IllegalArgumentException("Invalid JSON path: '$path'")
+            return JsonPath(path, parsed)
+        }
+    }
+
+    /** Evaluates this compiled path against [root], returning `null` if unresolved. */
+    fun pick(root: Any?): Any? {
+        if (root == null) return null
+        singleKey?.let { return (root as? Map<*, *>)?.get(it) }
+        return evalSteps(root, steps)
+    }
+
+    /** Returns the [String] at this path, or `null` if missing or not a string. */
+    fun str(root: Any?): String? = pick(root) as? String
+
+    /** Returns the exact [Int] at this path (never wraps or saturates), or `null`. */
+    fun int(root: Any?): Int? = evalInt(pick(root))
+
+    /** Returns the exact [Long] at this path (never wraps or saturates), or `null`. */
+    fun long(root: Any?): Long? = evalLong(pick(root))
+
+    /** Returns the finite [Double] at this path, or `null`. */
+    fun dbl(root: Any?): Double? = evalDbl(pick(root))
+
+    /** Returns a lossless [JsonNumber] at this path, or `null`. */
+    fun num(root: Any?): JsonNumber? = evalNum(pick(root))
+
+    /** Returns the [Boolean] at this path, or `null`. */
+    fun bool(root: Any?): Boolean? = pick(root) as? Boolean
+
+    /** Returns the unfiltered JSON array at this path, or `null`. */
+    fun list(root: Any?): List<Any?>? = pick(root) as? List<*>
+
+    /** Returns the JSON object at this path as a [JMap], or `null`. */
+    @Suppress("UNCHECKED_CAST")
+    fun obj(root: Any?): JMap? {
+        val value = pick(root)
+        return if (value is Map<*, *>) value as JMap else null
+    }
+
+    /** Returns a live read-only [List] view of all [JMap] elements at this path. */
+    fun objs(root: Any?): List<JMap> =
+        wrapObjList(evalListTargetForCompiledPath(root, steps))
+
+    /** Returns a live read-only [List] view of all [String] elements at this path. */
+    fun strList(root: Any?): List<String> =
+        wrapTypedListFromRaw(evalListTargetForCompiledPath(root, steps), AS_STRING)
+
+    /** Returns a live read-only [List] view of all exact [Int] elements at this path. */
+    fun intList(root: Any?): List<Int> =
+        wrapTypedListFromRaw(evalListTargetForCompiledPath(root, steps), AS_INT)
+
+    /** Returns a live read-only [List] view of all exact [Long] elements at this path. */
+    fun longList(root: Any?): List<Long> =
+        wrapTypedListFromRaw(evalListTargetForCompiledPath(root, steps), AS_LONG)
+
+    /** Returns a live read-only [List] view of all finite [Double] elements at this path. */
+    fun dblList(root: Any?): List<Double> =
+        wrapTypedListFromRaw(evalListTargetForCompiledPath(root, steps), AS_DBL)
+
+    /** Returns a live read-only [List] view of all lossless [JsonNumber] elements at this path. */
+    fun numList(root: Any?): List<JsonNumber> =
+        wrapTypedListFromRaw(evalListTargetForCompiledPath(root, steps), AS_NUM)
+
+    /** Returns a live read-only [List] view of all [Boolean] elements at this path. */
+    fun boolList(root: Any?): List<Boolean> =
+        wrapTypedListFromRaw(evalListTargetForCompiledPath(root, steps), AS_BOOL)
+
+    /** Returns a live read-only [Map] view of all [String] entries at this path. */
+    fun strMap(root: Any?): Map<String, String> =
+        wrapTypedMapFromRaw(pick(root) as? Map<*, *>, AS_STRING)
+
+    /** Returns a live read-only [Map] view of all exact [Int] entries at this path. */
+    fun intMap(root: Any?): Map<String, Int> =
+        wrapTypedMapFromRaw(pick(root) as? Map<*, *>, AS_INT)
+
+    /** Returns a live read-only [Map] view of all exact [Long] entries at this path. */
+    fun longMap(root: Any?): Map<String, Long> =
+        wrapTypedMapFromRaw(pick(root) as? Map<*, *>, AS_LONG)
+
+    /** Returns a live read-only [Map] view of all finite [Double] entries at this path. */
+    fun dblMap(root: Any?): Map<String, Double> =
+        wrapTypedMapFromRaw(pick(root) as? Map<*, *>, AS_DBL)
+
+    /** Returns a live read-only [Map] view of all lossless [JsonNumber] entries at this path. */
+    fun numMap(root: Any?): Map<String, JsonNumber> =
+        wrapTypedMapFromRaw(pick(root) as? Map<*, *>, AS_NUM)
+
+    /** Returns a live read-only [Map] view of all [Boolean] entries at this path. */
+    fun boolMap(root: Any?): Map<String, Boolean> =
+        wrapTypedMapFromRaw(pick(root) as? Map<*, *>, AS_BOOL)
+
+    /** Returns a live read-only [Map] view of all JSON array entries at this path. */
+    fun listMap(root: Any?): Map<String, List<Any?>> =
+        wrapTypedMapFromRaw(pick(root) as? Map<*, *>, AS_LIST)
+
+    /** Returns a live read-only [Map] view of all nested [JMap] entries at this path. */
+    fun objMap(root: Any?): Map<String, JMap> =
+        wrapTypedMapFromRaw(pick(root) as? Map<*, *>, AS_OBJ)
+
+    override fun equals(other: Any?): Boolean = other is JsonPath && raw == other.raw
+
+    override fun hashCode(): Int = raw.hashCode()
+
+    override fun toString(): String = raw
+}
+
+/**
  * Internal path lexer, formatter, and index utilities shared by querying, mutation, and diffing.
  *
  * Supported key & index syntaxes:
@@ -96,11 +230,12 @@ internal fun parseReadPath(path: String): List<ReadStep>? {
 
 /**
  * Lexes a strict write/remove path into [WriteStep]s, rejecting wildcards, slices,
- * multi-indices, and paths that do not begin with a map key.
+ * and multi-indices. When [requireLeadingKey] is `true` (for JSON object roots), paths
+ * must begin with a map key.
  *
- * @throws IllegalArgumentException if [path] is invalid for a JSON object mutation.
+ * @throws IllegalArgumentException if [path] is invalid for mutation.
  */
-internal fun parseWritePath(path: String): List<WriteStep> {
+internal fun parseWritePath(path: String, requireLeadingKey: Boolean = true): List<WriteStep> {
     require(path.isNotEmpty()) { "Path must not be empty" }
 
     val readSteps = parseReadPath(path)
@@ -118,8 +253,10 @@ internal fun parseWritePath(path: String): List<WriteStep> {
         }
     }
 
-    require(writeSteps.first() is WriteStep.Key) {
-        "Write path on a JSON object must start with a key: '$path'"
+    if (requireLeadingKey) {
+        require(writeSteps.first() is WriteStep.Key) {
+            "Write path on a JSON object must start with a key: '$path'"
+        }
     }
 
     return writeSteps
@@ -164,7 +301,7 @@ internal fun resolveExistingIndex(size: Int, index: Int): Int? {
 }
 
 /**
- * Resolves a possibly negative index for write operations.
+ * Resolves a possibly negative index for assignment (`putAt` / `ADDED` / `CHANGED`).
  * Positive indices are returned as-is (allowing auto-padding); negative indices that
  * underflow below `0` throw [IndexOutOfBoundsException] instead of silently clamping to `0`.
  */
@@ -174,6 +311,23 @@ internal fun resolveWriteIndex(size: Int, index: Int): Int {
     if (resolved < 0) {
         throw IndexOutOfBoundsException(
             "Negative index $index is out of bounds for list of size $size"
+        )
+    }
+    return resolved
+}
+
+/**
+ * Resolves a possibly negative post-insertion slot index for [DiffKind.INSERTED].
+ *
+ * Negative indices resolve against the post-insertion length (`size + 1 + index`), so `-1`
+ * appends to the end (even on an empty list) and `-2` inserts immediately before the last element.
+ * Valid slots are `0..size`; out-of-range indices throw [IndexOutOfBoundsException].
+ */
+internal fun resolveInsertIndex(size: Int, index: Int): Int {
+    val resolved = if (index < 0) size + 1 + index else index
+    if (resolved !in 0..size) {
+        throw IndexOutOfBoundsException(
+            "Insertion index $index is out of bounds for list of size $size (valid slots: 0..$size)"
         )
     }
     return resolved

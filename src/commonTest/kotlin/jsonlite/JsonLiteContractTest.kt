@@ -117,11 +117,11 @@ class JsonLiteContractTest {
     @Test
     fun negativeZeroAndUnderflowAreNotSilentlyLost() {
         if (!ContractPolicy.NO_SILENT_NUMBER_LOSS) return
-        val negZero = Json.stringify(parseJsonAny("-0"))
+        val negZero = Json.stringify(Json.parseAny("-0"))
         assertTrue(negZero == "-0" || negZero == "-0.0", "-0 must keep its sign when re-serialized, got $negZero")
 
         for (token in listOf("1e-999", "-1e-999", "123e-999", "0.000001e-400")) {
-            val d = parseJsonAny(token) as? Double
+            val d = Json.parseAny(token) as? Double
             assertFalse(d != null && d == 0.0, "'$token' silently became zero in STANDARD mode")
         }
     }
@@ -129,7 +129,7 @@ class JsonLiteContractTest {
     @Test
     fun utf8BomIsAccepted() {
         if (!ContractPolicy.ACCEPT_UTF8_BOM) return
-        assertEquals(1, parseJsonObject("\uFEFF{\"a\":1}")["a"])
+        assertEquals(1, Json.parseObject("\uFEFF{\"a\":1}")["a"])
     }
 
     @Test
@@ -141,9 +141,9 @@ class JsonLiteContractTest {
             "[0,-1,10,-10,1e0]"
         )
         for (s in valid) {
-            val v = parseJsonAny(s, exact)
+            val v = Json.parseAny(s, exact)
             val t = Json.stringify(v)
-            assertEquals(t, Json.stringify(parseJsonAny(t, exact)), "not idempotent for '$s'")
+            assertEquals(t, Json.stringify(Json.parseAny(t, exact)), "not idempotent for '$s'")
         }
     }
 
@@ -157,17 +157,17 @@ class JsonLiteContractTest {
             "[\"\\ud800\"]", "[\"\\udc00\"]", "[1]]", "-", "1.", ".1", "--1", "1e", "[\"\\uD83D\\u0041\"]"
         )
         for (bad in invalid) {
-            val e = assertFailsWith<JsonParseException>("should reject: ${bad.take(40)}") { parseJsonAny(bad) }
+            val e = assertFailsWith<JsonParseException>("should reject: ${bad.take(40)}") { Json.parseAny(bad) }
             assertTrue(e.position in 0..bad.length, "position ${e.position} out of range for '${bad.take(40)}'")
         }
         for (notObject in listOf("[]", "1", "null", "\"s\"", "true")) {
-            assertFailsWith<JsonParseException> { parseJsonObject(notObject) }
+            assertFailsWith<JsonParseException> { Json.parseObject(notObject) }
         }
     }
 
     @Test
     fun duplicateKeysLastWins() {
-        val m = parseJsonObject("""{"a":1,"b":0,"a":2}""")
+        val m = Json.parseObject("""{"a":1,"b":0,"a":2}""")
         assertEquals(2, m.size)
         assertEquals(2, m["a"])
     }
@@ -177,18 +177,18 @@ class JsonLiteContractTest {
         fun arrays(n: Int) = "[".repeat(n) + "]".repeat(n)
         fun objects(n: Int) = "{\"a\":".repeat(n) + "1" + "}".repeat(n)
 
-        parseJsonAny(arrays(512))
-        parseJsonAny(objects(512))
-        assertFailsWith<JsonParseException> { parseJsonAny(arrays(513)) }
-        assertFailsWith<JsonParseException> { parseJsonAny(objects(513)) }
+        Json.parseAny(arrays(512))
+        Json.parseAny(objects(512))
+        assertFailsWith<JsonParseException> { Json.parseAny(arrays(513)) }
+        assertFailsWith<JsonParseException> { Json.parseAny(objects(513)) }
 
-        parseJsonAny(arrays(3), maxDepth = 3)
-        assertFailsWith<JsonParseException> { parseJsonAny(arrays(4), maxDepth = 3) }
-        assertFailsWith<JsonParseException> { parseJsonAny("[]", maxDepth = 0) }
-        assertEquals(1, parseJsonAny("1", maxDepth = 0))
+        Json.parseAny(arrays(3), maxDepth = 3)
+        assertFailsWith<JsonParseException> { Json.parseAny(arrays(4), maxDepth = 3) }
+        assertFailsWith<JsonParseException> { Json.parseAny("[]", maxDepth = 0) }
+        assertEquals(1, Json.parseAny("1", maxDepth = 0))
 
-        assertFailsWith<JsonParseException> { parseJsonAny(arrays(200_000)) }
-        assertFailsWith<JsonParseException> { parseJsonAny(objects(200_000)) }
+        assertFailsWith<JsonParseException> { Json.parseAny(arrays(200_000)) }
+        assertFailsWith<JsonParseException> { Json.parseAny(objects(200_000)) }
     }
 
     @Test
@@ -201,7 +201,7 @@ class JsonLiteContractTest {
             }
             append(']')
         }
-        val list = parseJsonAny(bigArray) as List<*>
+        val list = Json.parseAny(bigArray) as List<*>
         assertEquals(200_000, list.size)
         assertEquals(199_999, list.last())
 
@@ -213,10 +213,10 @@ class JsonLiteContractTest {
             }
             append('}')
         }
-        assertEquals(100_000, parseJsonObject(bigObject).size)
+        assertEquals(100_000, Json.parseObject(bigObject).size)
 
         val longStr = "x".repeat(2_000_000)
-        assertEquals(longStr, parseJsonAny(Json.stringify(longStr)))
+        assertEquals(longStr, Json.parseAny(Json.stringify(longStr)))
     }
 
     // ---- random JSON generators --------------------------------------------
@@ -278,9 +278,9 @@ class JsonLiteContractTest {
             var m = base
             repeat(r.nextInt(1, 4)) { m = mutateText(m, r) }
             try {
-                val v = parseJsonAny(m, exact)
+                val v = Json.parseAny(m, exact)
                 val t = Json.stringify(v)
-                assertEquals(t, Json.stringify(parseJsonAny(t, exact)), "accepted mutant is not stable: ${m.take(80)}")
+                assertEquals(t, Json.stringify(Json.parseAny(t, exact)), "accepted mutant is not stable: ${m.take(80)}")
             } catch (e: JsonParseException) {
                 assertTrue(e.position in 0..m.length, "bad position ${e.position} for ${m.take(80)}")
             }
@@ -293,14 +293,14 @@ class JsonLiteContractTest {
         repeat(1500) {
             val v = randomJson(r, 4)
             val s1 = Json.stringify(v)
-            assertEquals(s1, Json.stringify(parseJsonAny(s1, exact)), "compact EXACT round trip")
+            assertEquals(s1, Json.stringify(Json.parseAny(s1, exact)), "compact EXACT round trip")
             assertEquals(
                 s1,
-                Json.stringify(parseJsonAny(Json.stringify(v, pretty = true, indent = "\t"), exact)),
+                Json.stringify(Json.parseAny(Json.stringify(v, pretty = true, indent = "\t"), exact)),
                 "pretty EXACT round trip"
             )
-            val std = Json.stringify(parseJsonAny(s1))
-            assertEquals(std, Json.stringify(parseJsonAny(std)), "STANDARD mode must be stable after one pass")
+            val std = Json.stringify(Json.parseAny(s1))
+            assertEquals(std, Json.stringify(Json.parseAny(std)), "STANDARD mode must be stable after one pass")
         }
     }
 
@@ -319,7 +319,7 @@ class JsonLiteContractTest {
         assertEquals("\"X\"", Json.stringify(object { override fun toString() = "X" }))
         assertEquals("-9223372036854775808", Json.stringify(Long.MIN_VALUE))
         assertEquals(1.1f.toString(), Json.stringify(1.1f))
-        assertEquals(1.1f, (parseJsonAny(Json.stringify(1.1f)) as Number).toFloat())
+        assertEquals(1.1f, (Json.parseAny(Json.stringify(1.1f)) as Number).toFloat())
 
         val doc = linkedMapOf<String, Any?>(
             "a" to listOf(1, 2), "b" to emptyMap<String, Any?>(), "c" to emptyList<Any?>()
@@ -330,7 +330,7 @@ class JsonLiteContractTest {
         )
 
         for (d in listOf(0.1, 1e21, 1e-7, Double.MAX_VALUE, Double.MIN_VALUE, 123456.789)) {
-            assertEquals(d, parseJsonAny(Json.stringify(d)), "Double $d must round-trip bit-exactly")
+            assertEquals(d, Json.parseAny(Json.stringify(d)), "Double $d must round-trip bit-exactly")
         }
     }
 
@@ -340,10 +340,10 @@ class JsonLiteContractTest {
             val s = Char(c).toString()
             val json = Json.stringify(s)
             assertTrue(json.all { it.code >= 0x20 }, "raw control char 0x${c.toString(16)} leaked into output")
-            assertEquals(s, parseJsonAny(json), "control char 0x${c.toString(16)}")
+            assertEquals(s, Json.parseAny(json), "control char 0x${c.toString(16)}")
         }
         for (s in listOf("\"", "\\", "/", "\u007f", "\u2028", "\u2029", "\uD83D\uDE00", "é", "漢")) {
-            assertEquals(s, parseJsonAny(Json.stringify(s)))
+            assertEquals(s, Json.parseAny(Json.stringify(s)))
         }
     }
 
@@ -556,7 +556,7 @@ class JsonLiteContractTest {
 
     @Test
     fun typedAccessorsNeverWrapOrSaturate() {
-        val doc = parseJsonObject(
+        val doc = Json.parseObject(
             """{"i":2147483648,"j":-2147483649,"ok":5,"big":99999999999999999999,"d":1e20,"s":"x","b":true,"n":null}"""
         )
         assertEquals(5, doc.int("ok"))
@@ -586,7 +586,7 @@ class JsonLiteContractTest {
 
     @Test
     fun pathReadSemanticsAndFastPathParity() {
-        val doc = parseJsonObject("""{"a":[10,20,30,40],"m":[[1,2],[3,4]],"n":null,"e":[],"o":{"k":"v"},"simple":42}""")
+        val doc = Json.parseObject("""{"a":[10,20,30,40],"m":[[1,2],[3,4]],"n":null,"e":[],"o":{"k":"v"},"simple":42}""")
         assertEquals(42, doc.pick("simple"))
         assertEquals(42, doc.int("simple"))
         assertNull(doc.pick("missingSimple"))
@@ -630,7 +630,7 @@ class JsonLiteContractTest {
 
     @Test
     fun findAllAndWalkSemantics() {
-        val d = parseJsonObject("""{"a":{"a":1},"l":[{"a":2},[{"a":3}]],"x":null}""")
+        val d = Json.parseObject("""{"a":{"a":1},"l":[{"a":2},[{"a":3}]],"x":null}""")
         assertEquals(listOf<Any?>(mapOf("a" to 1), 1, 2, 3), d.findAll("a"))
         assertEquals(listOf<Any?>(mapOf("a" to 1), 1, 2, 3), d.findAllSeq("a").toList())
         assertEquals(listOf<Any?>(null), d.findAll("x"))
@@ -694,7 +694,7 @@ class JsonLiteContractTest {
         assertFailsWith<IndexOutOfBoundsException> { doc.putAt("x.y[-1]", 1) }
         assertTrue(doc.isEmpty(), "failed putAt left debris: ${doc.toJsonString()}")
 
-        val doc2 = parseJsonObject("""{"a":{}}""")
+        val doc2 = Json.parseObject("""{"a":{}}""")
         val snapshot = doc2.toJsonString()
         assertFailsWith<IndexOutOfBoundsException> { doc2.putAt("a.b.c[-2]", 1) }
         assertEquals(snapshot, doc2.toJsonString(), "failed putAt left debris")
@@ -741,7 +741,7 @@ class JsonLiteContractTest {
 
     @Test
     fun removeAtEdgeCases() {
-        val doc = parseJsonObject("""{"a":[1,2,3],"n":null,"o":{"k":1},"l":[{"x":1},{"x":2}]}""")
+        val doc = Json.parseObject("""{"a":[1,2,3],"n":null,"o":{"k":1},"l":[{"x":1},{"x":2}]}""")
         doc.removeAt("missing.deep.path")
         doc.removeAt("missingSimple")
         doc.removeAt("a[99]")
@@ -754,20 +754,20 @@ class JsonLiteContractTest {
         doc.removeAt("n")
         assertFalse(doc.containsKey("n"))
         doc.removeAt("l[1].x")
-        assertEquals(parseJsonObject("""{"x":1}"""), (doc["l"] as List<*>)[0])
+        assertEquals(Json.parseObject("""{"x":1}"""), (doc["l"] as List<*>)[0])
         assertEquals(emptyMap<String, Any?>(), (doc["l"] as List<*>)[1])
     }
 
     @Test
     fun deepCopyIsolationAndShape() {
-        val src = parseJsonObject("""{"m":{"k":[1,{"z":1}]},"l":[[1],[2]],"n":null}""")
+        val src = Json.parseObject("""{"m":{"k":[1,{"z":1}]},"l":[[1],[2]],"n":null}""")
         val c = src.deepCopy()
         assertEquals(src, c)
         assertEquals(src.keys.toList(), c.keys.toList())
         assertTrue(c["m"] !== src["m"])
         (c.pick("m.k") as MutableList<Any?>).add(99)
         (c.pick("l[0]") as MutableList<Any?>).add(99)
-        assertEquals(parseJsonObject("""{"m":{"k":[1,{"z":1}]},"l":[[1],[2]],"n":null}"""), src)
+        assertEquals(Json.parseObject("""{"m":{"k":[1,{"z":1}]},"l":[[1],[2]],"n":null}"""), src)
 
         val fromImmutable = mapOf<String, Any?>("a" to listOf(1)).deepCopy()
         (fromImmutable["a"] as MutableList<Any?>).add(2)
@@ -780,7 +780,7 @@ class JsonLiteContractTest {
             "skip" toIfNotNull null
             "keep" toIfNotNull 9
         }
-        assertEquals(parseJsonObject("""{"a":{"b":3,"c":[null,2]},"keep":9}"""), s)
+        assertEquals(Json.parseObject("""{"a":{"b":3,"c":[null,2]},"keep":9}"""), s)
 
         val isolated = shape(deepCopy = true) {
             "m" to src["m"]
@@ -791,11 +791,11 @@ class JsonLiteContractTest {
 
     @Test
     fun mergeWithSemantics() {
-        val base = parseJsonObject("""{"a":{"x":1,"y":{"z":1}},"l":[1,2],"s":1,"t":{"u":1},"n":1}""")
-        val over = parseJsonObject("""{"a":{"y":{"w":2},"x":null},"l":[3],"s":{"now":"map"},"t":5,"n":null}""")
+        val base = Json.parseObject("""{"a":{"x":1,"y":{"z":1}},"l":[1,2],"s":1,"t":{"u":1},"n":1}""")
+        val over = Json.parseObject("""{"a":{"y":{"w":2},"x":null},"l":[3],"s":{"now":"map"},"t":5,"n":null}""")
         val merged = base.mergeWith(over)
         assertEquals(
-            parseJsonObject("""{"a":{"x":null,"y":{"z":1,"w":2}},"l":[3],"s":{"now":"map"},"t":5,"n":null}"""),
+            Json.parseObject("""{"a":{"x":null,"y":{"z":1,"w":2}},"l":[3],"s":{"now":"map"},"t":5,"n":null}"""),
             merged
         )
         assertEquals(1, base.pick("a.x"))
@@ -827,28 +827,28 @@ class JsonLiteContractTest {
 
     @Test
     fun diffKindsAndPaths() {
-        val a = parseJsonObject("""{"keep":1,"chg":1,"rm":2,"nul":null,"n":{"x":[1,2],"y":"s"}}""")
-        val b = parseJsonObject("""{"keep":1,"chg":2,"add":3,"nul":null,"n":{"x":[1,2,3],"y":"t"}}""")
+        val a = Json.parseObject("""{"keep":1,"chg":1,"rm":2,"nul":null,"n":{"x":[1,2],"y":"s"}}""")
+        val b = Json.parseObject("""{"keep":1,"chg":2,"add":3,"nul":null,"n":{"x":[1,2,3],"y":"t"}}""")
         val d = a.diff(b)
         assertEquals(5, d.size)
         assertEquals(
             setOf(
-                MapDiff("chg", DiffKind.CHANGED, 1, 2),
-                MapDiff("rm", DiffKind.REMOVED, 2, null),
-                MapDiff("add", DiffKind.ADDED, null, 3),
-                MapDiff("n.x[2]", DiffKind.ADDED, null, 3),
-                MapDiff("n.y", DiffKind.CHANGED, "s", "t")
+                JsonDiff("chg", DiffKind.CHANGED, 1, 2),
+                JsonDiff("rm", DiffKind.REMOVED, 2, null),
+                JsonDiff("add", DiffKind.ADDED, null, 3),
+                JsonDiff("n.x[2]", DiffKind.ADDED, null, 3),
+                JsonDiff("n.y", DiffKind.CHANGED, "s", "t")
             ),
             d.toSet()
         )
 
-        val empty = parseJsonObject("{}")
-        val withNull = parseJsonObject("""{"a":null}""")
-        assertEquals(listOf(MapDiff("a", DiffKind.REMOVED, null, null)), withNull.diff(empty))
-        assertEquals(listOf(MapDiff("a", DiffKind.ADDED, null, null)), empty.diff(withNull))
+        val empty = Json.parseObject("{}")
+        val withNull = Json.parseObject("""{"a":null}""")
+        assertEquals(listOf(JsonDiff("a", DiffKind.REMOVED, null, null)), withNull.diff(empty))
+        assertEquals(listOf(JsonDiff("a", DiffKind.ADDED, null, null)), empty.diff(withNull))
         assertEquals(
-            listOf(MapDiff("a", DiffKind.CHANGED, null, 0)),
-            withNull.diff(parseJsonObject("""{"a":0}"""))
+            listOf(JsonDiff("a", DiffKind.CHANGED, null, 0)),
+            withNull.diff(Json.parseObject("""{"a":0}"""))
         )
 
         for ((l, r) in listOf(
@@ -856,33 +856,33 @@ class JsonLiteContractTest {
             """{"a":1}""" to """{"a":"1"}""",
             """{"a":[1]}""" to """{"a":null}"""
         )) {
-            val diff = parseJsonObject(l).diff(parseJsonObject(r))
+            val diff = Json.parseObject(l).diff(Json.parseObject(r))
             assertEquals(1, diff.size, "$l -> $r")
             assertEquals(DiffKind.CHANGED, diff[0].kind)
         }
-        assertTrue(parseJsonObject(l0).diff(parseJsonObject(l0)).isEmpty())
+        assertTrue(Json.parseObject(l0).diff(Json.parseObject(l0)).isEmpty())
     }
 
     private val l0 = """{"a":[1,{"b":[null,"x"]}],"c":{"d":1.5}}"""
 
     @Test
     fun lcsEmitsMinimalInsertedAndRemoved() {
-        val l = parseJsonObject("""{"l":[1,2,3]}""")
+        val l = Json.parseObject("""{"l":[1,2,3]}""")
         assertEquals(
-            listOf(MapDiff("l[1]", DiffKind.INSERTED, null, 9)),
-            l.diff(parseJsonObject("""{"l":[1,9,2,3]}"""), ListDiffMode.LCS)
+            listOf(JsonDiff("l[1]", DiffKind.INSERTED, null, 9)),
+            l.diff(Json.parseObject("""{"l":[1,9,2,3]}"""), ListDiffMode.LCS)
         )
         assertEquals(
-            listOf(MapDiff("l[1]", DiffKind.REMOVED, 2, null)),
-            l.diff(parseJsonObject("""{"l":[1,3]}"""), ListDiffMode.LCS)
+            listOf(JsonDiff("l[1]", DiffKind.REMOVED, 2, null)),
+            l.diff(Json.parseObject("""{"l":[1,3]}"""), ListDiffMode.LCS)
         )
         assertEquals(
             setOf(
-                MapDiff("l[1]", DiffKind.CHANGED, 2, 9),
-                MapDiff("l[2]", DiffKind.CHANGED, 3, 2),
-                MapDiff("l[3]", DiffKind.ADDED, null, 3)
+                JsonDiff("l[1]", DiffKind.CHANGED, 2, 9),
+                JsonDiff("l[2]", DiffKind.CHANGED, 3, 2),
+                JsonDiff("l[3]", DiffKind.ADDED, null, 3)
             ),
-            l.diff(parseJsonObject("""{"l":[1,9,2,3]}""")).toSet()
+            l.diff(Json.parseObject("""{"l":[1,9,2,3]}""")).toSet()
         )
     }
 
@@ -890,38 +890,38 @@ class JsonLiteContractTest {
     fun applyDiffRegressionsAroundRemovedAndShiftedElements() {
         // A removed element at [0] and a nested removal inside the element that shifts into [0].
         assertRoundTrips(
-            parseJsonObject("""{"users":[{"id":1,"name":"Temp"},{"id":2,"name":"Ada","roles":["dev","ops"]}]}"""),
-            parseJsonObject("""{"users":[{"id":2,"name":"Ada","roles":["dev"]}]}"""),
+            Json.parseObject("""{"users":[{"id":1,"name":"Temp"},{"id":2,"name":"Ada","roles":["dev","ops"]}]}"""),
+            Json.parseObject("""{"users":[{"id":2,"name":"Ada","roles":["dev"]}]}"""),
             "descendant-of-removed"
         )
         assertRoundTrips(
-            parseJsonObject("""{"u":[{"id":1},{"id":2,"r":["a","b","c"],"m":{"k":1,"j":2}}]}"""),
-            parseJsonObject("""{"u":[{"id":2,"r":["a"],"m":{"k":9}}]}"""),
+            Json.parseObject("""{"u":[{"id":1},{"id":2,"r":["a","b","c"],"m":{"k":1,"j":2}}]}"""),
+            Json.parseObject("""{"u":[{"id":2,"r":["a"],"m":{"k":9}}]}"""),
             "nested list+map under shifted element"
         )
         assertRoundTrips(
-            parseJsonObject("""{"u":[{"id":1,"r":[1]},{"id":2,"r":[1,2]},{"id":3,"r":[1,2,3]},{"id":4,"r":[]}]}"""),
-            parseJsonObject("""{"u":[{"id":3,"r":[3]},{"id":5,"r":[5]},{"id":4,"r":[4,4]}]}"""),
+            Json.parseObject("""{"u":[{"id":1,"r":[1]},{"id":2,"r":[1,2]},{"id":3,"r":[1,2,3]},{"id":4,"r":[]}]}"""),
+            Json.parseObject("""{"u":[{"id":3,"r":[3]},{"id":5,"r":[5]},{"id":4,"r":[4,4]}]}"""),
             "two removals + insertion + nested edits"
         )
         assertRoundTrips(
-            parseJsonObject("""{"g":[[1,2],[3,4],[5]]}"""),
-            parseJsonObject("""{"g":[[3,4],[5,6]]}"""),
+            Json.parseObject("""{"g":[[1,2],[3,4],[5]]}"""),
+            Json.parseObject("""{"g":[[3,4],[5,6]]}"""),
             "lists of lists"
         )
         assertRoundTrips(
-            parseJsonObject("""{"l":[1,1,2,1]}"""),
-            parseJsonObject("""{"l":[1,2,1,1,3]}"""),
+            Json.parseObject("""{"l":[1,1,2,1]}"""),
+            Json.parseObject("""{"l":[1,2,1,1,3]}"""),
             "duplicates"
         )
         assertRoundTrips(
-            parseJsonObject("""{"l":[1,2,3,4]}"""),
-            parseJsonObject("""{"l":[2,9,4,5]}"""),
+            Json.parseObject("""{"l":[1,2,3,4]}"""),
+            Json.parseObject("""{"l":[2,9,4,5]}"""),
             "interleaved removals and insertions"
         )
         assertRoundTrips(
-            parseJsonObject("""{"a":{"b":{"c":[1,2,{"d":[1,2,3]}]}}}"""),
-            parseJsonObject("""{"a":{"b":{"c":[{"d":[3]},1]}}}"""),
+            Json.parseObject("""{"a":{"b":{"c":[1,2,{"d":[1,2,3]}]}}}"""),
+            Json.parseObject("""{"a":{"b":{"c":[{"d":[3]},1]}}}"""),
             "deep nesting"
         )
     }
@@ -1022,7 +1022,7 @@ class JsonLiteContractTest {
         val ints = linkedMapOf<String, Any?>("l" to (0 until 400).toList())
         val ints2 = linkedMapOf<String, Any?>("l" to (0 until 400).toMutableList().apply { add(200, 9999) })
         assertEquals(
-            listOf(MapDiff("l[200]", DiffKind.INSERTED, null, 9999)),
+            listOf(JsonDiff("l[200]", DiffKind.INSERTED, null, 9999)),
             ints.diff(ints2, ListDiffMode.LCS)
         )
     }
@@ -1042,25 +1042,25 @@ class JsonLiteContractTest {
         same(1L, JsonNumber("1"))
         same(JsonNumber("1.0"), JsonNumber("1.00"))
         same(JsonNumber("1e2"), 100)
-        assertEquals(1, parseJsonObject("""{"a":1}""").diff(parseJsonObject("""{"a":2}""")).size)
-        assertEquals(1, parseJsonObject("""{"a":1}""").diff(parseJsonObject("""{"a":"1"}""")).size)
+        assertEquals(1, Json.parseObject("""{"a":1}""").diff(Json.parseObject("""{"a":2}""")).size)
+        assertEquals(1, Json.parseObject("""{"a":1}""").diff(Json.parseObject("""{"a":"1"}""")).size)
     }
 
     @Test
     fun applyDiffIdentityAndIsolation() {
-        val t = parseJsonObject("""{"a":1}""")
+        val t = Json.parseObject("""{"a":1}""")
         assertSame(t, t.applyDiff(emptyList()))
-        assertSame(t, t.applyDiff(listOf(MapDiff("a", DiffKind.CHANGED, 1, 2))))
+        assertSame(t, t.applyDiff(listOf(JsonDiff("a", DiffKind.CHANGED, 1, 2))))
         assertEquals(2, t["a"])
 
-        val a = parseJsonObject("""{"k":1}""")
-        val b = parseJsonObject("""{"k":1,"n":{"deep":[1]}}""")
+        val a = Json.parseObject("""{"k":1}""")
+        val b = Json.parseObject("""{"k":1,"n":{"deep":[1]}}""")
         val res = a.deepCopy().applyDiff(a.diff(b))
         (res.pick("n.deep") as MutableList<Any?>).add(2)
         assertEquals(listOf(1), b.pick("n.deep"), "ADDED value leaked a reference into the target")
 
-        val a2 = parseJsonObject("""{"l":[1]}""")
-        val b2 = parseJsonObject("""{"l":[{"k":[1]},1]}""")
+        val a2 = Json.parseObject("""{"l":[1]}""")
+        val b2 = Json.parseObject("""{"l":[{"k":[1]},1]}""")
         val res2 = a2.deepCopy().applyDiff(a2.diff(b2, ListDiffMode.LCS))
         (res2.pick("l[0].k") as MutableList<Any?>).add(2)
         assertEquals(listOf(1), b2.pick("l[0].k"), "INSERTED value leaked a reference into the target")
@@ -1070,7 +1070,7 @@ class JsonLiteContractTest {
     // 7. FLUENT JOINS (Iterable<JMap> & lazy Sequence<JMap>) & EXACT SUMS
     // =========================================================================
 
-    private fun company(): JMMap = parseJsonObject(
+    private fun company(): JMMap = Json.parseObject(
         """
         {
           "users": [
@@ -1221,18 +1221,18 @@ class JsonLiteContractTest {
         for (d in doubles) {
             val s = Json.stringify(d)
             JsonNumber(s) // throws if the text is not RFC 8259 number grammar on this platform
-            val back = (parseJsonAny(s) as Number).toDouble()
+            val back = (Json.parseAny(s) as Number).toDouble()
             assertEquals(d, back, "Double $d serialized as $s")
         }
         for (f in listOf(0.1f, 1.5f, -16777216f, 3.4028235E38f, 1.17549435E-38f)) {
             val s = Json.stringify(f)
             JsonNumber(s)
-            assertEquals(f, (parseJsonAny(s) as Number).toFloat(), "Float $f serialized as $s")
+            assertEquals(f, (Json.parseAny(s) as Number).toFloat(), "Float $f serialized as $s")
         }
         for (z in listOf<Number>(-0.0, -0.0f)) {
             val s = Json.stringify(z)
             JsonNumber(s)
-            val x = (parseJsonAny(s) as Number).toDouble()
+            val x = (Json.parseAny(s) as Number).toDouble()
             assertTrue(x == 0.0 && 1.0 / x < 0.0, "negative zero lost: $s")
         }
     }
@@ -1241,11 +1241,11 @@ class JsonLiteContractTest {
     fun longsBeyondDoublePrecisionSurviveRoundTrips() {
         for (v in listOf(9007199254740993L, -9007199254740993L, Long.MAX_VALUE, Long.MIN_VALUE, 4611686018427387905L)) {
             val text = v.toString()
-            assertEquals(v, parseJsonAny(text), "parse $text")
+            assertEquals(v, Json.parseAny(text), "parse $text")
             assertEquals(text, Json.stringify(v))
             assertEquals(v, linkedMapOf<String, Any?>("v" to v).long("v"))
         }
-        assertEquals("9007199254740993", Json.stringify(parseJsonAny("9007199254740993")))
+        assertEquals("9007199254740993", Json.stringify(Json.parseAny("9007199254740993")))
         val big = JsonNumber("9007199254740993")
         assertEquals(9007199254740993L, linkedMapOf<String, Any?>("v" to big).long("v"))
     }
@@ -1253,12 +1253,12 @@ class JsonLiteContractTest {
     @Test
     fun bomEdgeCases() {
         if (!ContractPolicy.ACCEPT_UTF8_BOM) return
-        assertEquals(listOf<Any?>(1), parseJsonAny("\uFEFF[1]"))
-        assertEquals(listOf<Any?>(1), parseJsonAny("\uFEFF \n [1]"))
-        assertEquals("\uFEFF", (parseJsonAny("[\"\uFEFF\"]") as List<*>)[0], "a BOM inside a string is data")
-        assertEquals("\uFEFF", parseJsonAny("\"\\uFEFF\""))
+        assertEquals(listOf<Any?>(1), Json.parseAny("\uFEFF[1]"))
+        assertEquals(listOf<Any?>(1), Json.parseAny("\uFEFF \n [1]"))
+        assertEquals("\uFEFF", (Json.parseAny("[\"\uFEFF\"]") as List<*>)[0], "a BOM inside a string is data")
+        assertEquals("\uFEFF", Json.parseAny("\"\\uFEFF\""))
         for (bad in listOf("\uFEFF", "\uFEFF\uFEFF[1]", "[1]\uFEFF", "[\uFEFF1]", "\uFEFF\u00A0[1]")) {
-            assertFailsWith<JsonParseException>("BOM edge case of ${bad.length} chars") { parseJsonAny(bad) }
+            assertFailsWith<JsonParseException>("BOM edge case of ${bad.length} chars") { Json.parseAny(bad) }
         }
     }
 
@@ -1270,11 +1270,11 @@ class JsonLiteContractTest {
             } catch (e: Exception) {
                 continue // rejecting is acceptable
             }
-            val back = parseJsonAny(out, JsonParseOptions(strictSurrogates = false)) as String
+            val back = Json.parseAny(out, JsonParseOptions(strictSurrogates = false)) as String
             assertEquals(lone.length, back.length, "escape for ${lone.length}-char string must stay one unit per surrogate")
             assertTrue(back.none { it.isSurrogate() }, "lenient parse must replace lone surrogates")
         }
-        assertEquals("\uD83D\uDE00", parseJsonAny(Json.stringify("\uD83D\uDE00")))
+        assertEquals("\uD83D\uDE00", Json.parseAny(Json.stringify("\uD83D\uDE00")))
     }
 
     // =========================================================================
@@ -1286,7 +1286,7 @@ class JsonLiteContractTest {
         fun nested(n: Int) = "{\"a\":".repeat(n) + "1" + "}".repeat(n)
         for (n in listOf(100, 512, 1000, 2047, 2048, 2049, 2500)) {
             val parsed = try {
-                parseJsonAny(nested(n), maxDepth = n)
+                Json.parseAny(nested(n), maxDepth = n)
             } catch (e: JsonParseException) {
                 continue // the library may cap maxDepth; whatever it accepts must stay usable
             }
@@ -1301,7 +1301,7 @@ class JsonLiteContractTest {
         if (!ContractPolicy.STACK_HOSTILE_TESTS) return
         val text = "[".repeat(100_000) + "]".repeat(100_000)
         neverErrors("parse 100k-deep arrays with maxDepth = Int.MAX_VALUE") {
-            parseJsonAny(text, maxDepth = Int.MAX_VALUE)
+            Json.parseAny(text, maxDepth = Int.MAX_VALUE)
         }
     }
 
@@ -1461,7 +1461,7 @@ class JsonLiteContractTest {
 
     @Test
     fun deepCopyEdgeCases() {
-        val src = parseJsonObject("""{"e":{},"l":[],"n":[[],{}],"z":null}""")
+        val src = Json.parseObject("""{"e":{},"l":[],"n":[[],{}],"z":null}""")
         val c = src.deepCopy()
         assertEquals(src, c)
         assertTrue(c["e"] !== src["e"] && c["l"] !== src["l"], "empty containers must be copied too")
@@ -1516,20 +1516,20 @@ class JsonLiteContractTest {
     @Test
     fun applyDiffIsAllOrNothing() {
         if (!ContractPolicy.APPLYDIFF_IS_ATOMIC) return
-        fun fresh() = parseJsonObject("""{"a":1,"b":5,"l":[1,2,3]}""")
+        fun fresh() = Json.parseObject("""{"a":1,"b":5,"l":[1,2,3]}""")
 
         val conflicting = listOf(
-            MapDiff("a", DiffKind.CHANGED, 1, 2),
-            MapDiff("l[1]", DiffKind.REMOVED, 2, null),
-            MapDiff("b.c", DiffKind.ADDED, null, 1) // b is a scalar: path conflict
+            JsonDiff("a", DiffKind.CHANGED, 1, 2),
+            JsonDiff("l[1]", DiffKind.REMOVED, 2, null),
+            JsonDiff("b.c", DiffKind.ADDED, null, 1) // b is a scalar: path conflict
         )
         val hugePadding = listOf(
-            MapDiff("a", DiffKind.CHANGED, 1, 2),
-            MapDiff("l[5000000]", DiffKind.ADDED, null, 1)
+            JsonDiff("a", DiffKind.CHANGED, 1, 2),
+            JsonDiff("l[5000000]", DiffKind.ADDED, null, 1)
         )
         val badSyntax = listOf(
-            MapDiff("a", DiffKind.CHANGED, 1, 2),
-            MapDiff("x[", DiffKind.ADDED, null, 1)
+            JsonDiff("a", DiffKind.CHANGED, 1, 2),
+            JsonDiff("x[", DiffKind.ADDED, null, 1)
         )
         for ((name, diffs) in listOf("conflict" to conflicting, "padding" to hugePadding, "syntax" to badSyntax)) {
             val doc = fresh()
@@ -1651,7 +1651,7 @@ class JsonLiteContractTest {
 
     @Test
     fun putAtBoundariesAndNegativeIndices() {
-        val doc = parseJsonObject("""{"l":[1,2,3]}""")
+        val doc = Json.parseObject("""{"l":[1,2,3]}""")
         doc.putAt("l[-1]", 9)
         assertEquals(listOf(1, 2, 9), doc.pick("l"))
 
@@ -1671,7 +1671,7 @@ class JsonLiteContractTest {
     @Test
     fun numericEqualityIsDeepAndTypeStrict() {
         if (!ContractPolicy.NUMERIC_EQUALITY_BY_VALUE) return
-        val a = parseJsonObject("""{"a":[{"x":1,"y":[1,2]}],"m":{"n":2}}""")
+        val a = Json.parseObject("""{"a":[{"x":1,"y":[1,2]}],"m":{"n":2}}""")
         val b = linkedMapOf<String, Any?>(
             "a" to listOf(linkedMapOf<String, Any?>("x" to 1.0, "y" to listOf(JsonNumber("1.0"), 2L))),
             "m" to linkedMapOf<String, Any?>("n" to JsonNumber("2e0"))
@@ -1694,7 +1694,7 @@ class JsonLiteContractTest {
 
     @Test
     fun nestedFastPathMatchesGeneralPathParserOnAllEdgeCases() {
-        val doc = parseJsonObject(
+        val doc = Json.parseObject(
             """
             {
               "a": { "b": { "c": [10, { "d": [20, 30] }] } },
@@ -1718,7 +1718,7 @@ class JsonLiteContractTest {
             assertNull(doc.pick(bad), "malformed nested path '$bad' must yield null")
         }
 
-        val rootArr = parseJsonAny("""[{"x": {"y": 7}}]""")
+        val rootArr = Json.parseAny("""[{"x": {"y": 7}}]""")
         withJson {
             assertEquals(7, rootArr.int("[0].x.y"))
             assertNull(rootArr.pick("[0].x."))
@@ -1745,23 +1745,23 @@ class JsonLiteContractTest {
             "3.14159265358979323846" to 3.141592653589793
         )
         for ((raw, expected) in samples) {
-            assertEquals(expected, parseJsonAny(raw), "STANDARD fast double mismatch for '$raw'")
-            assertEquals(JsonNumber(raw), parseJsonAny(raw, exact), "EXACT must preserve '$raw'")
+            assertEquals(expected, Json.parseAny(raw), "STANDARD fast double mismatch for '$raw'")
+            assertEquals(JsonNumber(raw), Json.parseAny(raw, exact), "EXACT must preserve '$raw'")
         }
 
-        val negZeroDbl = parseJsonAny("-0.0") as Double
+        val negZeroDbl = Json.parseAny("-0.0") as Double
         assertTrue(negZeroDbl == 0.0 && 1.0 / negZeroDbl < 0.0, "-0.0 must stay negative zero")
-        val negZeroExp = parseJsonAny("-0.00e5") as Double
+        val negZeroExp = Json.parseAny("-0.00e5") as Double
         assertTrue(negZeroExp == 0.0 && 1.0 / negZeroExp < 0.0, "-0.00e5 must stay negative zero")
-        assertEquals(JsonNumber("-0"), parseJsonAny("-0"))
-        assertEquals(JsonNumber("1e-999"), parseJsonAny("1e-999"))
-        assertEquals(JsonNumber("1e999"), parseJsonAny("1e999"))
-        assertEquals(JsonNumber("1.5e999999999999"), parseJsonAny("1.5e999999999999"))
+        assertEquals(JsonNumber("-0"), Json.parseAny("-0"))
+        assertEquals(JsonNumber("1e-999"), Json.parseAny("1e-999"))
+        assertEquals(JsonNumber("1e999"), Json.parseAny("1e999"))
+        assertEquals(JsonNumber("1.5e999999999999"), Json.parseAny("1.5e999999999999"))
     }
 
     @Test
     fun projectionFastPathsDetachTerminalsAndPreserveMultiIndexNulls() {
-        val doc = parseJsonObject(
+        val doc = Json.parseObject(
             """
             {
               "items": [null, {"name": "Ada", "tags": ["a"]}, {"name": "Grace", "tags": ["b"]}],
@@ -1811,7 +1811,7 @@ class JsonLiteContractTest {
         // 1. ignoreNulls = true, deepCopy = true (default isolation)
         val mergedIgnoreDeep = base.mergeWith(over, ignoreNulls = true, deepCopy = true)
         assertEquals(
-            parseJsonObject(
+            Json.parseObject(
                 """
                 {
                   "a": 1,
@@ -2040,7 +2040,7 @@ class JsonLiteContractTest {
 
     @Test
     fun objAccessorExtractsNestedObjectsCleanlyOnJMapAndJsonScope() {
-        val doc = parseJsonObject(
+        val doc = Json.parseObject(
             """
             {
               "": { "secret": 42 },
@@ -2081,7 +2081,7 @@ class JsonLiteContractTest {
         assertNull(doc.obj("a["))
 
         // JsonScope (withJson + root array + null receiver)
-        val rootArr: Any? = parseJsonAny("""[{"x": 1, "y": 2}, null, 99]""")
+        val rootArr: Any? = Json.parseAny("""[{"x": 1, "y": 2}, null, 99]""")
         val nullRoot: Any? = null
         withJson {
             assertEquals(1, rootArr.obj("[0]")?.int("x"))
@@ -2103,7 +2103,7 @@ class JsonLiteContractTest {
 
     @Test
     fun typedMapViewsNavigateDictionaryTreesWithZeroCastingAndO1Lookups() {
-        val doc = parseJsonObject(
+        val doc = Json.parseObject(
             """
             {
               "services": {
@@ -2299,7 +2299,7 @@ class JsonLiteContractTest {
         assertTrue(doc.boolMap("bools").diff(mapOf("on" to true, "off" to false)).isEmpty())
 
         // JsonScope (withJson + root array + null receiver + shape)
-        val rootArr: Any? = parseJsonAny("""[{"a": 1, "b": "x"}, {"k": "v"}]""")
+        val rootArr: Any? = Json.parseAny("""[{"a": 1, "b": "x"}, {"k": "v"}]""")
         val nullRoot: Any? = null
         withJson {
             assertEquals(mapOf("a" to 1), rootArr.intMap("[0]"))
@@ -2316,5 +2316,395 @@ class JsonLiteContractTest {
         }
         assertEquals(1, reshaped.int("firstCount"))
         assertEquals(listOf("on", "off"), reshaped.list("flagKeys"))
+    }
+
+    // =========================================================================
+    // 16. parseArray, Root-Array Diff/ApplyDiff, Option A INSERTED
+    // =========================================================================
+
+    @Test
+    fun parseArrayHandlesValidInvalidBomAndExactMode() {
+        val arr = Json.parseArray("""[1, "two", {"k": 19.95}, null]""", exact)
+        assertEquals(4, arr.size)
+        assertEquals(1, arr[0])
+        assertEquals("two", arr[1])
+        assertEquals(JsonNumber("19.95"), withJson { arr.num("[2].k") })
+        assertNull(arr[3])
+
+        assertEquals(listOf<Any?>(1, 2), Json.parseArray("\uFEFF [1, 2]"))
+        assertEquals(listOf<Any?>(listOf<Any?>(1)), Json.parseArray("[[1]]", maxDepth = 2))
+        assertFailsWith<JsonParseException> { Json.parseArray("[[[1]]]", maxDepth = 2) }
+
+        for (notArray in listOf("{}", "1", "null", "\"s\"", "true")) {
+            assertFailsWith<JsonParseException>("parseArray should reject '$notArray'") {
+                Json.parseArray(notArray)
+            }
+        }
+    }
+
+    @Test
+    fun rootArrayAndArbitraryValueDiffAndApplyDiffRoundTrip() {
+        // 1. Typed List<JMap>.diff + MutableList<JMMap>.applyDiff with JsonScope matchBy
+        val beforeNodes: List<JMap> = listOf(
+            shape { "meta.id" to "n1"; "port" to 8080; "tags" to mutableListOf("a", "b") },
+            shape { "meta.id" to "n2"; "port" to 8080; "tags" to mutableListOf("c") }
+        )
+        val afterNodes: List<JMap> = listOf(
+            shape { "meta.id" to "n0"; "port" to 80; "tags" to mutableListOf("edge") },
+            shape { "meta.id" to "n1"; "port" to 8443; "tags" to mutableListOf("a") }
+        )
+
+        val lcsDiffs = beforeNodes.diff(afterNodes, ListDiffMode.LCS) { it.str("meta.id") }
+        assertTrue(lcsDiffs.any { it.path == "[0]" && it.kind == DiffKind.INSERTED })
+        assertTrue(lcsDiffs.any { it.path == "[1]" && it.kind == DiffKind.REMOVED })
+        assertTrue(lcsDiffs.any { it.path == "[1].port" && it.kind == DiffKind.CHANGED && it.newValue == 8443 })
+        assertTrue(lcsDiffs.any { it.path == "[1].tags[1]" && it.kind == DiffKind.REMOVED })
+
+        val patchedNodes = beforeNodes.deepCopy().applyDiff(lcsDiffs)
+        assertEquals(afterNodes, patchedNodes)
+        assertEquals(8080, beforeNodes[0].int("port")) // source untouched
+
+        val indexDiffs = beforeNodes.diff(afterNodes, ListDiffMode.INDEX)
+        assertEquals(afterNodes, beforeNodes.deepCopy().applyDiff(indexDiffs))
+
+        // 2. MutableList<JMMap>.applyDiff rejects non-map root writes & null-padding atomically
+        val typedTarget = beforeNodes.deepCopy()
+        val typedSnap = typedTarget.toJsonString()
+        assertFailsWith<IllegalStateException> {
+            typedTarget.applyDiff(listOf(JsonDiff("[-1]", DiffKind.INSERTED, null, "not-a-map")))
+        }
+        assertFailsWith<IllegalStateException> {
+            typedTarget.applyDiff(listOf(JsonDiff("[0]", DiffKind.CHANGED, null, 123)))
+        }
+        assertFailsWith<IndexOutOfBoundsException> {
+            typedTarget.applyDiff(listOf(JsonDiff("[5]", DiffKind.ADDED, null, shape { "meta.id" to "gap" })))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            typedTarget.applyDiff(listOf(JsonDiff("key", DiffKind.ADDED, null, 1)))
+        }
+        assertEquals(typedSnap, typedTarget.toJsonString())
+
+        // 3. Json.diff & Json.applyDiff on scalar arrays and root replacements (path == "")
+        val oldTags = Json.parseArray("""["edge", "tls", "v1"]""")
+        val newTags = Json.parseArray("""["edge", "mtls", "tls", "v1"]""")
+        val tagDiffs = Json.diff(oldTags, newTags, ListDiffMode.LCS)
+        assertEquals(listOf(JsonDiff("[1]", DiffKind.INSERTED, null, "mtls")), tagDiffs)
+        val patchedTags = Json.applyDiff(oldTags, tagDiffs)
+        assertEquals(newTags, patchedTags)
+        assertEquals(listOf<Any?>("edge", "tls", "v1"), oldTags) // source untouched
+
+        val scalarDiff = Json.diff(1, 2)
+        assertEquals(listOf(JsonDiff("", DiffKind.CHANGED, 1, 2)), scalarDiff)
+        assertEquals(2, Json.applyDiff(1, scalarDiff))
+        assertTrue(Json.diff(1, JsonNumber("1.00")).isEmpty())
+
+        val typeSwapDiff = Json.diff(mapOf("a" to 1), listOf(1, 2))
+        assertEquals(listOf(JsonDiff("", DiffKind.CHANGED, mapOf("a" to 1), listOf(1, 2))), typeSwapDiff)
+        assertEquals(listOf<Any?>(1, 2), Json.applyDiff(mapOf("a" to 1), typeSwapDiff))
+
+        assertFailsWith<IllegalArgumentException> {
+            Json.applyDiff(1, listOf(JsonDiff("", DiffKind.REMOVED, 1, null)))
+        }
+        assertFailsWith<IllegalStateException> {
+            Json.applyDiff(1, listOf(JsonDiff("a", DiffKind.ADDED, null, 2)))
+        }
+    }
+
+    @Test
+    fun applyDiffInsertedOptionANegativeIndicesAndStrictErrors() {
+        // -1 appends, -2 inserts before last, -3 prepends on 2-element list
+        val doc = Json.parseObject("""{"items": ["A", "B"], "empty": [], "groups": [{"items": ["x"]}, {"items": ["y"]}], "s": 5}""")
+
+        val d1 = doc.deepCopy().applyDiff(listOf(JsonDiff("items[-1]", DiffKind.INSERTED, null, "C")))
+        assertEquals(listOf<Any?>("A", "B", "C"), d1.list("items"))
+        assertEquals("C", d1.pick("items[-1]"))
+
+        val d2 = doc.deepCopy().applyDiff(listOf(JsonDiff("items[-2]", DiffKind.INSERTED, null, "X")))
+        assertEquals(listOf<Any?>("A", "X", "B"), d2.list("items"))
+        assertEquals("X", d2.pick("items[-2]"))
+
+        val d3 = doc.deepCopy().applyDiff(listOf(JsonDiff("items[-3]", DiffKind.INSERTED, null, "Z")))
+        assertEquals(listOf<Any?>("Z", "A", "B"), d3.list("items"))
+        assertEquals("Z", d3.pick("items[-3]"))
+
+        // -1 on empty list inserts at 0
+        val dEmpty = doc.deepCopy().applyDiff(listOf(JsonDiff("empty[-1]", DiffKind.INSERTED, null, "first")))
+        assertEquals(listOf<Any?>("first"), dEmpty.list("empty"))
+
+        // Multiple insertions: non-negative ascending first, then negative in caller order
+        val dMulti = doc.deepCopy().applyDiff(
+            listOf(
+                JsonDiff("items[-1]", DiffKind.INSERTED, null, "tail1"),
+                JsonDiff("items[0]", DiffKind.INSERTED, null, "head"),
+                JsonDiff("items[-1]", DiffKind.INSERTED, null, "tail2")
+            )
+        )
+        assertEquals(listOf<Any?>("head", "A", "B", "tail1", "tail2"), dMulti.list("items"))
+
+        // Intermediate negative index uses existing-element indexing; terminal uses post-insertion indexing
+        // Also tests O(1) resolved parent-path bucketing when groups[1] and groups[-1] alias the same list
+        val dNested = doc.deepCopy().applyDiff(
+            listOf(
+                JsonDiff("groups[1].items[0]", DiffKind.INSERTED, null, "pre"),
+                JsonDiff("groups[-1].items[-1]", DiffKind.INSERTED, null, "post")
+            )
+        )
+        assertEquals(listOf<Any?>("pre", "y", "post"), dNested.list("groups[1].items"))
+
+        // Strict fail-fast & atomicity on underflow, overflow, missing parent, scalar parent, non-index path
+        val snap = doc.toJsonString()
+        assertFailsWith<IndexOutOfBoundsException> {
+            doc.applyDiff(listOf(JsonDiff("items[-4]", DiffKind.INSERTED, null, "oob")))
+        }
+        assertFailsWith<IndexOutOfBoundsException> {
+            doc.applyDiff(listOf(JsonDiff("items[3]", DiffKind.INSERTED, null, "oob")))
+        }
+        assertFailsWith<IndexOutOfBoundsException> {
+            doc.applyDiff(listOf(JsonDiff("empty[-2]", DiffKind.INSERTED, null, "oob")))
+        }
+        assertFailsWith<IllegalStateException> {
+            doc.applyDiff(listOf(JsonDiff("missing[0]", DiffKind.INSERTED, null, "x")))
+        }
+        assertFailsWith<IllegalStateException> {
+            doc.applyDiff(listOf(JsonDiff("s[0]", DiffKind.INSERTED, null, "x")))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            doc.applyDiff(listOf(JsonDiff("items", DiffKind.INSERTED, null, "x")))
+        }
+        assertEquals(snap, doc.toJsonString(), "failed INSERTED diffs must leave document untouched")
+    }
+
+    @Test
+    fun typedScalarListViewsAndJsonScalarConvertersHandleMixedArrays() {
+        val exactDoc = Json.parseObject(
+            """
+            {
+              "prices": [10, 19.95, 0.05, null, "bad"],
+              "ids": [1, 2.0, 3.00, 1.5, 2147483648, "4", null],
+              "longs": [1, 9223372036854775807, 9223372036854775808, 2.5],
+              "tags": ["a", null, 1, "b"],
+              "flags": [true, false, "true", 1, null],
+              "onlyBad": [null, "nope"],
+              "": [7, 8]
+            }
+            """.trimIndent(),
+            exact
+        )
+
+        // Exact mixed-number array: Int(10) + JsonNumber("19.95") + JsonNumber("0.05")
+        val prices = exactDoc.numList("prices")
+        assertFalse(prices.isEmpty())
+        assertEquals(3, prices.size)
+        assertTrue(prices.sum().numericallyEquals(JsonNumber("30")))
+        assertEquals(listOf(10.0, 19.95, 0.05), exactDoc.dblList("prices"))
+
+        assertEquals(listOf(1, 2, 3), exactDoc.intList("ids"))
+        assertEquals(listOf(1L, Long.MAX_VALUE), exactDoc.longList("longs"))
+        assertEquals(listOf("a", "b"), exactDoc.strList("tags"))
+        assertEquals(listOf(true, false), exactDoc.boolList("flags"))
+        assertEquals(listOf(7, 8), exactDoc.intList("\"\""))
+        assertTrue(exactDoc.intList("onlyBad").isEmpty())
+        assertEquals(0, exactDoc.intList("onlyBad").size)
+        assertEquals(emptyList<Int>(), exactDoc.intList("missing"))
+
+        // Lazy streaming short-circuits without materializing
+        assertEquals(listOf("a"), exactDoc.strList("tags").asSequence().take(1).toList())
+
+        // JsonScope parity: default path "" on root arrays (including objs() default)
+        val rootNums = Json.parseArray("""[10, 19.95, "skip", 0.05]""", exact)
+        val rootObjs = Json.parseArray("""[{"id": 1}, "skip", {"id": 2}]""")
+        withJson {
+            assertTrue(rootNums.numList().sum().numericallyEquals(JsonNumber("30")))
+            assertEquals(listOf(10), rootNums.intList())
+            assertEquals(listOf("skip"), rootNums.strList())
+            assertEquals(listOf(1, 2), rootObjs.objs().map { it.int("id") })
+        }
+
+        // Json.* scalar converters on loose Any? values
+        assertEquals("hi", Json.str("hi"))
+        assertNull(Json.str(5))
+        assertEquals(5, Json.int(JsonNumber("5.00")))
+        assertNull(Json.int(2147483648L))
+        assertEquals(2147483648L, Json.long(2147483648L))
+        assertNull(Json.long(1.5))
+        assertEquals(1.5, Json.dbl(JsonNumber("1.5")))
+        assertNull(Json.dbl(Double.NaN))
+        assertEquals(JsonNumber("10"), Json.num(10))
+        assertNull(Json.num(Double.POSITIVE_INFINITY))
+        assertEquals(true, Json.bool(true))
+        assertNull(Json.bool("true"))
+        assertTrue(exactDoc.list("prices")!!.mapNotNull(Json::num).sum().numericallyEquals(JsonNumber("30")))
+    }
+
+    @Test
+    fun jsonKeyWrapperPreservesValueAndAlignsWithJsonEquals() {
+        val k1 = Json.key(1)
+        val k2 = Json.key(1L)
+        val k3 = Json.key(JsonNumber("1.00"))
+        assertEquals(k1, k2)
+        assertEquals(k2, k3)
+        assertEquals(k1.hashCode(), k3.hashCode())
+        assertEquals(1, k1.value)
+        assertEquals(JsonNumber("1.00"), k3.value)
+        assertEquals("1.00", k3.toString())
+        assertSame(k3, Json.key(k3))
+
+        val listKey = Json.key(listOf(1, 2))
+        assertEquals(Json.key(listOf(1L, JsonNumber("2.0"))), listKey)
+        assertEquals("[1, 2]", listKey.toString())
+
+        // Alignment of Json.equals and Json.key on non-String map keys
+        val m1 = mapOf<Any?, Any?>(1 to "a", "x" to 2)
+        val m2 = mapOf<Any?, Any?>(1L to "a", "x" to 2.0)
+        assertTrue(Json.equals(m1, m2))
+        assertEquals(Json.key(m1), Json.key(m2))
+
+        val m3 = mapOf<Any?, Any?>(1 to "a", 1L to "a")
+        val m4 = mapOf<Any?, Any?>(1L to "a", "x" to "b")
+        assertFalse(Json.equals(m3, m4))
+    }
+
+    @Test
+    fun compiledJsonPathEvaluatesAllAccessorsAndValidatesUpfront() {
+        val doc = Json.parseObject(
+            """
+            {
+              "hosts": { "192.168.1.1": { "port": 8080, "tls": true, "tags": ["a", "b"], "nums": [1, 2.5] } },
+              "items": [{"id": 1}, "skip", {"id": 2}],
+              "env": {"A": "1", "B": 2}
+            }
+            """.trimIndent(),
+            exact
+        )
+
+        val pPort = JsonPath.compile("""hosts."192.168.1.1".port""")
+        val pHost = JsonPath.compile("""hosts['192.168.1.1']""")
+        val pTags = JsonPath.compile("""hosts."192.168.1.1".tags""")
+        val pNums = JsonPath.compile("""hosts."192.168.1.1".nums""")
+        val pItems = JsonPath.compile("items[*]")
+        val pEnv = JsonPath.compile("env")
+
+        assertEquals(8080, pPort.int(doc))
+        assertEquals(8080L, pPort.long(doc))
+        assertEquals(8080.0, pPort.dbl(doc))
+        assertEquals(JsonNumber("8080"), pPort.num(doc))
+        assertEquals(true, pHost.obj(doc)?.bool("tls"))
+        assertEquals(listOf("a", "b"), pTags.strList(doc))
+        assertTrue(pNums.numList(doc).sum().numericallyEquals(JsonNumber("3.5")))
+        assertEquals(listOf(1, 2), pItems.objs(doc).map { it.int("id") })
+        assertEquals(mapOf("A" to "1"), pEnv.strMap(doc))
+        assertEquals(mapOf("B" to 2), pEnv.intMap(doc))
+
+        assertEquals(pPort, JsonPath.compile("""hosts."192.168.1.1".port"""))
+        assertEquals(pPort.hashCode(), JsonPath.compile("""hosts."192.168.1.1".port""").hashCode())
+        assertEquals("""hosts."192.168.1.1".port""", pPort.toString())
+
+        assertFailsWith<IllegalArgumentException> { JsonPath.compile("") }
+        assertFailsWith<IllegalArgumentException> { JsonPath.compile("a[") }
+        assertFailsWith<IllegalArgumentException> { JsonPath.compile("a.") }
+    }
+
+    @Test
+    fun streamingWriteToAndNoCopyIterableSerialization() {
+        val doc = Json.parseObject("""{"a":[1,2],"b":{"c":"hi"}}""")
+        val out1 = StringBuilder()
+        doc.writeJsonTo(out1)
+        assertEquals(doc.toJsonString(), out1.toString())
+
+        val outPretty = StringBuilder()
+        doc.writeJsonTo(outPretty, pretty = true)
+        assertEquals(doc.toJsonString(pretty = true), outPretty.toString())
+
+        // Custom Appendable (not StringBuilder) exercises Appendable-only code paths
+        class CustomAppendable : Appendable {
+            val sb = StringBuilder()
+            override fun append(value: Char): Appendable { sb.append(value); return this }
+            override fun append(value: CharSequence?): Appendable { sb.append(value); return this }
+            override fun append(value: CharSequence?, startIndex: Int, endIndex: Int): Appendable {
+                sb.append(value, startIndex, endIndex); return this
+            }
+        }
+        val custom = CustomAppendable()
+        val mixed = linkedMapOf<String, Any?>(
+            "i" to 42,
+            "l" to 9000000000L,
+            "b" to true,
+            "s" to "a\"b\nc",
+            "set" to linkedSetOf(1, 2, 3),
+            "chars" to charArrayOf('X', '\n')
+        )
+        Json.writeTo(mixed, custom)
+        assertEquals(Json.stringify(mixed), custom.sb.toString())
+
+        val rowsOut = StringBuilder()
+        listOf<JMap>(mapOf("id" to 1), mapOf("id" to 2)).writeJsonTo(rowsOut)
+        assertEquals("""[{"id":1},{"id":2}]""", rowsOut.toString())
+    }
+
+    @Test
+    fun iterativeEvalStepsNeverOverflowsOnDeepOrWildcardPaths() {
+        if (!ContractPolicy.STACK_HOSTILE_TESTS) return
+
+        // 1. 2,500-deep quoted path (forces evalSteps instead of walkSimpleNestedPath)
+        val deep = deepMap(2_500, 99)
+        val root = linkedMapOf<String, Any?>("x.y" to deep)
+        val deepPath = "\"x.y\"" + ".a".repeat(2_500)
+        assertEquals(99, root.int(deepPath))
+
+        // 2. Hostile chained wildcard path: 10,000 consecutive [*] steps
+        val doc = linkedMapOf<String, Any?>("a" to listOf(1, 2))
+        val wildcardPath = "a" + "[*]".repeat(10_000)
+        assertEquals(listOf<Any?>(1, 2), doc.pick(wildcardPath))
+
+        // 3. Chained slices never nest subList wrappers
+        val slicePath = "a" + "[0..1]".repeat(10_000)
+        assertEquals(listOf<Any?>(1, 2), doc.pick(slicePath))
+    }
+
+    @Test
+    fun putAtAndRemoveAtHandleReadOnlyNestedContainersAtomically() {
+        val readOnlyNested = mapOf("m" to mapOf("items" to listOf("x")))
+        val doc = shape {
+            "tags" to listOf("a")
+            "nested" to readOnlyNested
+        }
+
+        // Failed writes against read-only containers must still fail atomically before any mutation
+        val snap = doc.toJsonString()
+        assertFailsWith<IndexOutOfBoundsException> { doc.putAt("tags[-5]", "bad") }
+        assertFailsWith<IllegalStateException> { doc.putAt("tags.bad", 1) }
+        assertFailsWith<IllegalArgumentException> { doc.putAt("tags[5000000]", 1) }
+        assertEquals(snap, doc.toJsonString())
+
+        // Valid writes transparently promote nested read-only listOf / mapOf to mutable copies
+        doc.putAt("tags[1]", "b")
+        assertEquals(listOf("a", "b"), doc.strList("tags"))
+
+        doc.putAt("nested.m.items[1]", "y")
+        assertEquals(listOf("x", "y"), doc.strList("nested.m.items"))
+
+        doc.removeAt("tags[0]")
+        assertEquals(listOf("b"), doc.strList("tags"))
+    }
+
+    @Test
+    fun walkSkipsNullKeysAndEnginesStreamNonRandomAccessLists() {
+        val mapWithNullKey = linkedMapOf<Any?, Any?>(null to "drop", "ok" to 1)
+        val walked = withJson { mapWithNullKey.walk().toList() }
+        assertEquals(listOf("", "ok"), walked.map { it.path })
+
+        class SequentialOnlyList<E>(private val backing: List<E>) : AbstractList<E>() {
+            override val size: Int get() = backing.size
+            override fun get(index: Int): E = backing[index]
+        }
+
+        val seqList = SequentialOnlyList<Any?>(listOf(mapOf("id" to 1), "skip", mapOf("id" to 2)))
+        val doc: JMap = mapOf("items" to seqList)
+        assertEquals(listOf(1, 2), doc.objs("items").asSequence().map { it.int("id") }.toList())
+        assertEquals("""{"items":[{"id":1},"skip",{"id":2}]}""", doc.toJsonString())
+        assertTrue(Json.equals(doc, doc.deepCopy()))
+        assertEquals(Json.key(doc), Json.key(doc.deepCopy()))
+        assertEquals(listOf<Any?>(1, 2), doc.findAll("id"))
+        assertTrue(doc.walk().any { it.path == "items[2].id" && it.value == 2 })
     }
 }

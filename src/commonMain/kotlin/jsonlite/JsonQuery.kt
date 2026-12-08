@@ -60,73 +60,107 @@ fun JMap.list(path: String): List<Any?>? = evalPick(this, path) as? List<*>
 fun JMap.obj(path: String): JMap? = evalObj(this, path)
 
 /**
- * Returns a lightweight read-only [List] view of all JSON object maps in the list at [path],
- * ignoring non-map elements.
+ * Returns a live read-only [List] view of all JSON object maps in the list at [path],
+ * skipping non-map elements. Defaults to `""` (empty on a map root; views the root list in [JsonScope]).
  *
- * - Matches [pick] semantics directly (does not flatten nested lists; chain
- *   `doc.objs("depts").asSequence().flatMap { it.objs("employees").asSequence() }` to flatten lazily).
- * - Backed directly by the underlying JSON list without copying; do not mutate the source list
- *   while iterating or indexing the returned view.
+ * Matches [pick] semantics directly (does not flatten nested lists). Do not mutate the source list
+ * while iterating or indexing the returned view.
  */
-fun JMap.objs(path: String): List<JMap> = evalObjs(this, path)
+fun JMap.objs(path: String = ""): List<JMap> = evalObjs(this, path)
 
 /**
- * Returns a zero-copy read-only [Map] view of all [String] entries in the JSON object at [path],
+ * Returns a live read-only [List] view of all [String] elements in the JSON array at [path],
+ * skipping `null` and non-string values. Defaults to `""`.
+ */
+fun JMap.strList(path: String = ""): List<String> = evalStrList(this, path)
+
+/**
+ * Returns a live read-only [List] view of all exact [Int] elements in the JSON array at [path]
+ * (never wraps or saturates), skipping `null`, fractional, non-numeric, and out-of-range values.
+ */
+fun JMap.intList(path: String = ""): List<Int> = evalIntList(this, path)
+
+/**
+ * Returns a live read-only [List] view of all exact [Long] elements in the JSON array at [path]
+ * (never wraps or saturates), skipping `null`, fractional, non-numeric, and out-of-range values.
+ */
+fun JMap.longList(path: String = ""): List<Long> = evalLongList(this, path)
+
+/**
+ * Returns a live read-only [List] view of all finite [Double] elements in the JSON array at [path],
+ * skipping `null`, non-numeric, and non-finite values.
+ */
+fun JMap.dblList(path: String = ""): List<Double> = evalDblList(this, path)
+
+/**
+ * Returns a live read-only [List] view of all lossless [JsonNumber] elements in the JSON array at [path]
+ * (converting mixed `Int`/`Long`/`Double`/`JsonNumber` entries uniformly), skipping `null` and non-finite values.
+ */
+fun JMap.numList(path: String = ""): List<JsonNumber> = evalNumList(this, path)
+
+/**
+ * Returns a live read-only [List] view of all [Boolean] elements in the JSON array at [path],
+ * skipping `null` and non-boolean values.
+ */
+fun JMap.boolList(path: String = ""): List<Boolean> = evalBoolList(this, path)
+
+/**
+ * Returns a live read-only [Map] view of all [String] entries in the JSON object at [path],
  * skipping `null` and non-string values. Defaults to `""` (this root map); quote `"\"\""` to read a literal `""` key.
  * Do not mutate the underlying map while iterating or sizing the returned view.
  */
 fun JMap.strMap(path: String = ""): Map<String, String> = evalStrMap(this, path)
 
 /**
- * Returns a zero-copy read-only [Map] view of all exact [Int] entries in the JSON object at [path]
+ * Returns a live read-only [Map] view of all exact [Int] entries in the JSON object at [path]
  * (never wraps or saturates), skipping `null`, fractional, non-numeric, and out-of-range values.
  * Defaults to `""` (this root map).
  */
 fun JMap.intMap(path: String = ""): Map<String, Int> = evalIntMap(this, path)
 
 /**
- * Returns a zero-copy read-only [Map] view of all exact [Long] entries in the JSON object at [path]
+ * Returns a live read-only [Map] view of all exact [Long] entries in the JSON object at [path]
  * (never wraps or saturates), skipping `null`, fractional, non-numeric, and out-of-range values.
  * Defaults to `""` (this root map).
  */
 fun JMap.longMap(path: String = ""): Map<String, Long> = evalLongMap(this, path)
 
 /**
- * Returns a zero-copy read-only [Map] view of all finite [Double] entries in the JSON object at [path],
+ * Returns a live read-only [Map] view of all finite [Double] entries in the JSON object at [path],
  * skipping `null`, non-numeric, and non-finite values. Defaults to `""` (this root map).
  */
 fun JMap.dblMap(path: String = ""): Map<String, Double> = evalDblMap(this, path)
 
 /**
- * Returns a zero-copy read-only [Map] view of all lossless [JsonNumber] entries in the JSON object at [path],
+ * Returns a live read-only [Map] view of all lossless [JsonNumber] entries in the JSON object at [path],
  * skipping `null`, non-numeric, and non-finite values. Defaults to `""` (this root map).
  */
 fun JMap.numMap(path: String = ""): Map<String, JsonNumber> = evalNumMap(this, path)
 
 /**
- * Returns a zero-copy read-only [Map] view of all [Boolean] entries in the JSON object at [path],
+ * Returns a live read-only [Map] view of all [Boolean] entries in the JSON object at [path],
  * skipping `null` and non-boolean values. Defaults to `""` (this root map).
  */
 fun JMap.boolMap(path: String = ""): Map<String, Boolean> = evalBoolMap(this, path)
 
 /**
- * Returns a zero-copy read-only [Map] view of all JSON array ([List]) entries in the JSON object at [path],
+ * Returns a live read-only [Map] view of all JSON array ([List]) entries in the JSON object at [path],
  * skipping `null` and non-list values. Defaults to `""` (this root map).
  */
 fun JMap.listMap(path: String = ""): Map<String, List<Any?>> = evalListMap(this, path)
 
 /**
- * Returns a zero-copy read-only [Map] view of all nested JSON object ([JMap]) entries in the JSON object
+ * Returns a live read-only [Map] view of all nested JSON object ([JMap]) entries in the JSON object
  * at [path], skipping `null` and non-map values. Defaults to `""` (this root map); quote `"\"\""` to read
  * a literal `""` key.
  *
  * Ideal for dictionary-shaped JSON trees (e.g., `for ((id, item) in doc.objMap("items"))`) with O(1)
- * key lookups and zero copying. Do not mutate the underlying map while iterating or sizing the returned view.
+ * key lookups. Do not mutate the underlying map while iterating or sizing the returned view.
  */
 fun JMap.objMap(path: String = ""): Map<String, JMap> = evalObjMap(this, path)
 
 // -----------------------------------------------------------------------------
-// Internal evaluation engines (shared with JsonScope & JsonJoin)
+// Internal evaluation engines (shared with JsonScope, JsonPath, JsonJoin, JsonNumber)
 // -----------------------------------------------------------------------------
 
 private const val LONG_MIN_DOUBLE = -4294967296.0 * 2147483648.0 // -2^63 (exact in IEEE 754)
@@ -160,7 +194,7 @@ private fun evalPickNestedOrComplex(root: Any, path: String, firstDelimPos: Int)
 
 private fun evalPickComplex(root: Any, path: String): Any? {
     val steps = parseReadPath(path) ?: return null
-    return evalSteps(root, steps, stepIndex = 0)
+    return evalSteps(root, steps)
 }
 
 /**
@@ -181,7 +215,6 @@ private fun walkSimpleNestedPath(root: Any, path: String, firstDelimPos: Int): A
         pos = firstDelimPos
         expectNext = false
     } else {
-        // Leading '.' is invalid; leading '[' is handled at pos == 0 below
         if (path[0] == '.') return PATH_FALLBACK
         current = root
         pos = 0
@@ -193,7 +226,6 @@ private fun walkSimpleNestedPath(root: Any, path: String, firstDelimPos: Int): A
             when (val ch = path[pos]) {
                 '"', '\'', '\\', '.', ']' -> return PATH_FALLBACK
                 '[' -> {
-                    // Leading '[' is valid only at root (e.g. "[0].id"), never right after '.'
                     if (pos > 0) return PATH_FALLBACK
                     val closeIdx = path.indexOf(']', startIndex = pos + 1)
                     if (closeIdx <= pos + 1) return PATH_FALLBACK
@@ -243,115 +275,68 @@ private fun walkSimpleNestedPath(root: Any, path: String, firstDelimPos: Int): A
     return if (expectNext) PATH_FALLBACK else current
 }
 
-internal fun evalSteps(node: Any?, steps: List<ReadStep>, stepIndex: Int): Any? {
-    if (stepIndex == steps.size) return node
-    if (node == null) return null
+// -----------------------------------------------------------------------------
+// Iterative Read-Step Evaluator (Zero Call-Stack Recursion)
+// -----------------------------------------------------------------------------
 
-    return when (val step = steps[stepIndex]) {
-        is ReadStep.Key -> {
-            val next = (node as? Map<*, *>)?.get(step.name) ?: return null
-            evalSteps(next, steps, stepIndex + 1)
+/** Flat O(1) slice view that never nests `subList` wrappers even across thousands of chained slices. */
+private class ContiguousListView(
+    val backing: List<*>,
+    val offset: Int,
+    override val size: Int
+) : AbstractList<Any?>(), RandomAccess {
+    override fun get(index: Int): Any? {
+        if (index !in 0 until size) {
+            throw IndexOutOfBoundsException("Index $index out of bounds for length $size")
         }
-        is ReadStep.Index -> {
-            val list = node as? List<*> ?: return null
-            val resolved = resolveExistingIndex(list.size, step.index) ?: return null
-            evalSteps(list[resolved], steps, stepIndex + 1)
-        }
-        is ReadStep.Wildcard -> {
-            val list = node as? List<*> ?: return null
-            if (stepIndex + 1 == steps.size) return list.toList()
-            evalRangeProjection(list, 0, list.lastIndex, steps, stepIndex)
-        }
-        is ReadStep.Slice -> {
-            val list = node as? List<*> ?: return null
-            val size = list.size
-            if (size == 0) {
-                return evalEmptyProjection(steps, stepIndex)
-            }
-            val rawStart = step.start
-            val rawEnd = step.end
-            val start = (if (rawStart == null) 0 else if (rawStart < 0) size + rawStart else rawStart)
-                .coerceAtLeast(0)
-            val end = (if (rawEnd == null) size - 1 else if (rawEnd < 0) size + rawEnd else rawEnd)
-                .coerceAtMost(size - 1)
-            if (start > end) {
-                return evalEmptyProjection(steps, stepIndex)
-            }
-            if (stepIndex + 1 == steps.size) {
-                val count = end - start + 1
-                val out = ArrayList<Any?>(count)
-                if (list is ArrayList<*>) {
-                    var i = start
-                    val endExclusive = end + 1
-                    while (i < endExclusive) {
-                        out.add(list[i])
-                        i++
-                    }
-                } else {
-                    val view = if (start == 0 && end == size - 1) list else list.subList(start, end + 1)
-                    for (item in view) out.add(item)
+        return backing[offset + index]
+    }
+}
+
+private fun sliceView(list: List<*>, start: Int, end: Int): List<*> {
+    if (start > end) return emptyList<Any?>()
+    if (start == 0 && end == list.lastIndex) return list
+    val count = end - start + 1
+    return when {
+        list is ContiguousListView -> ContiguousListView(list.backing, list.offset + start, count)
+        list is RandomAccess -> ContiguousListView(list, start, count)
+        else -> {
+            val out = ArrayList<Any?>(count)
+            var i = 0
+            for (item in list) {
+                if (i >= start) {
+                    if (i > end) break
+                    out.add(item)
                 }
-                return out
-            }
-            evalRangeProjection(list, start, end, steps, stepIndex)
-        }
-        is ReadStep.MultiIndex -> {
-            val list = node as? List<*> ?: return null
-            evalMultiIndexProjection(list, step.indices, steps, stepIndex)
-        }
-    }
-}
-
-private fun evalEmptyProjection(steps: List<ReadStep>, stepIndex: Int): Any? {
-    if (stepIndex + 1 == steps.size) return emptyList<Any?>()
-    return when (steps[stepIndex + 1]) {
-        is ReadStep.Key -> emptyList<Any?>()
-        else -> evalSteps(emptyList<Any?>(), steps, stepIndex + 1)
-    }
-}
-
-/**
- * Evaluates a non-terminal contiguous list projection (`[*]` or `[start..end]`) without
- * allocating a throwaway intermediate list copy:
- * - A trailing `ReadStep.Key` (e.g., `users[*].name`) runs [projectKeyRange] with a monomorphic
- *   `ArrayList` counted loop and an O(N) iterator fallback for non-`ArrayList` lists.
- * - A deeper key chain fans out directly over `start..end`.
- * - A following bracket step (e.g., `users[1..3][0]`) operates on an O(1) `subList` view
- *   (which never escapes because terminal projections always detach).
- */
-private fun evalRangeProjection(
-    list: List<*>,
-    start: Int,
-    end: Int,
-    steps: List<ReadStep>,
-    stepIndex: Int
-): Any? {
-    val nextIdx = stepIndex + 1
-    val nextStep = steps[nextIdx]
-    if (nextStep is ReadStep.Key) {
-        val count = end - start + 1
-        if (count <= 0) return emptyList<Any?>()
-        if (nextIdx + 1 == steps.size) {
-            return projectKeyRange(list, start, end + 1, nextStep.name)
-        }
-        val out = ArrayList<Any?>(count)
-        if (list is ArrayList<*>) {
-            var i = start
-            val endExclusive = end + 1
-            while (i < endExclusive) {
-                out.add(evalSteps(list[i], steps, nextIdx))
                 i++
             }
-        } else {
-            val view = if (start == 0 && end == list.lastIndex) list else list.subList(start, end + 1)
-            for (item in view) {
-                out.add(evalSteps(item, steps, nextIdx))
-            }
+            out
         }
-        return out
     }
-    val view = if (start == 0 && end == list.lastIndex) list else list.subList(start, end + 1)
-    return evalSteps(view, steps, nextIdx)
+}
+
+private fun copyRange(list: List<*>, start: Int, end: Int): ArrayList<Any?> {
+    if (start > end) return ArrayList(0)
+    val count = end - start + 1
+    val out = ArrayList<Any?>(count)
+    if (list is RandomAccess) {
+        var i = start
+        val endExclusive = end + 1
+        while (i < endExclusive) {
+            out.add(list[i])
+            i++
+        }
+    } else {
+        var i = 0
+        for (item in list) {
+            if (i >= start) {
+                if (i > end) break
+                out.add(item)
+            }
+            i++
+        }
+    }
+    return out
 }
 
 private fun projectKeyRange(
@@ -361,7 +346,7 @@ private fun projectKeyRange(
     keyName: String
 ): ArrayList<Any?> {
     val out = ArrayList<Any?>(endExclusive - start)
-    if (list is ArrayList<*>) {
+    if (list is RandomAccess) {
         var i = start
         while (i < endExclusive) {
             val item = list[i]
@@ -369,69 +354,279 @@ private fun projectKeyRange(
             i++
         }
     } else {
-        val view = if (start == 0 && endExclusive == list.size) list else list.subList(start, endExclusive)
-        for (item in view) {
-            out.add(if (item is Map<*, *>) item[keyName] else null)
+        var i = 0
+        for (item in list) {
+            if (i >= start) {
+                if (i >= endExclusive) break
+                out.add(if (item is Map<*, *>) item[keyName] else null)
+            }
+            i++
         }
     }
     return out
 }
 
+private class FanOutFrame(
+    val source: List<*>,
+    val iter: Iterator<*>?,
+    var index: Int,
+    val endExclusive: Int,
+    val nextStepIndex: Int,
+    val results: ArrayList<Any?>
+) {
+    fun hasNext(): Boolean = if (iter != null) iter.hasNext() else index < endExclusive
+    fun next(): Any? = if (iter != null) iter.next() else source[index++]
+}
+
 /**
- * Evaluates a multi-index projection (`[0, 2, -1]`) directly into the final list without
- * intermediate copies, preserving valid in-bounds `null` elements just like `[*]` and `[a..b]`
- * and guaranteeing O(N + K) traversal even on non-[RandomAccess] lists.
+ * Fully iterative path evaluator supporting arbitrarily deep paths and chained wildcards/slices
+ * without call-stack recursion. Terminal slices and wildcards always detach from source lists.
  */
-private fun evalMultiIndexProjection(
-    list: List<*>,
-    indices: IntArray,
-    steps: List<ReadStep>,
-    stepIndex: Int
-): Any? {
-    val source = if (list is RandomAccess || indices.size <= 1) list else ArrayList(list)
-    val listSize = source.size
-    val nextIdx = stepIndex + 1
-    if (nextIdx == steps.size) {
-        val out = ArrayList<Any?>(indices.size)
-        for (k in indices.indices) {
-            val raw = indices[k]
-            val resolved = if (raw < 0) listSize + raw else raw
-            if (resolved in 0 until listSize) out.add(source[resolved])
+internal fun evalSteps(root: Any?, steps: List<ReadStep>): Any? {
+    val totalSteps = steps.size
+    var stack: ArrayList<FanOutFrame>? = null
+    var node: Any? = root
+    var stepIndex = 0
+
+    while (true) {
+        var completed = false
+        var result: Any? = null
+
+        while (stepIndex < totalSteps) {
+            val current = node
+            if (current == null) {
+                result = null
+                completed = true
+                break
+            }
+            when (val step = steps[stepIndex]) {
+                is ReadStep.Key -> {
+                    val map = current as? Map<*, *>
+                    if (map == null) {
+                        result = null
+                        completed = true
+                        break
+                    }
+                    node = map[step.name]
+                    stepIndex++
+                }
+                is ReadStep.Index -> {
+                    val list = current as? List<*>
+                    if (list == null) {
+                        result = null
+                        completed = true
+                        break
+                    }
+                    val resolved = resolveExistingIndex(list.size, step.index)
+                    if (resolved == null) {
+                        result = null
+                        completed = true
+                        break
+                    }
+                    node = list[resolved]
+                    stepIndex++
+                }
+                is ReadStep.Wildcard -> {
+                    val list = current as? List<*>
+                    if (list == null) {
+                        result = null
+                        completed = true
+                        break
+                    }
+                    val nextIdx = stepIndex + 1
+                    if (nextIdx == totalSteps) {
+                        result = copyRange(list, 0, list.lastIndex)
+                        completed = true
+                        break
+                    }
+                    val nextStep = steps[nextIdx]
+                    if (nextStep is ReadStep.Key) {
+                        if (list.isEmpty()) {
+                            result = emptyList<Any?>()
+                            completed = true
+                            break
+                        }
+                        if (nextIdx + 1 == totalSteps) {
+                            result = projectKeyRange(list, 0, list.size, nextStep.name)
+                            completed = true
+                            break
+                        }
+                        val st = stack ?: ArrayList<FanOutFrame>().also { stack = it }
+                        st += if (list is RandomAccess) {
+                            FanOutFrame(list, null, 0, list.size, nextIdx, ArrayList(list.size))
+                        } else {
+                            FanOutFrame(list, list.iterator(), 0, 0, nextIdx, ArrayList())
+                        }
+                        break // yield to fan-out driver
+                    } else {
+                        // Next step is Index / Wildcard / Slice / MultiIndex: stay straight-line
+                        node = list
+                        stepIndex = nextIdx
+                    }
+                }
+                is ReadStep.Slice -> {
+                    val list = current as? List<*>
+                    if (list == null) {
+                        result = null
+                        completed = true
+                        break
+                    }
+                    val size = list.size
+                    val rawStart = step.start
+                    val rawEnd = step.end
+                    val start = if (size == 0) 0 else {
+                        (if (rawStart == null) 0 else if (rawStart < 0) size + rawStart else rawStart)
+                            .coerceAtLeast(0)
+                    }
+                    val end = if (size == 0) -1 else {
+                        (if (rawEnd == null) size - 1 else if (rawEnd < 0) size + rawEnd else rawEnd)
+                            .coerceAtMost(size - 1)
+                    }
+                    val nextIdx = stepIndex + 1
+                    if (nextIdx == totalSteps) {
+                        result = if (start > end) emptyList<Any?>() else copyRange(list, start, end)
+                        completed = true
+                        break
+                    }
+                    val nextStep = steps[nextIdx]
+                    if (nextStep is ReadStep.Key) {
+                        if (start > end) {
+                            result = emptyList<Any?>()
+                            completed = true
+                            break
+                        }
+                        if (nextIdx + 1 == totalSteps) {
+                            result = projectKeyRange(list, start, end + 1, nextStep.name)
+                            completed = true
+                            break
+                        }
+                        val count = end - start + 1
+                        val st = stack ?: ArrayList<FanOutFrame>().also { stack = it }
+                        st += if (list is RandomAccess) {
+                            FanOutFrame(list, null, start, end + 1, nextIdx, ArrayList(count))
+                        } else {
+                            val sliced = copyRange(list, start, end)
+                            FanOutFrame(sliced, null, 0, sliced.size, nextIdx, ArrayList(sliced.size))
+                        }
+                        break // yield to fan-out driver
+                    } else {
+                        node = if (start > end) emptyList<Any?>() else sliceView(list, start, end)
+                        stepIndex = nextIdx
+                    }
+                }
+                is ReadStep.MultiIndex -> {
+                    val list = current as? List<*>
+                    if (list == null) {
+                        result = null
+                        completed = true
+                        break
+                    }
+                    val indices = step.indices
+                    val source = if (list is RandomAccess || indices.size <= 1) list else ArrayList(list)
+                    val listSize = source.size
+                    val nextIdx = stepIndex + 1
+                    if (nextIdx == totalSteps) {
+                        val out = ArrayList<Any?>(indices.size)
+                        for (k in indices.indices) {
+                            val raw = indices[k]
+                            val resolved = if (raw < 0) listSize + raw else raw
+                            if (resolved in 0 until listSize) out.add(source[resolved])
+                        }
+                        result = out
+                        completed = true
+                        break
+                    }
+                    val nextStep = steps[nextIdx]
+                    if (nextStep is ReadStep.Key) {
+                        if (nextIdx + 1 == totalSteps) {
+                            val out = ArrayList<Any?>(indices.size)
+                            val keyName = nextStep.name
+                            for (k in indices.indices) {
+                                val raw = indices[k]
+                                val resolved = if (raw < 0) listSize + raw else raw
+                                if (resolved in 0 until listSize) {
+                                    val item = source[resolved]
+                                    out.add(if (item is Map<*, *>) item[keyName] else null)
+                                }
+                            }
+                            result = out
+                            completed = true
+                            break
+                        }
+                        val selected = ArrayList<Any?>(indices.size)
+                        for (k in indices.indices) {
+                            val raw = indices[k]
+                            val resolved = if (raw < 0) listSize + raw else raw
+                            if (resolved in 0 until listSize) selected.add(source[resolved])
+                        }
+                        if (selected.isEmpty()) {
+                            result = emptyList<Any?>()
+                            completed = true
+                            break
+                        }
+                        val st = stack ?: ArrayList<FanOutFrame>().also { stack = it }
+                        st += FanOutFrame(selected, null, 0, selected.size, nextIdx, ArrayList(selected.size))
+                        break // yield to fan-out driver
+                    } else {
+                        val selected = ArrayList<Any?>(indices.size)
+                        for (k in indices.indices) {
+                            val raw = indices[k]
+                            val resolved = if (raw < 0) listSize + raw else raw
+                            if (resolved in 0 until listSize) selected.add(source[resolved])
+                        }
+                        node = selected
+                        stepIndex = nextIdx
+                    }
+                }
+            }
         }
-        return out
-    }
-    val nextStep = steps[nextIdx]
-    if (nextStep is ReadStep.Key) {
-        val out = ArrayList<Any?>(indices.size)
-        if (nextIdx + 1 == steps.size) {
-            val keyName = nextStep.name
-            for (k in indices.indices) {
-                val raw = indices[k]
-                val resolved = if (raw < 0) listSize + raw else raw
-                if (resolved in 0 until listSize) {
-                    val item = source[resolved]
-                    out.add(if (item is Map<*, *>) item[keyName] else null)
+
+        if (!completed && stepIndex == totalSteps) {
+            result = node
+            completed = true
+        }
+
+        val st = stack
+        if (completed) {
+            if (st == null || st.isEmpty()) return result
+            // Deliver result up completed fan-out frames
+            while (true) {
+                val top = st.last()
+                top.results.add(result)
+                if (top.hasNext()) {
+                    node = top.next()
+                    stepIndex = top.nextStepIndex
+                    break
+                } else {
+                    result = top.results
+                    st.removeAt(st.lastIndex)
+                    if (st.isEmpty()) return result
                 }
             }
         } else {
-            for (k in indices.indices) {
-                val raw = indices[k]
-                val resolved = if (raw < 0) listSize + raw else raw
-                if (resolved in 0 until listSize) {
-                    out.add(evalSteps(source[resolved], steps, nextIdx))
-                }
-            }
+            // A fresh FanOutFrame was just pushed; start its first element
+            val top = st!!.last()
+            node = top.next()
+            stepIndex = top.nextStepIndex
         }
-        return out
     }
-    val selected = ArrayList<Any?>(indices.size)
-    for (k in indices.indices) {
-        val raw = indices[k]
-        val resolved = if (raw < 0) listSize + raw else raw
-        if (resolved in 0 until listSize) selected.add(source[resolved])
-    }
-    return evalSteps(selected, steps, nextIdx)
 }
+
+internal fun evalListTargetForCompiledPath(root: Any?, steps: List<ReadStep>): List<*>? {
+    if (root == null) return null
+    if (steps.size == 1 && steps[0] === ReadStep.Wildcard) {
+        return root as? List<*>
+    }
+    if (steps.size == 2 && steps[0] is ReadStep.Key && steps[1] === ReadStep.Wildcard) {
+        val key = (steps[0] as ReadStep.Key).name
+        return (root as? Map<*, *>)?.get(key) as? List<*>
+    }
+    return evalSteps(root, steps) as? List<*>
+}
+
+// -----------------------------------------------------------------------------
+// Strict Scalar Converters (shared with Json.* & views)
+// -----------------------------------------------------------------------------
 
 /** Strictly converts [value] to an exact [Int] without wrapping or saturating. */
 internal fun evalInt(value: Any?): Int? = when (value) {
@@ -519,61 +714,97 @@ internal fun evalObj(root: Any?, path: String): JMap? {
     return if (value is Map<*, *>) value as JMap else null
 }
 
-/**
- * Resolves [path] against [root] and returns a zero-copy read-only [List] view of [JMap] elements.
- */
-internal fun evalObjs(root: Any?, path: String): List<JMap> {
-    if (root == null) return emptyList()
+// -----------------------------------------------------------------------------
+// Live Object & Typed Scalar List Views (objs, *List)
+// -----------------------------------------------------------------------------
+
+internal val AS_STRING: (Any?) -> String? = { it as? String }
+internal val AS_INT: (Any?) -> Int? = ::evalInt
+internal val AS_LONG: (Any?) -> Long? = ::evalLong
+internal val AS_DBL: (Any?) -> Double? = ::evalDbl
+internal val AS_NUM: (Any?) -> JsonNumber? = ::evalNum
+internal val AS_BOOL: (Any?) -> Boolean? = { it as? Boolean }
+internal val AS_LIST: (Any?) -> List<Any?>? = { it as? List<*> }
+@Suppress("UNCHECKED_CAST")
+internal val AS_OBJ: (Any?) -> JMap? = { if (it is Map<*, *>) it as JMap else null }
+
+private fun resolveListForView(root: Any?, path: String): List<*>? {
+    if (root == null) return null
     if (path.isEmpty() || path == "[*]") {
-        return wrapObjList(root as? List<*> ?: return emptyList())
+        return root as? List<*>
     }
     if (isSimpleKey(path)) {
-        val list = (root as? Map<*, *>)?.get(path) as? List<*> ?: return emptyList()
-        return wrapObjList(list)
+        return (root as? Map<*, *>)?.get(path) as? List<*>
     }
     if (path.endsWith("[*]") && path.length > 3) {
         val key = path.substring(0, path.length - 3)
         if (isSimpleKey(key)) {
-            val list = (root as? Map<*, *>)?.get(key) as? List<*> ?: return emptyList()
-            return wrapObjList(list)
+            return (root as? Map<*, *>)?.get(key) as? List<*>
         }
     }
-    val list = evalPick(root, path) as? List<*> ?: return emptyList()
-    return wrapObjList(list)
+    return evalPick(root, path) as? List<*>
 }
 
-private fun wrapObjList(raw: List<*>): List<JMap> =
-    if (raw.isEmpty()) emptyList() else FilteredObjList(raw)
+internal fun evalObjs(root: Any?, path: String): List<JMap> =
+    wrapObjList(resolveListForView(root, path))
+
+internal fun wrapObjList(raw: List<*>?): List<JMap> =
+    if (raw == null || raw.isEmpty()) emptyList() else FilteredObjList(raw)
+
+internal fun evalStrList(root: Any?, path: String): List<String> =
+    wrapTypedListFromRaw(resolveListForView(root, path), AS_STRING)
+
+internal fun evalIntList(root: Any?, path: String): List<Int> =
+    wrapTypedListFromRaw(resolveListForView(root, path), AS_INT)
+
+internal fun evalLongList(root: Any?, path: String): List<Long> =
+    wrapTypedListFromRaw(resolveListForView(root, path), AS_LONG)
+
+internal fun evalDblList(root: Any?, path: String): List<Double> =
+    wrapTypedListFromRaw(resolveListForView(root, path), AS_DBL)
+
+internal fun evalNumList(root: Any?, path: String): List<JsonNumber> =
+    wrapTypedListFromRaw(resolveListForView(root, path), AS_NUM)
+
+internal fun evalBoolList(root: Any?, path: String): List<Boolean> =
+    wrapTypedListFromRaw(resolveListForView(root, path), AS_BOOL)
+
+internal fun <V : Any> wrapTypedListFromRaw(raw: List<*>?, convert: (Any?) -> V?): List<V> =
+    if (raw == null || raw.isEmpty()) emptyList() else FilteredValueList(raw, convert)
 
 /**
- * Zero-copy read-only [List] view filtering [raw] to [JMap] elements
+ * Live read-only [List] view filtering [raw] to [JMap] elements
  * (safe to initialize concurrently; the source list must not be mutated):
- * - Sequential iteration (`.asSequence()`, `for`, `filter`) streams directly over [raw] without
- *   building an index array or allocating coroutine state machines.
- * - Indexed access (`size`, `get`) computes [validIndices] lazily once (and stores `null` with zero
+ * - Sequential iteration (`.asSequence()`, `for`, `filter`) streams directly over [raw] in O(N)
+ *   without building an index array.
+ * - Indexed access (`size`, `get`) computes [validIndices] lazily once (and stores `null` with no
  *   `IntArray` allocation when all elements in [raw] are already maps).
  */
 private class FilteredObjList(private val raw: List<*>) : AbstractList<JMap>() {
     private val validIndices: IntArray? by lazy {
         var firstNonMap = -1
-        for (i in raw.indices) {
-            if (raw[i] !is Map<*, *>) {
+        var i = 0
+        for (item in raw) {
+            if (item !is Map<*, *>) {
                 firstNonMap = i
                 break
             }
+            i++
         }
         if (firstNonMap == -1) {
             null
         } else {
             val indices = IntArray(raw.size - 1)
             var count = 0
-            for (i in 0 until firstNonMap) {
-                indices[count++] = i
+            for (k in 0 until firstNonMap) {
+                indices[count++] = k
             }
-            for (i in (firstNonMap + 1) until raw.size) {
-                if (raw[i] is Map<*, *>) {
-                    indices[count++] = i
+            var idx = 0
+            for (item in raw) {
+                if (idx > firstNonMap && item is Map<*, *>) {
+                    indices[count++] = idx
                 }
+                idx++
             }
             indices.copyOf(count)
         }
@@ -605,12 +836,12 @@ private class FilteredObjList(private val raw: List<*>) : AbstractList<JMap>() {
     }
 
     override fun iterator(): Iterator<JMap> = object : AbstractIterator<JMap>() {
-        private var cursor = 0
+        private val rawIter = raw.iterator()
 
         @Suppress("UNCHECKED_CAST")
         override fun computeNext() {
-            while (cursor < raw.size) {
-                val item = raw[cursor++]
+            while (rawIter.hasNext()) {
+                val item = rawIter.next()
                 if (item is Map<*, *>) {
                     setNext(item as JMap)
                     return
@@ -621,19 +852,60 @@ private class FilteredObjList(private val raw: List<*>) : AbstractList<JMap>() {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Zero-copy typed dictionary views (*Map)
-// -----------------------------------------------------------------------------
+/**
+ * Live read-only [List] view filtering and converting elements of [raw] via [convert]:
+ * - Sequential iteration (`.asSequence()`, `for`) streams directly over [raw] in O(N).
+ * - [isEmpty] short-circuits on the first matching element.
+ * - Indexed access (`size`, `get`) materializes converted values lazily once so repeated
+ *   random lookups run in O(1) without re-running [convert].
+ */
+private class FilteredValueList<V : Any>(
+    private val raw: List<*>,
+    private val convert: (Any?) -> V?
+) : AbstractList<V>() {
+    private val materialized: ArrayList<V> by lazy {
+        val out = ArrayList<V>(raw.size)
+        for (item in raw) {
+            if (item != null) {
+                val converted = convert(item)
+                if (converted != null) out.add(converted)
+            }
+        }
+        out
+    }
 
-private val AS_STRING: (Any?) -> String? = { it as? String }
-private val AS_INT: (Any?) -> Int? = ::evalInt
-private val AS_LONG: (Any?) -> Long? = ::evalLong
-private val AS_DBL: (Any?) -> Double? = ::evalDbl
-private val AS_NUM: (Any?) -> JsonNumber? = ::evalNum
-private val AS_BOOL: (Any?) -> Boolean? = { it as? Boolean }
-private val AS_LIST: (Any?) -> List<Any?>? = { it as? List<*> }
-@Suppress("UNCHECKED_CAST")
-private val AS_OBJ: (Any?) -> JMap? = { if (it is Map<*, *>) it as JMap else null }
+    override val size: Int
+        get() = materialized.size
+
+    override fun isEmpty(): Boolean {
+        for (item in raw) {
+            if (item != null && convert(item) != null) return false
+        }
+        return true
+    }
+
+    override fun get(index: Int): V = materialized[index]
+
+    override fun iterator(): Iterator<V> = object : AbstractIterator<V>() {
+        private val rawIter = raw.iterator()
+
+        override fun computeNext() {
+            while (rawIter.hasNext()) {
+                val item = rawIter.next() ?: continue
+                val converted = convert(item)
+                if (converted != null) {
+                    setNext(converted)
+                    return
+                }
+            }
+            done()
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Live Typed Dictionary Views (*Map)
+// -----------------------------------------------------------------------------
 
 internal fun evalStrMap(root: Any?, path: String): Map<String, String> = wrapTypedMap(root, path, AS_STRING)
 
@@ -654,16 +926,20 @@ internal fun evalObjMap(root: Any?, path: String): Map<String, JMap> = wrapTyped
 private fun <V : Any> wrapTypedMap(root: Any?, path: String, convert: (Any?) -> V?): Map<String, V> {
     if (root == null) return emptyMap()
     val raw = if (path.isEmpty()) root as? Map<*, *> else evalPick(root, path) as? Map<*, *>
+    return wrapTypedMapFromRaw(raw, convert)
+}
+
+internal fun <V : Any> wrapTypedMapFromRaw(raw: Map<*, *>?, convert: (Any?) -> V?): Map<String, V> {
     if (raw == null || raw.isEmpty()) return emptyMap()
     return FilteredValueMap(raw, convert)
 }
 
 /**
- * Zero-copy read-only [Map] view filtering [raw] to [String]-keyed entries whose values convert
+ * Live read-only [Map] view filtering [raw] to [String]-keyed entries whose values convert
  * to non-null [V] via [convert] (safe to initialize concurrently; the source map must not be mutated):
- * - [get] and [containsKey] run in O(1) directly against [raw] with zero scanning or copying.
+ * - [get] and [containsKey] run in O(1) directly against [raw].
  * - [isEmpty] short-circuits on the first matching entry.
- * - Sequential iteration (`for`, `.asSequence()`) streams directly over [raw] without copying.
+ * - Sequential iteration (`for`, `.asSequence()`) streams directly over [raw].
  * - [size] is computed lazily once only when requested.
  */
 private class FilteredValueMap<V : Any>(

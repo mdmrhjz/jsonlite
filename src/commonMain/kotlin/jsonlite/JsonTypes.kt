@@ -14,7 +14,7 @@ typealias JMMap = MutableMap<String, Any?>
 internal const val MAX_TRAVERSAL_DEPTH = 4096
 
 /**
- * Controls how [parseJsonObject] and [parseJsonAny] represent parsed JSON numbers.
+ * Controls how [Json.parseObject], [Json.parseArray], and [Json.parseAny] represent parsed JSON numbers.
  */
 enum class NumberMode {
     /**
@@ -36,7 +36,7 @@ enum class NumberMode {
 }
 
 /**
- * Configuration options for [parseJsonObject] and [parseJsonAny].
+ * Configuration options for [Json.parseObject], [Json.parseArray], and [Json.parseAny].
  *
  * @property maxDepth Maximum allowed container nesting depth (capped internally at [MAX_TRAVERSAL_DEPTH]).
  * @property numberMode Precision mode used when parsing JSON numbers.
@@ -60,45 +60,104 @@ class JsonParseException(
 ) : IllegalArgumentException("$message (at index $position)")
 
 /**
- * Clean namespace for universal JSON operations on arbitrary `Any?` values (root arrays,
- * primitives, mixed structures) without polluting global IDE autocompletion with `Any?` extensions.
+ * Canonical hashable key wrapper returned by [Json.key].
  *
- * Common JSON-object operations remain available directly as extensions on [JMap], [JMMap],
- * and `List<JMap>` (such as `doc.toJsonString()`, `doc.deepCopy()`, `doc.pick(...)`).
+ * Numerically equal JSON values (`1`, `1L`, `1.0`, `JsonNumber("1.00")`) and structurally equal
+ * containers share identical [equals] and [hashCode] across JVM, Native, and JS, while strings
+ * (`"1"`) remain distinct. The original input is preserved in [value].
+ *
+ * @property value Original value passed to [Json.key].
+ */
+class JsonKey internal constructor(
+    val value: Any?,
+    internal val canonical: Any?
+) {
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is JsonKey && canonical == other.canonical)
+
+    override fun hashCode(): Int = canonical?.hashCode() ?: 0
+
+    override fun toString(): String = value.toString()
+}
+
+/**
+ * Namespace for universal JSON operations on arbitrary `Any?` values (objects, root arrays,
+ * scalars, and mixed structures) without polluting global IDE autocompletion with `Any?` extensions.
+ *
+ * Common JSON-object and object-list operations are also available directly as extensions on
+ * [JMap], [JMMap], `List<JMap>`, `MutableList<JMMap>`, and `Sequence<JMap>`.
  */
 object Json {
-    /** Parses a JSON string whose top-level value must be a JSON object (`{ ... }`). */
+    /**
+     * Parses a JSON string whose top-level value must be a JSON object (`{ ... }`).
+     *
+     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and runs iteratively on the heap.
+     *
+     * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an object.
+     */
     fun parseObject(json: String, options: JsonParseOptions = JsonParseOptions()): JMMap =
-        parseJsonObject(json, options)
+        parseJsonObjectImpl(json, options)
 
     /** Convenience overload specifying only [maxDepth]. */
     fun parseObject(json: String, maxDepth: Int): JMMap =
-        parseJsonObject(json, maxDepth)
+        parseJsonObjectImpl(json, JsonParseOptions(maxDepth = maxDepth))
 
-    /** Parses any valid RFC 8259 JSON value (object, array, string, number, boolean, or `null`). */
+    /**
+     * Parses a JSON string whose top-level value must be a JSON array (`[ ... ]`).
+     *
+     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and runs iteratively on the heap.
+     *
+     * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an array.
+     */
+    fun parseArray(json: String, options: JsonParseOptions = JsonParseOptions()): MutableList<Any?> =
+        parseJsonArrayImpl(json, options)
+
+    /** Convenience overload specifying only [maxDepth]. */
+    fun parseArray(json: String, maxDepth: Int): MutableList<Any?> =
+        parseJsonArrayImpl(json, JsonParseOptions(maxDepth = maxDepth))
+
+    /**
+     * Parses any valid RFC 8259 JSON value (object, array, string, number, boolean, or `null`).
+     *
+     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and runs iteratively on the heap.
+     *
+     * @throws JsonParseException if the input is malformed or exceeds `maxDepth`.
+     */
     fun parseAny(json: String, options: JsonParseOptions = JsonParseOptions()): Any? =
-        parseJsonAny(json, options)
+        parseJsonAnyImpl(json, options)
 
     /** Convenience overload specifying only [maxDepth]. */
     fun parseAny(json: String, maxDepth: Int): Any? =
-        parseJsonAny(json, maxDepth)
+        parseJsonAnyImpl(json, JsonParseOptions(maxDepth = maxDepth))
 
     /**
-     * Serializes any JSON-compatible value (maps, lists, sequences, arrays, primitives,
+     * Serializes any JSON-compatible value (maps, lists, sets, sequences, arrays, primitives,
      * [JsonNumber], or `null`) into a JSON string using an iterative, cycle-safe traversal.
      *
      * Unknown object types fall back to their [toString] representation as JSON strings.
-     * Prefer [Double] or [JsonNumber] over [Float] for consistent text across JVM, Native, and JS
-     * (`Float.toString()` varies by platform).
+     * Prefer [Double] or [JsonNumber] over [Float] for consistent text across JVM, Native, and JS.
      *
-     * @param value Value to serialize.
-     * @param pretty When `true`, formats output with newlines and indentation.
-     * @param indent Indentation unit used per nesting level when [pretty] is `true`.
      * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
      * or excessive nesting depth is encountered.
      */
     fun stringify(value: Any?, pretty: Boolean = false, indent: String = "  "): String =
         serializeJson(value, pretty, indent)
+
+    /**
+     * Streams any JSON-compatible value directly into [out] without allocating an intermediate
+     * JSON [String], using an iterative, cycle-safe traversal.
+     *
+     * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
+     * or excessive nesting depth is encountered.
+     */
+    fun writeTo(
+        value: Any?,
+        out: Appendable,
+        pretty: Boolean = false,
+        indent: String = "  "
+    ) {
+        writeJson(value, out, pretty, indent)
+    }
 
     /**
      * Returns an isolated deep mutable copy of any JSON-compatible value (maps, lists, sets,
@@ -119,14 +178,60 @@ object Json {
     fun equals(left: Any?, right: Any?): Boolean = jsonValuesEqual(left, right)
 
     /**
-     * Converts [value] into a canonical hashable key where numerically equal values
+     * Wraps [value] in a canonical hashable [JsonKey] where numerically equal values
      * (`1`, `1L`, `1.0`, `JsonNumber("1.00")`) share identical `equals` and `hashCode`
      * across JVM, Native, and JS, while strings (`"1"`) remain distinct.
      *
-     * Prefer [Double] or [JsonNumber] over [Float] for cross-platform numeric key parity
-     * (binary32 [Float] widens to [Double] on JVM/Native but erases to 64-bit JS number on JS).
-     * Useful when grouping or deduplicating untyped mixed-numeric values with standard Kotlin
-     * `groupBy { Json.key(it["id"]) }` or `distinctBy { Json.key(it["id"]) }`.
+     * Useful when grouping or deduplicating untyped mixed-numeric values with standard Kotlin:
+     * `rows.groupBy { Json.key(it["id"]) }` (recover the original value via `key.value`).
      */
-    fun key(value: Any?): Any? = canonicalizeKey(value)
+    fun key(value: Any?): JsonKey =
+        if (value is JsonKey) value else JsonKey(value, canonicalizeKey(value))
+
+    /**
+     * Computes a structural diff between any two JSON values (objects, root arrays, or scalars).
+     *
+     * - Root array diffs emit real root-list paths (e.g., `"[0].port"`, `"[2]"`).
+     * - Incompatible or changed root scalars emit a single [DiffKind.CHANGED] op at `path = ""`.
+     *
+     * @param listMode List comparison strategy ([ListDiffMode.INDEX] by default, or [ListDiffMode.LCS]).
+     * @param matchBy Optional identity extractor for objects inside lists when using [ListDiffMode.LCS].
+     */
+    fun diff(
+        left: Any?,
+        right: Any?,
+        listMode: ListDiffMode = ListDiffMode.INDEX,
+        matchBy: (JsonScope.(JMap) -> Any?)? = null
+    ): List<JsonDiff> = diffAny(left, right, listMode, matchBy)
+
+    /**
+     * Applies [diffs] to [target] atomically and returns a fresh patched copy without mutating [target].
+     *
+     * Works on JSON objects, root arrays, and root-level replacements (`path == ""`).
+     */
+    fun applyDiff(target: Any?, diffs: List<JsonDiff>): Any? = applyDiffAny(target, diffs)
+
+    /** Returns [value] as a [String], or `null` if not a string. */
+    fun str(value: Any?): String? = value as? String
+
+    /**
+     * Converts [value] to an exact [Int] without wrapping or saturating (supports integral
+     * decimals/exponents like `5.00` or `1e2`), or returns `null`.
+     */
+    fun int(value: Any?): Int? = evalInt(value)
+
+    /**
+     * Converts [value] to an exact [Long] without wrapping or saturating (supports integral
+     * decimals/exponents within `Long.MIN_VALUE..Long.MAX_VALUE`), or returns `null`.
+     */
+    fun long(value: Any?): Long? = evalLong(value)
+
+    /** Converts [value] to a finite [Double], or returns `null` if non-numeric or non-finite. */
+    fun dbl(value: Any?): Double? = evalDbl(value)
+
+    /** Converts [value] to a lossless [JsonNumber], or returns `null` if non-numeric or non-finite. */
+    fun num(value: Any?): JsonNumber? = evalNum(value)
+
+    /** Returns [value] as a [Boolean], or `null` if not a boolean. */
+    fun bool(value: Any?): Boolean? = value as? Boolean
 }

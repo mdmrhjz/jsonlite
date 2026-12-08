@@ -244,4 +244,31 @@ class JsonJoinAndLazyTest {
         }
         assertNull(db.objs("missing").asSequence().firstOrNull())
     }
+
+    @Test
+    fun joinedEntrySetContainsAndWriteJsonToWorkCleanly() {
+        val db = Json.parseObject(
+            """
+            {
+              "users": [{"id": 1, "name": "Ada"}],
+              "orders": [{"id": 10, "uid": 1, "amount": 19.95}]
+            }
+            """.trimIndent(),
+            JsonParseOptions(numberMode = NumberMode.EXACT)
+        )
+
+        val joined = db.objs("orders").asSequence()
+            .innerJoin(db.objs("users").asSequence(), "uid", "id", "user")
+            .first()
+        val userObj = db.objs("users").first()
+        assertTrue(joined.entries.contains(mapOf<String, Any?>("user" to userObj).entries.first()))
+        assertFalse(joined.entries.contains(mapOf<String, Any?>("user" to null).entries.first()))
+        assertTrue(joined.entries.contains(mapOf<String, Any?>("id" to 10).entries.first()))
+
+        val out = StringBuilder()
+        db.objs("orders").asSequence()
+            .innerJoin(db.objs("users").asSequence(), "uid", "id", "user")
+            .writeJsonTo(out)
+        assertEquals("""[{"id":10,"uid":1,"amount":19.95,"user":{"id":1,"name":"Ada"}}]""", out.toString())
+    }
 }

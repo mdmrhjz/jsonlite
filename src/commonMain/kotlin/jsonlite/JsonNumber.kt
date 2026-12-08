@@ -73,10 +73,6 @@ data class JsonNumber(val raw: String) : Comparable<JsonNumber> {
      */
     operator fun minus(other: JsonNumber): JsonNumber = this + (-other)
 
-    internal fun toExactLongOrNull(): Long? = toLongOrNull()
-
-    internal fun toExactIntOrNull(): Int? = toIntOrNull()
-
     override fun toString(): String = raw
 }
 
@@ -314,8 +310,7 @@ private sealed interface CanonFrame {
     class ListFrame(
         override val source: Any,
         val target: CanonicalList,
-        val items: List<*>,
-        var index: Int = 0
+        val iterator: Iterator<*>
     ) : CanonFrame
 
     class MapFrame(
@@ -337,6 +332,7 @@ private sealed interface CanonFrame {
  */
 internal fun canonicalizeKey(value: Any?, maxDepth: Int = MAX_TRAVERSAL_DEPTH): Any? {
     if (value == null) return null
+    if (value is JsonKey) return value.canonical
     toCanonicalNumberOrNull(value)?.let { return it }
     if (value !is List<*> && value !is Map<*, *>) return value
 
@@ -360,13 +356,15 @@ internal fun canonicalizeKey(value: Any?, maxDepth: Int = MAX_TRAVERSAL_DEPTH): 
 
     fun prepare(v: Any?): Any? {
         if (v == null) return null
+        if (v is JsonKey) return v.canonical
         toCanonicalNumberOrNull(v)?.let { return it }
         return when (v) {
             is List<*> -> {
                 checkEnter(v)
-                val target = CanonicalList(ArrayList(v.size))
-                if (v.isNotEmpty()) {
-                    stack += CanonFrame.ListFrame(v, target, v)
+                val iter = v.iterator()
+                val target = CanonicalList(if (v is RandomAccess) ArrayList(v.size) else ArrayList())
+                if (iter.hasNext()) {
+                    stack += CanonFrame.ListFrame(v, target, iter)
                 } else {
                     target.finalizeHash()
                 }
@@ -391,11 +389,11 @@ internal fun canonicalizeKey(value: Any?, maxDepth: Int = MAX_TRAVERSAL_DEPTH): 
     while (stack.isNotEmpty()) {
         when (val frame = stack.last()) {
             is CanonFrame.ListFrame -> {
-                if (frame.index == frame.items.size) {
+                if (!frame.iterator.hasNext()) {
                     frame.target.finalizeHash()
                     stack.removeAt(stack.lastIndex)
                 } else {
-                    val elem = frame.items[frame.index++]
+                    val elem = frame.iterator.next()
                     frame.target.items += prepare(elem)
                 }
             }
@@ -432,13 +430,17 @@ private sealed interface EqFrame {
     class MapFrame(
         override val left: Map<*, *>,
         override val right: Map<*, *>,
-        val iterator: Iterator<Map.Entry<*, *>>
+        val iterator: Iterator<Map.Entry<*, *>>,
+        var matchedStringKeys: Int = 0,
+        var canonRightNonString: HashMap<Any?, Any?>? = null,
+        var seenLeftNonString: HashSet<Any?>? = null
     ) : EqFrame
 
     class ListFrame(
         override val left: List<*>,
         override val right: List<*>,
-        var index: Int = 0
+        val leftIter: Iterator<*>,
+        val rightIter: Iterator<*>
     ) : EqFrame
 }
 
@@ -446,6 +448,8 @@ private sealed interface EqFrame {
  * Iterative deep structural equality for JSON values that compares numbers by mathematical value
  * (`1 == 1L == 1.0 == JsonNumber("1.00")`) while keeping types like `1` vs `"1"` distinct.
  *
+ * Non-string map keys (if present in hand-built maps) are matched by canonical key so
+ * `Json.equals(a, b)` stays aligned with `Json.key(a) == Json.key(b)`.
  * Guards against circular references and excessive nesting depth without recursion.
  */
 internal fun jsonValuesEqual(
@@ -494,8 +498,14 @@ internal fun jsonValuesEqual(
         }
 
         if (l is List<*> && r is List<*>) {
-            if (l.size != r.size) return 0
-            if (l.isEmpty()) return 1
+            if (l is RandomAccess && r is RandomAccess) {
+                if (l.size != r.size) return 0
+                if (l.isEmpty()) return 1
+            }
+            val lIter = l.iterator()
+            val rIter = r.iterator()
+            if (!lIter.hasNext() && !rIter.hasNext()) return 1
+            if (lIter.hasNext() != rIter.hasNext()) return 0
             val st = stack ?: ArrayList<EqFrame>().also { stack = it }
             if (st.size >= maxDepth) {
                 throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
@@ -509,7 +519,7 @@ internal fun jsonValuesEqual(
                 }
                 i++
             }
-            st += EqFrame.ListFrame(l, r)
+            st += EqFrame.ListFrame(l, r, lIter, rIter)
             return 2
         }
 
@@ -531,8 +541,30 @@ internal fun jsonValuesEqual(
                     val entry = iter.next()
                     val k = entry.key
                     val lv = entry.value
-                    val rv = rightMap[k]
-                    if (rv == null && !rightMap.containsKey(k)) return false
+                    val rv: Any?
+                    if (k is String) {
+                        val candidate = rightMap[k]
+                        if (candidate == null && !rightMap.containsKey(k)) return false
+                        frame.matchedStringKeys++
+                        rv = candidate
+                    } else {
+                        val remDepth = (maxDepth - st.size).coerceAtLeast(1)
+                        val canonRight = frame.canonRightNonString ?: HashMap<Any?, Any?>().also { map ->
+                            for (rEntry in rightMap.entries) {
+                                if (rEntry.key !is String) {
+                                    map[canonicalizeKey(rEntry.key, remDepth)] = rEntry.value
+                                }
+                            }
+                            frame.canonRightNonString = map
+                        }
+                        val seenLeft = frame.seenLeftNonString ?: HashSet<Any?>().also {
+                            frame.seenLeftNonString = it
+                        }
+                        val ck = canonicalizeKey(k, remDepth)
+                        if (!canonRight.containsKey(ck)) return false
+                        seenLeft.add(ck)
+                        rv = canonRight[ck]
+                    }
                     when (compareOrPush(lv, rv)) {
                         0 -> return false
                         2 -> {
@@ -541,16 +573,23 @@ internal fun jsonValuesEqual(
                         }
                     }
                 }
-                if (!pushed) st.removeAt(st.lastIndex)
+                if (!pushed) {
+                    val canonRight = frame.canonRightNonString
+                    if (canonRight != null) {
+                        val matchedTotal = frame.matchedStringKeys + frame.seenLeftNonString!!.size
+                        if (frame.seenLeftNonString!!.size != canonRight.size || matchedTotal != rightMap.size) {
+                            return false
+                        }
+                    }
+                    st.removeAt(st.lastIndex)
+                }
             }
             is EqFrame.ListFrame -> {
-                val lList = frame.left
-                val rList = frame.right
-                val size = lList.size
+                val lIter = frame.leftIter
+                val rIter = frame.rightIter
                 var pushed = false
-                while (frame.index < size) {
-                    val i = frame.index++
-                    when (compareOrPush(lList[i], rList[i])) {
+                while (lIter.hasNext() && rIter.hasNext()) {
+                    when (compareOrPush(lIter.next(), rIter.next())) {
                         0 -> return false
                         2 -> {
                             pushed = true
@@ -558,7 +597,10 @@ internal fun jsonValuesEqual(
                         }
                     }
                 }
-                if (!pushed) st.removeAt(st.lastIndex)
+                if (!pushed) {
+                    if (lIter.hasNext() || rIter.hasNext()) return false
+                    st.removeAt(st.lastIndex)
+                }
             }
         }
     }
@@ -968,7 +1010,7 @@ fun Iterable<JMap>.sumExact(path: String): JsonNumber {
     val steps = parseReadPath(path) ?: return JsonNumber.ZERO
     var total = JsonNumber.ZERO
     for (row in this) {
-        val n = evalNum(evalSteps(row, steps, 0))
+        val n = evalNum(evalSteps(row, steps))
         if (n != null) total += n
     }
     return total
@@ -996,7 +1038,7 @@ fun Sequence<JMap>.sumExact(path: String): JsonNumber {
     val steps = parseReadPath(path) ?: return JsonNumber.ZERO
     var total = JsonNumber.ZERO
     for (row in this) {
-        val n = evalNum(evalSteps(row, steps, 0))
+        val n = evalNum(evalSteps(row, steps))
         if (n != null) total += n
     }
     return total

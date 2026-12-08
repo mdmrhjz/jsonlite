@@ -215,7 +215,7 @@ val top5 = doc.objs("orders").asSequence()
     .innerJoin(doc.objs("customers").asSequence(), leftPath = "customerId", rightPath = "id", asKey = "customer")
     .filter { it.bool("active") == true }
     .take(5)
-    .toJsonString() // Streams zero-copy JoinedRowView overlays directly to JSON
+    .toJsonString() // Streams JoinedRowView overlays directly to JSON
 ```
 
 ---
