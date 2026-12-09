@@ -142,8 +142,8 @@ internal fun formatFiniteNumber(value: Number): String = when (value) {
 
 private enum class NonFiniteNumber { NAN, POS_INF, NEG_INF }
 
-private const val CANON_LONG_MIN_DBL = -4294967296.0 * 2147483648.0 // -2^63 (exact in IEEE 754)
-private const val CANON_LONG_MAX_PLUS_ONE_DBL = 4294967296.0 * 2147483648.0 // +2^63 (exact in IEEE 754)
+internal const val CANON_LONG_MIN_DBL = -4294967296.0 * 2147483648.0 // -2^63 (exact in IEEE 754)
+internal const val CANON_LONG_MAX_PLUS_ONE_DBL = 4294967296.0 * 2147483648.0 // +2^63 (exact in IEEE 754)
 
 /** Computes a HashMap/LinkedHashMap initial capacity that avoids rehashing at the default 0.75 load factor. */
 internal fun mapCapacity(expectedSize: Int): Int = when {
@@ -191,7 +191,7 @@ internal fun exactIntFromValidJsonNumber(raw: String): Int? {
 
 internal fun toCanonicalNumberOrNull(value: Any?): Any? = when (value) {
     is Long -> value
-    is JsonNumber -> exactLongFromValidJsonNumber(value.raw) ?: parseNormalizedSci(value.raw)
+    is JsonNumber -> canonicalizeValidJsonNumber(value.raw)
     // Double/Float MUST precede Int/Short/Byte so Kotlin/JS routes all JS numbers through finite/NaN/Infinity checks.
     is Double -> canonicalizeFiniteOrNonFiniteDouble(value)
     is Float -> canonicalizeFiniteOrNonFiniteDouble(value.toDouble())
@@ -201,12 +201,32 @@ internal fun toCanonicalNumberOrNull(value: Any?): Any? = when (value) {
     is Number -> {
         val raw = value.toString()
         if (isValidJsonNumber(raw)) {
-            exactLongFromValidJsonNumber(raw) ?: parseNormalizedSci(raw)
+            canonicalizeValidJsonNumber(raw)
         } else {
             canonicalizeFiniteOrNonFiniteDouble(value.toDouble())
         }
     }
     else -> null
+}
+
+/**
+ * Canonicalizes a validated RFC 8259 number literal into:
+ * - [Long] for any exact integer in `Long.MIN_VALUE..Long.MAX_VALUE` (including `0`, `-0`, `1.00`, `1e2`),
+ * - [Double] when the literal represents the exact decimal value of a finite non-Long [Double]
+ *   (so `JsonNumber("19.950")` hashes and equals `Double(19.95)` without forcing `Double.toString()`
+ *   on normal `Double` keys), or
+ * - [NormalizedSci] for huge or high-precision literals beyond IEEE 754 `Double` exactness.
+ */
+internal fun canonicalizeValidJsonNumber(raw: String): Any {
+    exactLongFromValidJsonNumber(raw)?.let { return it }
+    val d = raw.toDoubleOrNull()
+    if (d != null && d.isFinite() && d != 0.0) {
+        val dStr = d.toString()
+        if (isValidJsonNumber(dStr) && compareDecimalStrings(dStr, raw) == 0) {
+            return d
+        }
+    }
+    return parseNormalizedSci(raw)
 }
 
 private fun canonicalizeFiniteOrNonFiniteDouble(d: Double): Any = when {
@@ -215,9 +235,9 @@ private fun canonicalizeFiniteOrNonFiniteDouble(d: Double): Any = when {
             0L // Unifies +0.0 and -0.0 with 0L and JsonNumber("-0")
         } else if (d >= CANON_LONG_MIN_DBL && d < CANON_LONG_MAX_PLUS_ONE_DBL) {
             val l = d.toLong()
-            if (l.toDouble() == d) l else parseNormalizedSci(d.toString())
+            if (l.toDouble() == d) l else d
         } else {
-            parseNormalizedSci(d.toString())
+            d
         }
     }
     d.isNaN() -> NonFiniteNumber.NAN
@@ -476,13 +496,15 @@ private sealed interface EqFrame {
     ) : EqFrame
 }
 
+private const val SHALLOW_EQ_DEPTH = 64
+
 /**
- * Iterative deep structural equality for JSON values that compares numbers by mathematical value
+ * Deep structural equality for JSON values that compares numbers by mathematical value
  * (`1 == 1L == 1.0 == JsonNumber("1.00")`) while keeping types like `1` vs `"1"` distinct.
  *
- * Non-string map keys (if present in hand-built maps) are matched by canonical key so
- * `Json.equals(a, b)` stays aligned with `Json.key(a) == Json.key(b)`.
- * Guards against circular references and excessive nesting depth without recursion.
+ * Uses a zero-allocation shallow recursive fast path (`depth < 64`) that falls back seamlessly
+ * to an explicit heap stack at depth `>= 64`. Non-string map keys (if present in hand-built maps)
+ * are matched by canonical key so `Json.equals(a, b)` stays aligned with `Json.key(a) == Json.key(b)`.
  */
 internal fun jsonValuesEqual(
     left: Any?,
@@ -493,15 +515,296 @@ internal fun jsonValuesEqual(
     if (left == null || right == null) return false
     if (left is String) return right is String && left == right
     if (left is Boolean) return right is Boolean && left == right
+    // Zero-allocation same-type numeric checks (Double/Float MUST precede Int for Kotlin/JS).
+    if (left is Double && right is Double) return left == right || (left.isNaN() && right.isNaN())
+    if (left is Float && right is Float) return left == right || (left.isNaN() && right.isNaN())
+    if (left is Int && right is Int) return left == right
+    if (left is Long && right is Long) return left == right
 
-    var stack: ArrayList<EqFrame>? = null
+    val lNum = toCanonicalNumberOrNull(left)
+    val rNum = toCanonicalNumberOrNull(right)
+    if (lNum != null || rNum != null) {
+        return lNum != null && rNum != null && lNum == rNum
+    }
+
+    if (left is Map<*, *> && right is Map<*, *>) {
+        if (left.size != right.size) return false
+        if (left.isEmpty()) return true
+        if (maxDepth <= 0) {
+            throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
+        }
+        return jsonMapsEqualShallow(left, right, depth = 0, maxDepth, null, null, null, null, null, null)
+    }
+
+    if (left is List<*> && right is List<*>) {
+        if (left is RandomAccess && right is RandomAccess) {
+            if (left.size != right.size) return false
+            if (left.isEmpty()) return true
+        }
+        if (maxDepth <= 0) {
+            throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
+        }
+        return jsonListsEqualShallow(left, right, depth = 0, maxDepth, null, null, null, null, null, null)
+    }
+
+    return left == right
+}
+
+private fun jsonValuesEqualShallow(
+    left: Any?,
+    right: Any?,
+    depth: Int,
+    maxDepth: Int,
+    ancL0: Any?,
+    ancR0: Any?,
+    ancL1: Any?,
+    ancR1: Any?,
+    leftAncestors: Array<Any?>?,
+    rightAncestors: Array<Any?>?
+): Boolean {
+    if (left === right) return true
+    if (left == null || right == null) return false
+    if (left is String) return right is String && left == right
+    if (left is Boolean) return right is Boolean && left == right
+    if (left is Double && right is Double) return left == right || (left.isNaN() && right.isNaN())
+    if (left is Float && right is Float) return left == right || (left.isNaN() && right.isNaN())
+    if (left is Int && right is Int) return left == right
+    if (left is Long && right is Long) return left == right
+
+    val lNum = toCanonicalNumberOrNull(left)
+    val rNum = toCanonicalNumberOrNull(right)
+    if (lNum != null || rNum != null) {
+        return lNum != null && rNum != null && lNum == rNum
+    }
+
+    if (left is Map<*, *> && right is Map<*, *>) {
+        if (left.size != right.size) return false
+        if (left.isEmpty()) return true
+        checkEqEnterShallow(left, right, depth, maxDepth, ancL0, ancR0, ancL1, ancR1, leftAncestors, rightAncestors)
+        if (depth >= SHALLOW_EQ_DEPTH) {
+            return jsonValuesEqualIterative(left, right, maxDepth, leftAncestors!!, rightAncestors!!, baseDepth = depth)
+        }
+        return jsonMapsEqualShallow(left, right, depth, maxDepth, ancL0, ancR0, ancL1, ancR1, leftAncestors, rightAncestors)
+    }
+
+    if (left is List<*> && right is List<*>) {
+        if (left is RandomAccess && right is RandomAccess) {
+            if (left.size != right.size) return false
+            if (left.isEmpty()) return true
+        }
+        checkEqEnterShallow(left, right, depth, maxDepth, ancL0, ancR0, ancL1, ancR1, leftAncestors, rightAncestors)
+        if (depth >= SHALLOW_EQ_DEPTH) {
+            return jsonValuesEqualIterative(left, right, maxDepth, leftAncestors!!, rightAncestors!!, baseDepth = depth)
+        }
+        return jsonListsEqualShallow(left, right, depth, maxDepth, ancL0, ancR0, ancL1, ancR1, leftAncestors, rightAncestors)
+    }
+
+    return left == right
+}
+
+private fun checkEqEnterShallow(
+    left: Any,
+    right: Any,
+    depth: Int,
+    maxDepth: Int,
+    ancL0: Any?,
+    ancR0: Any?,
+    ancL1: Any?,
+    ancR1: Any?,
+    leftAncestors: Array<Any?>?,
+    rightAncestors: Array<Any?>?
+) {
+    if (depth >= maxDepth) {
+        throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
+    }
+    if (leftAncestors != null) {
+        var i = 0
+        while (i < depth) {
+            if (leftAncestors[i] === left || rightAncestors!![i] === right) {
+                throw IllegalArgumentException("Circular reference detected during value comparison")
+            }
+            i++
+        }
+    } else {
+        if (depth >= 1 && (ancL0 === left || ancR0 === right)) {
+            throw IllegalArgumentException("Circular reference detected during value comparison")
+        }
+        if (depth >= 2 && (ancL1 === left || ancR1 === right)) {
+            throw IllegalArgumentException("Circular reference detected during value comparison")
+        }
+    }
+}
+
+private fun jsonMapsEqualShallow(
+    left: Map<*, *>,
+    right: Map<*, *>,
+    depth: Int,
+    maxDepth: Int,
+    ancL0: Any?,
+    ancR0: Any?,
+    ancL1: Any?,
+    ancR1: Any?,
+    leftAncestors: Array<Any?>?,
+    rightAncestors: Array<Any?>?
+): Boolean {
+    var lAnc = leftAncestors
+    var rAnc = rightAncestors
+    var nextL0 = ancL0
+    var nextR0 = ancR0
+    var nextL1 = ancL1
+    var nextR1 = ancR1
+    if (lAnc != null) {
+        lAnc[depth] = left
+        rAnc!![depth] = right
+    } else if (depth == 0) {
+        nextL0 = left
+        nextR0 = right
+    } else if (depth == 1) {
+        nextL1 = left
+        nextR1 = right
+    } else {
+        lAnc = arrayOfNulls<Any>(SHALLOW_EQ_DEPTH).also { it[0] = ancL0; it[1] = ancL1; it[2] = left }
+        rAnc = arrayOfNulls<Any>(SHALLOW_EQ_DEPTH).also { it[0] = ancR0; it[1] = ancR1; it[2] = right }
+    }
+
+    val childDepth = depth + 1
+    var matchedStringKeys = 0
+    var canonRightNonString: HashMap<Any?, Any?>? = null
+    var seenLeftNonString: HashSet<Any?>? = null
+
+    try {
+        for (entry in left.entries) {
+            val k = entry.key
+            val lv = entry.value
+            val rv: Any?
+            if (k is String) {
+                val candidate = right[k]
+                if (candidate == null && !right.containsKey(k)) return false
+                matchedStringKeys++
+                rv = candidate
+            } else {
+                val remDepth = (maxDepth - childDepth).coerceAtLeast(1)
+                val canonRight = canonRightNonString ?: HashMap<Any?, Any?>().also { map ->
+                    for (rEntry in right.entries) {
+                        if (rEntry.key !is String) {
+                            map[canonicalizeKey(rEntry.key, remDepth)] = rEntry.value
+                        }
+                    }
+                    canonRightNonString = map
+                }
+                val seenLeft = seenLeftNonString ?: HashSet<Any?>().also { seenLeftNonString = it }
+                val ck = canonicalizeKey(k, remDepth)
+                if (!canonRight.containsKey(ck)) return false
+                seenLeft.add(ck)
+                rv = canonRight[ck]
+            }
+            if (!jsonValuesEqualShallow(lv, rv, childDepth, maxDepth, nextL0, nextR0, nextL1, nextR1, lAnc, rAnc)) {
+                return false
+            }
+        }
+        val canonRight = canonRightNonString
+        if (canonRight != null) {
+            val matchedTotal = matchedStringKeys + seenLeftNonString!!.size
+            if (seenLeftNonString!!.size != canonRight.size || matchedTotal != right.size) {
+                return false
+            }
+        }
+        return true
+    } finally {
+        if (lAnc != null) {
+            lAnc[depth] = null
+            rAnc!![depth] = null
+        }
+    }
+}
+
+private fun jsonListsEqualShallow(
+    left: List<*>,
+    right: List<*>,
+    depth: Int,
+    maxDepth: Int,
+    ancL0: Any?,
+    ancR0: Any?,
+    ancL1: Any?,
+    ancR1: Any?,
+    leftAncestors: Array<Any?>?,
+    rightAncestors: Array<Any?>?
+): Boolean {
+    var lAnc = leftAncestors
+    var rAnc = rightAncestors
+    var nextL0 = ancL0
+    var nextR0 = ancR0
+    var nextL1 = ancL1
+    var nextR1 = ancR1
+    if (lAnc != null) {
+        lAnc[depth] = left
+        rAnc!![depth] = right
+    } else if (depth == 0) {
+        nextL0 = left
+        nextR0 = right
+    } else if (depth == 1) {
+        nextL1 = left
+        nextR1 = right
+    } else {
+        lAnc = arrayOfNulls<Any>(SHALLOW_EQ_DEPTH).also { it[0] = ancL0; it[1] = ancL1; it[2] = left }
+        rAnc = arrayOfNulls<Any>(SHALLOW_EQ_DEPTH).also { it[0] = ancR0; it[1] = ancR1; it[2] = right }
+    }
+
+    val childDepth = depth + 1
+    try {
+        if (left is RandomAccess && right is RandomAccess) {
+            val size = left.size
+            if (size != right.size) return false
+            var i = 0
+            while (i < size) {
+                if (!jsonValuesEqualShallow(
+                        left[i], right[i], childDepth, maxDepth, nextL0, nextR0, nextL1, nextR1, lAnc, rAnc
+                    )
+                ) {
+                    return false
+                }
+                i++
+            }
+            return true
+        }
+        val lIter = left.iterator()
+        val rIter = right.iterator()
+        while (lIter.hasNext() && rIter.hasNext()) {
+            if (!jsonValuesEqualShallow(
+                    lIter.next(), rIter.next(), childDepth, maxDepth, nextL0, nextR0, nextL1, nextR1, lAnc, rAnc
+                )
+            ) {
+                return false
+            }
+        }
+        return !lIter.hasNext() && !rIter.hasNext()
+    } finally {
+        if (lAnc != null) {
+            lAnc[depth] = null
+            rAnc!![depth] = null
+        }
+    }
+}
+
+private fun jsonValuesEqualIterative(
+    left: Any,
+    right: Any,
+    maxDepth: Int,
+    leftAncestors: Array<Any?>,
+    rightAncestors: Array<Any?>,
+    baseDepth: Int
+): Boolean {
+    val stack = ArrayList<EqFrame>()
 
     fun compareOrPush(l: Any?, r: Any?): Int {
-        // Returns: 0 = not equal, 1 = equal scalar/empty, 2 = pushed child frame
         if (l === r) return 1
         if (l == null || r == null) return 0
         if (l is String) return if (r is String && l == r) 1 else 0
         if (l is Boolean) return if (r is Boolean && l == r) 1 else 0
+        if (l is Double && r is Double) return if (l == r || (l.isNaN() && r.isNaN())) 1 else 0
+        if (l is Float && r is Float) return if (l == r || (l.isNaN() && r.isNaN())) 1 else 0
+        if (l is Int && r is Int) return if (l == r) 1 else 0
+        if (l is Long && r is Long) return if (l == r) 1 else 0
 
         val lNum = toCanonicalNumberOrNull(l)
         val rNum = toCanonicalNumberOrNull(r)
@@ -512,20 +815,26 @@ internal fun jsonValuesEqual(
         if (l is Map<*, *> && r is Map<*, *>) {
             if (l.size != r.size) return 0
             if (l.isEmpty()) return 1
-            val st = stack ?: ArrayList<EqFrame>().also { stack = it }
-            if (st.size >= maxDepth) {
+            if (baseDepth + stack.size >= maxDepth) {
                 throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
             }
             var i = 0
-            val depth = st.size
+            while (i < baseDepth) {
+                if (leftAncestors[i] === l || rightAncestors[i] === r) {
+                    throw IllegalArgumentException("Circular reference detected during value comparison")
+                }
+                i++
+            }
+            i = 0
+            val depth = stack.size
             while (i < depth) {
-                val frame = st[i]
+                val frame = stack[i]
                 if (frame.left === l || frame.right === r) {
                     throw IllegalArgumentException("Circular reference detected during value comparison")
                 }
                 i++
             }
-            st += EqFrame.MapFrame(l, r, l.entries.iterator())
+            stack += EqFrame.MapFrame(l, r, l.entries.iterator())
             return 2
         }
 
@@ -533,40 +842,52 @@ internal fun jsonValuesEqual(
             if (l is RandomAccess && r is RandomAccess) {
                 if (l.size != r.size) return 0
                 if (l.isEmpty()) return 1
-                val st = stack ?: ArrayList<EqFrame>().also { stack = it }
-                if (st.size >= maxDepth) {
+                if (baseDepth + stack.size >= maxDepth) {
                     throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
                 }
                 var i = 0
-                val depth = st.size
+                while (i < baseDepth) {
+                    if (leftAncestors[i] === l || rightAncestors[i] === r) {
+                        throw IllegalArgumentException("Circular reference detected during value comparison")
+                    }
+                    i++
+                }
+                i = 0
+                val depth = stack.size
                 while (i < depth) {
-                    val frame = st[i]
+                    val frame = stack[i]
                     if (frame.left === l || frame.right === r) {
                         throw IllegalArgumentException("Circular reference detected during value comparison")
                     }
                     i++
                 }
-                st += EqFrame.RandomListFrame(l, r)
+                stack += EqFrame.RandomListFrame(l, r)
                 return 2
             }
             val lIter = l.iterator()
             val rIter = r.iterator()
             if (!lIter.hasNext() && !rIter.hasNext()) return 1
             if (lIter.hasNext() != rIter.hasNext()) return 0
-            val st = stack ?: ArrayList<EqFrame>().also { stack = it }
-            if (st.size >= maxDepth) {
+            if (baseDepth + stack.size >= maxDepth) {
                 throw IllegalArgumentException("Maximum equality nesting depth ($maxDepth) exceeded")
             }
             var i = 0
-            val depth = st.size
+            while (i < baseDepth) {
+                if (leftAncestors[i] === l || rightAncestors[i] === r) {
+                    throw IllegalArgumentException("Circular reference detected during value comparison")
+                }
+                i++
+            }
+            i = 0
+            val depth = stack.size
             while (i < depth) {
-                val frame = st[i]
+                val frame = stack[i]
                 if (frame.left === l || frame.right === r) {
                     throw IllegalArgumentException("Circular reference detected during value comparison")
                 }
                 i++
             }
-            st += EqFrame.IterListFrame(l, r, lIter, rIter)
+            stack += EqFrame.IterListFrame(l, r, lIter, rIter)
             return 2
         }
 
@@ -577,9 +898,8 @@ internal fun jsonValuesEqual(
     if (rootRes == 0) return false
     if (rootRes == 1) return true
 
-    val st = stack!!
-    while (st.isNotEmpty()) {
-        when (val frame = st.last()) {
+    while (stack.isNotEmpty()) {
+        when (val frame = stack.last()) {
             is EqFrame.MapFrame -> {
                 val iter = frame.iterator
                 val rightMap = frame.right
@@ -595,7 +915,7 @@ internal fun jsonValuesEqual(
                         frame.matchedStringKeys++
                         rv = candidate
                     } else {
-                        val remDepth = (maxDepth - st.size).coerceAtLeast(1)
+                        val remDepth = (maxDepth - baseDepth - stack.size).coerceAtLeast(1)
                         val canonRight = frame.canonRightNonString ?: HashMap<Any?, Any?>().also { map ->
                             for (rEntry in rightMap.entries) {
                                 if (rEntry.key !is String) {
@@ -628,7 +948,7 @@ internal fun jsonValuesEqual(
                             return false
                         }
                     }
-                    st.removeAt(st.lastIndex)
+                    stack.removeAt(stack.lastIndex)
                 }
             }
             is EqFrame.RandomListFrame -> {
@@ -646,7 +966,7 @@ internal fun jsonValuesEqual(
                         }
                     }
                 }
-                if (!pushed) st.removeAt(st.lastIndex)
+                if (!pushed) stack.removeAt(stack.lastIndex)
             }
             is EqFrame.IterListFrame -> {
                 val lIter = frame.leftIter
@@ -663,7 +983,7 @@ internal fun jsonValuesEqual(
                 }
                 if (!pushed) {
                     if (lIter.hasNext() || rIter.hasNext()) return false
-                    st.removeAt(st.lastIndex)
+                    stack.removeAt(stack.lastIndex)
                 }
             }
         }
@@ -942,31 +1262,42 @@ private fun addDecimalStrings(aRaw: String, bRaw: String): String {
 }
 
 private fun addUnsignedDigits(a: String, b: String): String {
-    val sb = StringBuilder(a.length + 1)
+    val len = a.length
+    val out = CharArray(len + 1)
     var carry = 0
-    for (i in a.length - 1 downTo 0) {
-        val sum = (a[i] - '0') + (b[i] - '0') + carry
-        sb.append('0' + (sum % 10))
-        carry = sum / 10
+    for (i in len - 1 downTo 0) {
+        val sum = (a[i].code - '0'.code) + (b[i].code - '0'.code) + carry
+        if (sum >= 10) {
+            out[i + 1] = Char('0'.code + sum - 10)
+            carry = 1
+        } else {
+            out[i + 1] = Char('0'.code + sum)
+            carry = 0
+        }
     }
-    if (carry > 0) sb.append('0' + carry)
-    return sb.reverse().toString()
+    return if (carry > 0) {
+        out[0] = '1'
+        out.concatToString()
+    } else {
+        out.concatToString(startIndex = 1, endIndex = len + 1)
+    }
 }
 
 private fun subUnsignedDigits(larger: String, smaller: String): String {
-    val sb = StringBuilder(larger.length)
+    val len = larger.length
+    val out = CharArray(len)
     var borrow = 0
-    for (i in larger.length - 1 downTo 0) {
-        var diff = (larger[i] - '0') - (smaller[i] - '0') - borrow
+    for (i in len - 1 downTo 0) {
+        var diff = (larger[i].code - '0'.code) - (smaller[i].code - '0'.code) - borrow
         if (diff < 0) {
             diff += 10
             borrow = 1
         } else {
             borrow = 0
         }
-        sb.append('0' + diff)
+        out[i] = Char('0'.code + diff)
     }
-    return sb.reverse().toString()
+    return out.concatToString()
 }
 
 private fun formatAligned(negative: Boolean, rawDigits: String, scale: Int): String {

@@ -89,7 +89,7 @@ class JsonPath private constructor(
 
     /** Returns a live read-only [List] view of all lossless [JsonNumber] elements at this path. */
     fun numList(root: Any?): List<JsonNumber> =
-        wrapTypedListFromRaw(evalListTargetForCompiledPath(root, steps), AS_NUM)
+        wrapTypedListFromRaw(evalListTargetForCompiledPath(root, steps), AS_NUM, CAN_NUM)
 
     /** Returns a live read-only [List] view of all [Boolean] elements at this path. */
     fun boolList(root: Any?): List<Boolean> =
@@ -113,7 +113,7 @@ class JsonPath private constructor(
 
     /** Returns a live read-only [Map] view of all lossless [JsonNumber] entries at this path. */
     fun numMap(root: Any?): Map<String, JsonNumber> =
-        wrapTypedMapFromRaw(pick(root) as? Map<*, *>, AS_NUM)
+        wrapTypedMapFromRaw(pick(root) as? Map<*, *>, AS_NUM, CAN_NUM)
 
     /** Returns a live read-only [Map] view of all [Boolean] entries at this path. */
     fun boolMap(root: Any?): Map<String, Boolean> =
@@ -337,58 +337,112 @@ internal fun resolveInsertIndex(size: Int, index: Int): Int {
 // Private lexer & key-formatting helpers
 // -----------------------------------------------------------------------------
 
+private const val PATH_HEX_DIGITS = "0123456789abcdef"
+
+private fun pathHexVal(ch: Char): Int = when (ch) {
+    in '0'..'9' -> ch.code - '0'.code
+    in 'a'..'f' -> ch.code - 'a'.code + 10
+    in 'A'..'F' -> ch.code - 'A'.code + 10
+    else -> -1
+}
+
 private fun readUnquotedKey(path: String, startPos: Int): Pair<String, Int>? {
-    val sb = StringBuilder()
     var pos = startPos
     val len = path.length
 
+    // Scan-first fast path: avoids StringBuilder when no backslash escape is present
     while (pos < len) {
-        val ch = path[pos]
-        when (ch) {
-            '.', '[' -> break
+        when (path[pos]) {
+            '.', '[' -> return path.substring(startPos, pos) to pos
             ']', '"', '\'' -> return null
             '\\' -> {
+                val sb = StringBuilder((pos - startPos) + 16)
+                if (pos > startPos) sb.append(path, startPos, pos)
                 pos++
                 if (pos >= len) return null
                 sb.append(path[pos++])
+                while (pos < len) {
+                    val ch = path[pos]
+                    when (ch) {
+                        '.', '[' -> return sb.toString() to pos
+                        ']', '"', '\'' -> return null
+                        '\\' -> {
+                            pos++
+                            if (pos >= len) return null
+                            sb.append(path[pos++])
+                        }
+                        else -> {
+                            sb.append(ch)
+                            pos++
+                        }
+                    }
+                }
+                return sb.toString() to pos
             }
-            else -> {
-                sb.append(ch)
-                pos++
-            }
+            else -> pos++
         }
     }
 
-    return sb.toString() to pos
+    return path.substring(startPos, pos) to pos
 }
 
 private fun readQuotedKey(path: String, startPos: Int): Pair<String, Int>? {
     val quote = path[startPos]
-    var pos = startPos + 1
+    val contentStart = startPos + 1
+    var pos = contentStart
     val len = path.length
-    val sb = StringBuilder()
 
+    // Scan-first fast path: avoids StringBuilder when no escape sequence is present
     while (pos < len) {
-        val ch = path[pos++]
-        if (ch == quote) return sb.toString() to pos
-        if (ch == '\\') {
-            if (pos >= len) return null
-            val escaped = when (val esc = path[pos++]) {
-                '\\' -> '\\'
-                '"' -> '"'
-                '\'' -> '\''
-                'n' -> '\n'
-                'r' -> '\r'
-                't' -> '\t'
-                '.' -> '.'
-                '[' -> '['
-                ']' -> ']'
-                else -> return null
-            }
-            sb.append(escaped)
-        } else {
-            sb.append(ch)
+        val ch = path[pos]
+        if (ch == quote) {
+            val key = if (pos == contentStart) "" else path.substring(contentStart, pos)
+            return key to (pos + 1)
         }
+        if (ch == '\\') {
+            val sb = StringBuilder((pos - contentStart) + 16)
+            if (pos > contentStart) sb.append(path, contentStart, pos)
+            pos++ // consume '\'
+            while (true) {
+                if (pos >= len) return null
+                val escaped = when (path[pos++]) {
+                    '\\' -> '\\'
+                    '"' -> '"'
+                    '\'' -> '\''
+                    'b' -> '\b'
+                    'f' -> '\u000C'
+                    'n' -> '\n'
+                    'r' -> '\r'
+                    't' -> '\t'
+                    '.' -> '.'
+                    '[' -> '['
+                    ']' -> ']'
+                    'u' -> {
+                        if (pos + 4 > len) return null
+                        val d0 = pathHexVal(path[pos])
+                        val d1 = pathHexVal(path[pos + 1])
+                        val d2 = pathHexVal(path[pos + 2])
+                        val d3 = pathHexVal(path[pos + 3])
+                        if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0) return null
+                        pos += 4
+                        Char((d0 shl 12) or (d1 shl 8) or (d2 shl 4) or d3)
+                    }
+                    else -> return null
+                }
+                sb.append(escaped)
+
+                val runStart = pos
+                while (pos < len) {
+                    val c = path[pos]
+                    if (c == quote || c == '\\') break
+                    pos++
+                }
+                if (pos > runStart) sb.append(path, runStart, pos)
+                if (pos >= len) return null
+                if (path[pos++] == quote) return sb.toString() to pos
+            }
+        }
+        pos++
     }
 
     return null // Unterminated quoted key
@@ -527,12 +581,20 @@ internal fun isSimpleKey(key: String): Boolean {
 private fun appendQuotedKey(sb: StringBuilder, key: String) {
     sb.append('"')
     for (ch in key) {
-        when (ch) {
-            '\\' -> sb.append("\\\\")
-            '"' -> sb.append("\\\"")
-            '\n' -> sb.append("\\n")
-            '\r' -> sb.append("\\r")
-            '\t' -> sb.append("\\t")
+        when {
+            ch == '\\' -> sb.append("\\\\")
+            ch == '"' -> sb.append("\\\"")
+            ch == '\b' -> sb.append("\\b")
+            ch == '\u000C' -> sb.append("\\f")
+            ch == '\n' -> sb.append("\\n")
+            ch == '\r' -> sb.append("\\r")
+            ch == '\t' -> sb.append("\\t")
+            ch.code < 0x20 -> {
+                val code = ch.code
+                sb.append("\\u00")
+                sb.append(PATH_HEX_DIGITS[(code ushr 4) and 0xF])
+                sb.append(PATH_HEX_DIGITS[code and 0xF])
+            }
             else -> sb.append(ch)
         }
     }

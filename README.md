@@ -78,14 +78,14 @@ Add the dependency in `build.gradle.kts`:
 ```kotlin
 // JVM / Android
 dependencies {
-    implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.1")
+    implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.2")
 }
 
 // Kotlin Multiplatform (commonMain)
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.1")
+            implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.2")
         }
     }
 }
@@ -156,6 +156,7 @@ Every topic has a dedicated guide under `docs/`:
 
 | Guide                                                          | What's Inside                                                                                                      |
 |:---------------------------------------------------------------|:-------------------------------------------------------------------------------------------------------------------|
+| **[Quick Start & API Picker](docs/QUICK_START.md)**            | "Which API should I reach for?" decision table and 2-minute getting-started patterns.                              |
 | **[Path Syntax & Readers](docs/PATH_SYNTAX.md)**               | Path syntax table, typed readers (`str`..`obj`, `objs`, `*List`, `*Map`), `JsonPath.compile`, `""` matrix.         |
 | **[Numbers & Equality](docs/NUMBERS_AND_EQUALITY.md)**         | `STANDARD` vs. `EXACT`, `JsonNumber`, `Json.str`..`Json.bool`, `sumExact`, `JsonKey`, `Json.equals`, `Float`.      |
 | **[Mutation, Merging & Diffing](docs/MUTATION_AND_DIFF.md)**   | `shape`, atomic `putAt`/`removeAt`, `deepCopy`, `mergeWith`, `JsonDiff` (objects/arrays/scalars), and `applyDiff`. |

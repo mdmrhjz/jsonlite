@@ -46,6 +46,8 @@ data class JsonDiff(
     val newValue: Any?
 )
 
+private const val SHALLOW_DIFF_DEPTH = 64
+
 private sealed interface DiffFrame {
     val left: Any
     val right: Any
@@ -85,8 +87,8 @@ private sealed interface DiffFrame {
 }
 
 /**
- * Computes a structural diff between this map and [other] iteratively, guarding against
- * circular references and excessive nesting depth without call-stack recursion.
+ * Computes a structural diff between this map and [other], guarding against circular references
+ * and excessive nesting depth via hybrid shallow recursion (`< 64`) with heap-stack fallback.
  *
  * - Keys present with `null` values are distinguished from absent keys.
  * - Numbers are compared by mathematical value (`1 == 1L == 1.0 == JsonNumber("1.00")`).
@@ -127,17 +129,284 @@ internal fun diffAny(
     matchBy: (JsonScope.(JMap) -> Any?)? = null
 ): List<JsonDiff> {
     if (rootLeft === rootRight) return emptyList()
-
     val result = ArrayList<JsonDiff>()
+    ShallowDiffer(listMode, matchBy, result).diffValues(rootLeft, rootRight, depth = 0)
+    return result
+}
+
+/**
+ * Non-capturing shallow structural differ for depths `< 64`:
+ * - Uses single-probe map lookups (`right[k]` before `containsKey`) and lazy path formatting.
+ * - Short-circuits equal lists in O(N) with zero allocations before invoking Myers LCS.
+ * - Hands off seamlessly to [diffIterative] at depth `>= 64` for full stack safety.
+ */
+private class ShallowDiffer(
+    private val listMode: ListDiffMode,
+    private val matchBy: (JsonScope.(JMap) -> Any?)?,
+    private val result: ArrayList<JsonDiff>
+) {
+    private val leftAncestors = arrayOfNulls<Any>(SHALLOW_DIFF_DEPTH)
+    private val rightAncestors = arrayOfNulls<Any>(SHALLOW_DIFF_DEPTH)
+    private val segKeys = arrayOfNulls<String>(SHALLOW_DIFF_DEPTH)
+    private val segIndices = IntArray(SHALLOW_DIFF_DEPTH)
+
+    private fun formatPath(depth: Int): String {
+        if (depth == 0) return ""
+        if (depth == 1) {
+            val k = segKeys[0]
+            return if (k != null) {
+                if (isSimpleKey(k)) k else appendKeyPath("", k)
+            } else {
+                "[${segIndices[0]}]"
+            }
+        }
+        val sb = StringBuilder(depth * 12)
+        var i = 0
+        while (i < depth) {
+            val k = segKeys[i]
+            if (k != null) {
+                appendKeySegment(sb, k)
+            } else {
+                sb.append('[').append(segIndices[i]).append(']')
+            }
+            i++
+        }
+        return sb.toString()
+    }
+
+    private fun checkCycle(left: Any, right: Any, depth: Int) {
+        var i = 0
+        while (i < depth) {
+            if (leftAncestors[i] === left || rightAncestors[i] === right) {
+                throw IllegalArgumentException("Circular reference detected during diff")
+            }
+            i++
+        }
+    }
+
+    fun diffValues(left: Any?, right: Any?, depth: Int) {
+        if (left === right) return
+        when {
+            left is Map<*, *> && right is Map<*, *> -> diffMaps(left, right, depth)
+            left is List<*> && right is List<*> -> diffLists(left, right, depth)
+            !jsonValuesEqual(left, right, (MAX_TRAVERSAL_DEPTH - depth).coerceAtLeast(1)) -> {
+                result += JsonDiff(formatPath(depth), DiffKind.CHANGED, left, right)
+            }
+        }
+    }
+
+    private fun diffMaps(left: Map<*, *>, right: Map<*, *>, depth: Int) {
+        checkCycle(left, right, depth)
+        if (left.isEmpty() && right.isEmpty()) return
+        if (depth >= SHALLOW_DIFF_DEPTH) {
+            diffIterative(
+                left, right, formatPath(depth),
+                leftAncestors, rightAncestors, depth,
+                listMode, matchBy, result
+            )
+            return
+        }
+        leftAncestors[depth] = left
+        rightAncestors[depth] = right
+        val childDepth = depth + 1
+        var matchedInRight = 0
+
+        for (entry in left.entries) {
+            val rawKey = entry.key
+            val rv = right[rawKey]
+            val inRight = rv != null || right.containsKey(rawKey)
+            if (inRight) matchedInRight++
+            val key = if (rawKey == null) continue else if (rawKey is String) rawKey else rawKey.toString()
+            segKeys[depth] = key
+
+            if (!inRight) {
+                result += JsonDiff(formatPath(childDepth), DiffKind.REMOVED, entry.value, null)
+            } else {
+                val lv = entry.value
+                if (lv !== rv) {
+                    when {
+                        lv is Map<*, *> && rv is Map<*, *> -> diffMaps(lv, rv, childDepth)
+                        lv is List<*> && rv is List<*> -> diffLists(lv, rv, childDepth)
+                        !jsonValuesEqual(lv, rv, (MAX_TRAVERSAL_DEPTH - childDepth).coerceAtLeast(1)) -> {
+                            result += JsonDiff(formatPath(childDepth), DiffKind.CHANGED, lv, rv)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (matchedInRight != right.size) {
+            for (entry in right.entries) {
+                val rawKey = entry.key ?: continue
+                if (!left.containsKey(rawKey)) {
+                    val key = if (rawKey is String) rawKey else rawKey.toString()
+                    segKeys[depth] = key
+                    result += JsonDiff(formatPath(childDepth), DiffKind.ADDED, null, entry.value)
+                }
+            }
+        }
+
+        leftAncestors[depth] = null
+        rightAncestors[depth] = null
+        segKeys[depth] = null
+    }
+
+    private fun diffLists(left: List<*>, right: List<*>, depth: Int) {
+        checkCycle(left, right, depth)
+        if (left.isEmpty() && right.isEmpty()) return
+        if (depth >= SHALLOW_DIFF_DEPTH) {
+            diffIterative(
+                left, right, formatPath(depth),
+                leftAncestors, rightAncestors, depth,
+                listMode, matchBy, result
+            )
+            return
+        }
+        leftAncestors[depth] = left
+        rightAncestors[depth] = right
+        val leftRandom = if (left is RandomAccess) left else ArrayList(left)
+        val rightRandom = if (right is RandomAccess) right else ArrayList(right)
+        val childDepth = depth + 1
+        segKeys[depth] = null
+
+        if (listMode == ListDiffMode.LCS) {
+            // Zero-allocation fast path: skip hash tables and Myers LCS completely when lists are already equal
+            if (leftRandom.size == rightRandom.size && listsEqualFast(leftRandom, rightRandom, childDepth)) {
+                leftAncestors[depth] = null
+                rightAncestors[depth] = null
+                return
+            }
+
+            val remainingDepth = (MAX_TRAVERSAL_DEPTH - depth).coerceAtLeast(1)
+            val lcs = computeLinearMyersLcs(leftRandom, rightRandom, matchBy, remainingDepth)
+
+            val matchedLeft = BooleanArray(leftRandom.size)
+            val matchedRight = BooleanArray(rightRandom.size)
+            for (k in 0 until lcs.count) {
+                matchedLeft[lcs.leftIdx[k]] = true
+                matchedRight[lcs.rightIdx[k]] = true
+            }
+
+            // 1. Emit removals using source indices
+            for (li in leftRandom.indices) {
+                if (!matchedLeft[li]) {
+                    segIndices[depth] = li
+                    result += JsonDiff(formatPath(childDepth), DiffKind.REMOVED, leftRandom[li], null)
+                }
+            }
+
+            // 2. Emit insertions using post-alignment target indices
+            for (rj in rightRandom.indices) {
+                if (!matchedRight[rj]) {
+                    segIndices[depth] = rj
+                    result += JsonDiff(formatPath(childDepth), DiffKind.INSERTED, null, rightRandom[rj])
+                }
+            }
+
+            // 3. Diff matched pairs directly with lazy path formatting
+            val lIdx = lcs.leftIdx
+            val rIdx = lcs.rightIdx
+            var k = 0
+            val count = lcs.count
+            while (k < count) {
+                val lv = leftRandom[lIdx[k]]
+                val rj = rIdx[k]
+                val rv = rightRandom[rj]
+                if (lv !== rv) {
+                    segIndices[depth] = rj
+                    diffValues(lv, rv, childDepth)
+                }
+                k++
+            }
+        } else {
+            val leftSize = leftRandom.size
+            val rightSize = rightRandom.size
+            val maxLen = maxOf(leftSize, rightSize)
+            var i = 0
+            while (i < maxLen) {
+                segIndices[depth] = i
+                when {
+                    i >= leftSize -> result += JsonDiff(formatPath(childDepth), DiffKind.ADDED, null, rightRandom[i])
+                    i >= rightSize -> result += JsonDiff(formatPath(childDepth), DiffKind.REMOVED, leftRandom[i], null)
+                    else -> {
+                        val lv = leftRandom[i]
+                        val rv = rightRandom[i]
+                        if (lv !== rv) {
+                            when {
+                                lv is Map<*, *> && rv is Map<*, *> -> diffMaps(lv, rv, childDepth)
+                                lv is List<*> && rv is List<*> -> diffLists(lv, rv, childDepth)
+                                !jsonValuesEqual(lv, rv, (MAX_TRAVERSAL_DEPTH - childDepth).coerceAtLeast(1)) -> {
+                                    result += JsonDiff(formatPath(childDepth), DiffKind.CHANGED, lv, rv)
+                                }
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+        }
+
+        leftAncestors[depth] = null
+        rightAncestors[depth] = null
+    }
+
+    private fun listsEqualFast(left: List<*>, right: List<*>, childDepth: Int): Boolean {
+        val size = left.size
+        val remainingDepth = (MAX_TRAVERSAL_DEPTH - childDepth).coerceAtLeast(1)
+        var i = 0
+        while (i < size) {
+            val lv = left[i]
+            val rv = right[i]
+            if (lv !== rv) {
+                if (lv == null || rv == null) return false
+                when {
+                    lv is String -> if (rv !is String || lv != rv) return false
+                    lv is Boolean -> if (rv !is Boolean || lv != rv) return false
+                    // Double/Float MUST precede Int for Kotlin/JS
+                    lv is Double && rv is Double -> if (lv != rv && !(lv.isNaN() && rv.isNaN())) return false
+                    lv is Float && rv is Float -> if (lv != rv && !(lv.isNaN() && rv.isNaN())) return false
+                    lv is Int && rv is Int -> if (lv != rv) return false
+                    lv is Long && rv is Long -> if (lv != rv) return false
+                    else -> if (!jsonValuesEqual(lv, rv, remainingDepth)) return false
+                }
+            }
+            i++
+        }
+        return true
+    }
+}
+
+/**
+ * Explicit heap-stack diff engine invoked when container nesting reaches [SHALLOW_DIFF_DEPTH],
+ * preserving exact cycle detection and [MAX_TRAVERSAL_DEPTH] enforcement across the handoff boundary.
+ */
+private fun diffIterative(
+    rootLeft: Any,
+    rootRight: Any,
+    rootPrefix: String,
+    leftAncestors: Array<Any?>,
+    rightAncestors: Array<Any?>,
+    baseDepth: Int,
+    listMode: ListDiffMode,
+    matchBy: (JsonScope.(JMap) -> Any?)?,
+    result: ArrayList<JsonDiff>
+) {
     val stack = ArrayList<DiffFrame>()
 
     fun checkEnter(left: Any, right: Any) {
-        if (stack.size >= MAX_TRAVERSAL_DEPTH) {
+        if (baseDepth + stack.size >= MAX_TRAVERSAL_DEPTH) {
             throw IllegalArgumentException(
                 "Maximum diff nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
             )
         }
         var i = 0
+        while (i < baseDepth) {
+            if (leftAncestors[i] === left || rightAncestors[i] === right) {
+                throw IllegalArgumentException("Circular reference detected during diff")
+            }
+            i++
+        }
+        i = 0
         val depth = stack.size
         while (i < depth) {
             val frame = stack[i]
@@ -160,7 +429,10 @@ internal fun diffAny(
         val leftRandom = if (left is RandomAccess) left else ArrayList(left)
         val rightRandom = if (right is RandomAccess) right else ArrayList(right)
         if (listMode == ListDiffMode.LCS) {
-            val remainingDepth = (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)
+            val remainingDepth = (MAX_TRAVERSAL_DEPTH - baseDepth - stack.size).coerceAtLeast(1)
+            if (leftRandom.size == rightRandom.size && jsonValuesEqual(leftRandom, rightRandom, remainingDepth)) {
+                return
+            }
             val lcs = computeLinearMyersLcs(leftRandom, rightRandom, matchBy, remainingDepth)
 
             val matchedLeft = BooleanArray(leftRandom.size)
@@ -170,21 +442,16 @@ internal fun diffAny(
                 matchedRight[lcs.rightIdx[k]] = true
             }
 
-            // 1. Emit removals using source indices
             for (li in leftRandom.indices) {
                 if (!matchedLeft[li]) {
                     result += JsonDiff("$prefix[$li]", DiffKind.REMOVED, leftRandom[li], null)
                 }
             }
-
-            // 2. Emit insertions using post-alignment target indices
             for (rj in rightRandom.indices) {
                 if (!matchedRight[rj]) {
                     result += JsonDiff("$prefix[$rj]", DiffKind.INSERTED, null, rightRandom[rj])
                 }
             }
-
-            // 3. Queue nested diffs for matched pairs using post-alignment target indices
             if (lcs.count > 0) {
                 stack += DiffFrame.MatchedListFrame(
                     leftRandom, rightRandom, prefix, lcs.leftIdx, lcs.rightIdx, lcs.count
@@ -203,13 +470,13 @@ internal fun diffAny(
         when {
             left is Map<*, *> && right is Map<*, *> -> pushMap(left, right, path)
             left is List<*> && right is List<*> -> pushList(left, right, path)
-            !jsonValuesEqual(left, right, (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)) -> {
+            !jsonValuesEqual(left, right, (MAX_TRAVERSAL_DEPTH - baseDepth - stack.size).coerceAtLeast(1)) -> {
                 result += JsonDiff(path, DiffKind.CHANGED, left, right)
             }
         }
     }
 
-    diffValues(rootLeft, rootRight, path = "")
+    diffValues(rootLeft, rootRight, rootPrefix)
 
     while (stack.isNotEmpty()) {
         when (val frame = stack.last()) {
@@ -218,7 +485,8 @@ internal fun diffAny(
                 if (leftIter.hasNext()) {
                     val entry = leftIter.next()
                     val rawKey = entry.key
-                    val inRight = frame.right.containsKey(rawKey)
+                    val rv = frame.right[rawKey]
+                    val inRight = rv != null || frame.right.containsKey(rawKey)
                     if (inRight) frame.matchedInRight++
                     val key = if (rawKey == null) continue else if (rawKey is String) rawKey else rawKey.toString()
 
@@ -226,12 +494,11 @@ internal fun diffAny(
                         result += JsonDiff(appendKeyPath(frame.prefix, key), DiffKind.REMOVED, entry.value, null)
                     } else {
                         val lv = entry.value
-                        val rv = frame.right[rawKey]
                         if (lv !== rv) {
                             when {
                                 lv is Map<*, *> && rv is Map<*, *> -> pushMap(lv, rv, appendKeyPath(frame.prefix, key))
                                 lv is List<*> && rv is List<*> -> pushList(lv, rv, appendKeyPath(frame.prefix, key))
-                                !jsonValuesEqual(lv, rv, (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)) -> {
+                                !jsonValuesEqual(lv, rv, (MAX_TRAVERSAL_DEPTH - baseDepth - stack.size).coerceAtLeast(1)) -> {
                                     result += JsonDiff(appendKeyPath(frame.prefix, key), DiffKind.CHANGED, lv, rv)
                                 }
                             }
@@ -273,7 +540,7 @@ internal fun diffAny(
                                 when {
                                     lv is Map<*, *> && rv is Map<*, *> -> pushMap(lv, rv, "${frame.prefix}[$i]")
                                     lv is List<*> && rv is List<*> -> pushList(lv, rv, "${frame.prefix}[$i]")
-                                    !jsonValuesEqual(lv, rv, (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)) -> {
+                                    !jsonValuesEqual(lv, rv, (MAX_TRAVERSAL_DEPTH - baseDepth - stack.size).coerceAtLeast(1)) -> {
                                         result += JsonDiff("${frame.prefix}[$i]", DiffKind.CHANGED, lv, rv)
                                     }
                                 }
@@ -288,7 +555,6 @@ internal fun diffAny(
                 val lIdx = frame.matchedLeftIdx
                 val rIdx = frame.matchedRightIdx
                 val count = frame.matchCount
-                val remainingDepth = (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(1)
                 var pushed = false
                 while (frame.index < count) {
                     val k = frame.index++
@@ -296,7 +562,7 @@ internal fun diffAny(
                     val rj = rIdx[k]
                     val lv = leftList[li]
                     val rv = rightList[rj]
-                    if (lv !== rv && !jsonValuesEqual(lv, rv, remainingDepth)) {
+                    if (lv !== rv) {
                         val prevSize = stack.size
                         diffValues(lv, rv, "${frame.prefix}[$rj]")
                         if (stack.size > prevSize) {
@@ -309,8 +575,101 @@ internal fun diffAny(
             }
         }
     }
+}
 
-    return result
+// -----------------------------------------------------------------------------
+// Open-Addressed Primitive Long -> Int Hash Table (Zero Boxing for Numeric IDs)
+// -----------------------------------------------------------------------------
+
+/**
+ * Power-of-two linear-probing primitive hash table mapping any `Long` key (including `0L` and
+ * `Long.MIN_VALUE`) to a non-negative dense `Int` ID, using `-1` in [values] as the empty sentinel.
+ */
+private class LongIntHashMap(expectedSize: Int) {
+    private var keys: LongArray
+    private var values: IntArray
+    private var mask: Int
+    private var size: Int = 0
+    private var threshold: Int
+
+    init {
+        val cap = tableSizeFor(expectedSize)
+        keys = LongArray(cap)
+        values = IntArray(cap) { -1 }
+        mask = cap - 1
+        threshold = cap - (cap ushr 2)
+    }
+
+    fun get(key: Long): Int {
+        val ks = keys
+        val vs = values
+        val m = mask
+        var slot = mixLong(key) and m
+        while (true) {
+            val v = vs[slot]
+            if (v == -1) return -1
+            if (ks[slot] == key) return v
+            slot = (slot + 1) and m
+        }
+    }
+
+    fun getOrPut(key: Long, newValue: Int): Int {
+        val ks = keys
+        val vs = values
+        val m = mask
+        var slot = mixLong(key) and m
+        while (true) {
+            val v = vs[slot]
+            if (v == -1) {
+                ks[slot] = key
+                vs[slot] = newValue
+                if (++size >= threshold) rehash()
+                return newValue
+            }
+            if (ks[slot] == key) return v
+            slot = (slot + 1) and m
+        }
+    }
+
+    private fun rehash() {
+        val oldKeys = keys
+        val oldValues = values
+        val newCap = oldKeys.size shl 1
+        val newKeys = LongArray(newCap)
+        val newValues = IntArray(newCap) { -1 }
+        val newMask = newCap - 1
+        for (i in oldKeys.indices) {
+            val v = oldValues[i]
+            if (v != -1) {
+                val k = oldKeys[i]
+                var slot = mixLong(k) and newMask
+                while (newValues[slot] != -1) {
+                    slot = (slot + 1) and newMask
+                }
+                newKeys[slot] = k
+                newValues[slot] = v
+            }
+        }
+        keys = newKeys
+        values = newValues
+        mask = newMask
+        threshold = newCap - (newCap ushr 2)
+    }
+
+    companion object {
+        private fun mixLong(key: Long): Int {
+            val h = (key xor (key ushr 32)).toInt()
+            return (h xor (h ushr 16)) * -1640531527
+        }
+
+        private fun tableSizeFor(expectedSize: Int): Int {
+            if (expectedSize <= 10) return 16
+            val target = if (expectedSize > 536_870_912) 1_073_741_824 else expectedSize + (expectedSize ushr 1) + 1
+            var cap = 16
+            while (cap < target) cap = cap shl 1
+            return cap
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -335,7 +694,8 @@ private data class MiddleSnake(val x0: Int, val y0: Int, val x1: Int, val y1: In
 /**
  * Computes an exact optimal ascending set of `(leftIndex, rightIndex)` LCS matches
  * in O(N + M) memory using:
- * 1. Separate dense-ID maps for `matchBy` identities vs values
+ * 1. Separate open-addressed primitive [LongIntHashMap] tables for integral `matchBy` identities
+ *    and values (zero `Long`/`Int` boxing), spilling lazily to `HashMap` only for non-integral keys
  * 2. Primitive `BooleanArray` / `IntArray` absent-element pruning
  * 3. Outer prefix/suffix trimming before lazy Myers buffer allocation
  */
@@ -348,9 +708,209 @@ private fun computeLinearMyersLcs(
 ): LcsMatches {
     if (left.isEmpty() || right.isEmpty()) return EMPTY_LCS_MATCHES
 
-    val idKeyToDense = if (matchBy != null) HashMap<Any, Int>(mapCapacity(left.size)) else null
-    val valKeyToDense = HashMap<Any?, Int>(if (matchBy != null) 16 else mapCapacity(left.size))
+    var idLongToDense: LongIntHashMap? = null
+    var idObjToDense: HashMap<Any, Int>? = null
+    var valLongToDense: LongIntHashMap? = null
+    var valObjToDense: HashMap<Any?, Int>? = null
     var nextId = 0
+
+    fun internIdLong(k: Long): Int {
+        val map = idLongToDense ?: LongIntHashMap(left.size).also { idLongToDense = it }
+        val id = map.getOrPut(k, nextId)
+        if (id == nextId) nextId++
+        return id
+    }
+
+    fun internIdObj(k: Any): Int {
+        val map = idObjToDense ?: HashMap<Any, Int>(mapCapacity(left.size)).also { idObjToDense = it }
+        return map.getOrPut(k) { nextId++ }
+    }
+
+    fun internValLong(k: Long): Int {
+        val map = valLongToDense ?: LongIntHashMap(if (matchBy != null) 16 else left.size).also { valLongToDense = it }
+        val id = map.getOrPut(k, nextId)
+        if (id == nextId) nextId++
+        return id
+    }
+
+    fun internValObj(k: Any?): Int {
+        val map = valObjToDense ?: HashMap<Any?, Int>(if (matchBy != null) 16 else mapCapacity(left.size)).also {
+            valObjToDense = it
+        }
+        return map.getOrPut(k) { nextId++ }
+    }
+
+    fun internIdentity(rawId: Any): Int = when (rawId) {
+        is Long -> internIdLong(rawId)
+        // Double/Float MUST precede Int/Short/Byte for Kotlin/JS finite/integral checks.
+        is Double -> {
+            if (rawId.isFinite()) {
+                if (rawId == 0.0) internIdLong(0L)
+                else if (rawId >= CANON_LONG_MIN_DBL && rawId < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                    val l = rawId.toLong()
+                    if (l.toDouble() == rawId) internIdLong(l) else internIdObj(rawId)
+                } else {
+                    internIdObj(rawId)
+                }
+            } else {
+                internIdObj(canonicalizeKey(rawId, maxDepth)!!)
+            }
+        }
+        is Float -> {
+            val d = rawId.toDouble()
+            if (d.isFinite()) {
+                if (d == 0.0) internIdLong(0L)
+                else if (d >= CANON_LONG_MIN_DBL && d < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                    val l = d.toLong()
+                    if (l.toDouble() == d) internIdLong(l) else internIdObj(d)
+                } else {
+                    internIdObj(d)
+                }
+            } else {
+                internIdObj(canonicalizeKey(rawId, maxDepth)!!)
+            }
+        }
+        is Int -> internIdLong(rawId.toLong())
+        is Short -> internIdLong(rawId.toLong())
+        is Byte -> internIdLong(rawId.toLong())
+        is String -> internIdObj(rawId)
+        else -> {
+            val canon = canonicalizeKey(rawId, maxDepth)
+            when {
+                canon == null -> -1
+                canon is Long -> internIdLong(canon)
+                else -> internIdObj(canon)
+            }
+        }
+    }
+
+    /** Returns `>= 0` if found, `-1` if valid identity absent from left, or `-2` if canonical key is null. */
+    fun lookupIdentity(rawId: Any): Int = when (rawId) {
+        is Long -> idLongToDense?.get(rawId) ?: -1
+        is Double -> {
+            if (rawId.isFinite()) {
+                if (rawId == 0.0) idLongToDense?.get(0L) ?: -1
+                else if (rawId >= CANON_LONG_MIN_DBL && rawId < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                    val l = rawId.toLong()
+                    if (l.toDouble() == rawId) idLongToDense?.get(l) ?: -1
+                    else idObjToDense?.get(rawId) ?: -1
+                } else {
+                    idObjToDense?.get(rawId) ?: -1
+                }
+            } else {
+                idObjToDense?.get(canonicalizeKey(rawId, maxDepth)!!) ?: -1
+            }
+        }
+        is Float -> {
+            val d = rawId.toDouble()
+            if (d.isFinite()) {
+                if (d == 0.0) idLongToDense?.get(0L) ?: -1
+                else if (d >= CANON_LONG_MIN_DBL && d < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                    val l = d.toLong()
+                    if (l.toDouble() == d) idLongToDense?.get(l) ?: -1
+                    else idObjToDense?.get(d) ?: -1
+                } else {
+                    idObjToDense?.get(d) ?: -1
+                }
+            } else {
+                idObjToDense?.get(canonicalizeKey(rawId, maxDepth)!!) ?: -1
+            }
+        }
+        is Int -> idLongToDense?.get(rawId.toLong()) ?: -1
+        is Short -> idLongToDense?.get(rawId.toLong()) ?: -1
+        is Byte -> idLongToDense?.get(rawId.toLong()) ?: -1
+        is String -> idObjToDense?.get(rawId) ?: -1
+        else -> {
+            val canon = canonicalizeKey(rawId, maxDepth)
+            when {
+                canon == null -> -2
+                canon is Long -> idLongToDense?.get(canon) ?: -1
+                else -> idObjToDense?.get(canon) ?: -1
+            }
+        }
+    }
+
+    fun internValue(item: Any?): Int = when (item) {
+        null -> internValObj(null)
+        is Long -> internValLong(item)
+        is Double -> {
+            if (item.isFinite()) {
+                if (item == 0.0) internValLong(0L)
+                else if (item >= CANON_LONG_MIN_DBL && item < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                    val l = item.toLong()
+                    if (l.toDouble() == item) internValLong(l) else internValObj(item)
+                } else {
+                    internValObj(item)
+                }
+            } else {
+                internValObj(canonicalizeKey(item, maxDepth))
+            }
+        }
+        is Float -> {
+            val d = item.toDouble()
+            if (d.isFinite()) {
+                if (d == 0.0) internValLong(0L)
+                else if (d >= CANON_LONG_MIN_DBL && d < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                    val l = d.toLong()
+                    if (l.toDouble() == d) internValLong(l) else internValObj(d)
+                } else {
+                    internValObj(d)
+                }
+            } else {
+                internValObj(canonicalizeKey(item, maxDepth))
+            }
+        }
+        is Int -> internValLong(item.toLong())
+        is Short -> internValLong(item.toLong())
+        is Byte -> internValLong(item.toLong())
+        is String -> internValObj(item)
+        else -> {
+            val canon = canonicalizeKey(item, maxDepth)
+            if (canon is Long) internValLong(canon) else internValObj(canon)
+        }
+    }
+
+    fun lookupValue(item: Any?): Int = when (item) {
+        null -> valObjToDense?.get(null) ?: -1
+        is Long -> valLongToDense?.get(item) ?: -1
+        is Double -> {
+            if (item.isFinite()) {
+                if (item == 0.0) valLongToDense?.get(0L) ?: -1
+                else if (item >= CANON_LONG_MIN_DBL && item < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                    val l = item.toLong()
+                    if (l.toDouble() == item) valLongToDense?.get(l) ?: -1
+                    else valObjToDense?.get(item) ?: -1
+                } else {
+                    valObjToDense?.get(item) ?: -1
+                }
+            } else {
+                valObjToDense?.get(canonicalizeKey(item, maxDepth)) ?: -1
+            }
+        }
+        is Float -> {
+            val d = item.toDouble()
+            if (d.isFinite()) {
+                if (d == 0.0) valLongToDense?.get(0L) ?: -1
+                else if (d >= CANON_LONG_MIN_DBL && d < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                    val l = d.toLong()
+                    if (l.toDouble() == d) valLongToDense?.get(l) ?: -1
+                    else valObjToDense?.get(d) ?: -1
+                } else {
+                    valObjToDense?.get(d) ?: -1
+                }
+            } else {
+                valObjToDense?.get(canonicalizeKey(item, maxDepth)) ?: -1
+            }
+        }
+        is Int -> valLongToDense?.get(item.toLong()) ?: -1
+        is Short -> valLongToDense?.get(item.toLong()) ?: -1
+        is Byte -> valLongToDense?.get(item.toLong()) ?: -1
+        is String -> valObjToDense?.get(item) ?: -1
+        else -> {
+            val canon = canonicalizeKey(item, maxDepth)
+            if (canon is Long) valLongToDense?.get(canon) ?: -1 else valObjToDense?.get(canon) ?: -1
+        }
+    }
 
     val leftIds = IntArray(left.size)
     for (i in left.indices) {
@@ -359,15 +919,11 @@ private fun computeLinearMyersLcs(
         if (matchBy != null && item is Map<*, *>) {
             val rawId = JsonScope.Default.matchBy(item as JMap)
             if (rawId != null) {
-                val canon = canonicalizeKey(rawId, maxDepth)
-                if (canon != null) {
-                    denseId = idKeyToDense!!.getOrPut(canon) { nextId++ }
-                }
+                denseId = internIdentity(rawId)
             }
         }
         if (denseId == -1) {
-            val canon = canonicalizeKey(item, maxDepth)
-            denseId = valKeyToDense.getOrPut(canon) { nextId++ }
+            denseId = internValue(item)
         }
         leftIds[i] = denseId
     }
@@ -380,23 +936,22 @@ private fun computeLinearMyersLcs(
 
     for (j in right.indices) {
         val item = right[j]
-        var denseId: Int? = null
+        var denseId = -1
         var usedIdentity = false
         if (matchBy != null && item is Map<*, *>) {
             val rawId = JsonScope.Default.matchBy(item as JMap)
             if (rawId != null) {
-                val canon = canonicalizeKey(rawId, maxDepth)
-                if (canon != null) {
+                val looked = lookupIdentity(rawId)
+                if (looked != -2) {
                     usedIdentity = true
-                    denseId = idKeyToDense!![canon]
+                    denseId = looked
                 }
             }
         }
         if (!usedIdentity) {
-            val canon = canonicalizeKey(item, maxDepth)
-            denseId = valKeyToDense[canon]
+            denseId = lookupValue(item)
         }
-        if (denseId != null) {
+        if (denseId >= 0) {
             inRight[denseId] = true
             bOrig[bCount] = j
             bIds[bCount] = denseId
@@ -781,7 +1336,7 @@ private fun applyParsedDiffsToRoot(
                     root = working,
                     steps = steps,
                     value = deepCopyBounded(diff.newValue, MAX_TRAVERSAL_DEPTH),
-                    allowListNullPadding = !(requireMapRootElements && steps.size == 1)
+                    allowListNullPadding = !requireMapRootElements
                 )
             }
         }

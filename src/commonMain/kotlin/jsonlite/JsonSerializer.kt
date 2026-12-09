@@ -6,7 +6,7 @@ package jsonlite
 // -----------------------------------------------------------------------------
 
 /**
- * Serializes this JSON object into a JSON string using an iterative, cycle-safe traversal.
+ * Serializes this JSON object into a JSON string using a hybrid shallow/iterative, cycle-safe traversal.
  *
  * Unknown object types fall back to their [toString] representation as JSON strings.
  * Prefer [Double] or [JsonNumber] over [Float] for identical text across JVM, Native, and JS.
@@ -32,6 +32,9 @@ fun Sequence<JMap>.toJsonString(pretty: Boolean = false, indent: String = "  "):
 
 /**
  * Streams this JSON object directly into [out] without allocating an intermediate JSON [String].
+ *
+ * When targeting a [StringBuilder] for large payloads, pass an initial capacity when constructing
+ * the builder to avoid buffer reallocations.
  */
 fun JMap.writeJsonTo(out: Appendable, pretty: Boolean = false, indent: String = "  ") {
     writeJson(this, out, pretty, indent)
@@ -53,11 +56,15 @@ fun Sequence<JMap>.writeJsonTo(out: Appendable, pretty: Boolean = false, indent:
 }
 
 // -----------------------------------------------------------------------------
-// Iterative Monomorphic StringBuilder Serializer (with Chunked Appendable Flushing)
+// Hybrid Monomorphic StringBuilder Serializer (with Chunked Appendable Flushing)
 // -----------------------------------------------------------------------------
 
 private const val HEX_DIGITS = "0123456789abcdef"
 private const val STREAM_FLUSH_THRESHOLD = 4096
+private const val SHALLOW_SERIALIZE_DEPTH = 64
+private const val MAX_CACHED_INDENT_LEN = 16
+private const val MAX_INITIAL_CAPACITY = 8_388_608L // 8 MB
+private const val MAX_SAMPLE_ELEM_BYTES = 512L
 
 private sealed interface SerializeFrame {
     val container: Any
@@ -82,34 +89,100 @@ private sealed interface SerializeFrame {
     ) : SerializeFrame
 }
 
-/**
- * Estimates an initial [StringBuilder] capacity in O(1) without triggering lazy view sizing
- * on `FilteredObjList` or `FilteredValueMap`.
- */
-private fun estimateInitialCapacity(root: Any?): Int = when (root) {
-    is HashMap<*, *> -> {
-        var est = root.size * 32
-        var inspected = 0
-        for (v in root.values) {
-            if (++inspected > 8) break
-            when (v) {
-                is RandomAccess -> if (v is List<*>) est += v.size * 96
-                is HashMap<*, *> -> est += v.size * 48
-                is String -> est += v.length + 4
-            }
-            if (est >= 524_288) break
-        }
-        est.coerceIn(64, 524_288)
+private fun medianOf3(a: Long, b: Long, c: Long): Long =
+    if (a <= b) {
+        if (b <= c) b else if (a <= c) c else a
+    } else {
+        if (a <= c) a else if (b <= c) c else b
     }
-    is List<*> -> if (root is RandomAccess) (root.size * 48).coerceIn(64, 524_288) else 256
-    is Array<*> -> (root.size * 48).coerceIn(64, 524_288)
-    is String -> (root.length + 16).coerceIn(64, 524_288)
-    else -> 64
+
+/**
+ * Estimates the serialized byte length of a single sample element in O(1), bounded by
+ * [MAX_SAMPLE_ELEM_BYTES] so a single outlier cannot trigger runaway pre-allocation.
+ */
+private fun estimateElementSize(elem: Any?): Long = when (elem) {
+    is HashMap<*, *> -> {
+        var sz = 4L
+        var count = 0
+        for (entry in elem.entries) {
+            if (++count > 24) {
+                sz = (sz * elem.size) / 24L
+                break
+            }
+            val k = entry.key
+            val keyLen = if (k is String) k.length else 8
+            sz += keyLen + 4
+            sz += when (val v = entry.value) {
+                is String -> v.length + 3L
+                is HashMap<*, *> -> v.size * 24L + 4L
+                is List<*> -> if (v is RandomAccess) v.size * 12L + 4L else 24L
+                else -> 10L
+            }
+            if (sz >= MAX_SAMPLE_ELEM_BYTES) break
+        }
+        sz.coerceAtMost(MAX_SAMPLE_ELEM_BYTES)
+    }
+    is String -> (elem.length + 3L).coerceAtMost(MAX_SAMPLE_ELEM_BYTES)
+    is List<*> -> (if (elem is RandomAccess) elem.size * 10L + 4L else 24L).coerceAtMost(MAX_SAMPLE_ELEM_BYTES)
+    else -> 8L
+}
+
+private fun estimateListCapacity(list: List<*>): Long {
+    val n = list.size
+    if (n == 0) return 16L
+    val s0 = estimateElementSize(list[0])
+    if (n == 1) return s0 + 4L
+    val sLast = estimateElementSize(list[n - 1])
+    if (n == 2) return s0 + sLast + 4L
+    val sMid = estimateElementSize(list[n ushr 1])
+    return n.toLong() * medianOf3(s0, sMid, sLast) + 4L
+}
+
+private fun estimateArrayCapacity(arr: Array<*>): Long {
+    val n = arr.size
+    if (n == 0) return 16L
+    val s0 = estimateElementSize(arr[0])
+    if (n == 1) return s0 + 4L
+    val sLast = estimateElementSize(arr[n - 1])
+    if (n == 2) return s0 + sLast + 4L
+    val sMid = estimateElementSize(arr[n ushr 1])
+    return n.toLong() * medianOf3(s0, sMid, sLast) + 4L
+}
+
+/**
+ * Estimates an initial [StringBuilder] capacity in O(1) using 3-point median sampling on arrays
+ * (resistant to skewed first-element outliers) without triggering lazy view sizing.
+ */
+private fun estimateInitialCapacity(root: Any?, pretty: Boolean): Int {
+    var est: Long = when (root) {
+        is HashMap<*, *> -> {
+            var acc = root.size * 24L + 4L
+            var inspected = 0
+            for (v in root.values) {
+                if (++inspected > 8) break
+                when (v) {
+                    is List<*> -> if (v is RandomAccess) acc += estimateListCapacity(v)
+                    is HashMap<*, *> -> acc += estimateElementSize(v)
+                    is String -> acc += v.length + 4L
+                }
+                if (acc >= MAX_INITIAL_CAPACITY) break
+            }
+            acc
+        }
+        is List<*> -> if (root is RandomAccess) estimateListCapacity(root) else 256L
+        is Array<*> -> estimateArrayCapacity(root)
+        is String -> root.length + 16L
+        else -> 64L
+    }
+    if (pretty) est += est ushr 2
+    return est.coerceIn(64L, MAX_INITIAL_CAPACITY).toInt()
 }
 
 internal fun serializeJson(root: Any?, pretty: Boolean = false, indent: String = "  "): String {
-    val sb = StringBuilder(estimateInitialCapacity(root))
-    writeJsonToBuilder(root, sb, pretty, indent, flushTarget = null)
+    val sb = StringBuilder(estimateInitialCapacity(root, pretty))
+    if (!tryAppendScalarFast(root, sb)) {
+        ShallowSerializer(sb, pretty, indent, flushTarget = null).writeContainer(root!!, depth = 0)
+    }
     return sb.toString()
 }
 
@@ -120,10 +193,14 @@ internal fun writeJson(
     indent: String = "  "
 ) {
     if (out is StringBuilder) {
-        writeJsonToBuilder(root, out, pretty, indent, flushTarget = null)
+        if (!tryAppendScalarFast(root, out)) {
+            ShallowSerializer(out, pretty, indent, flushTarget = null).writeContainer(root!!, depth = 0)
+        }
     } else {
         val scratch = StringBuilder(STREAM_FLUSH_THRESHOLD + 256)
-        writeJsonToBuilder(root, scratch, pretty, indent, flushTarget = out)
+        if (!tryAppendScalar(root, scratch, out)) {
+            ShallowSerializer(scratch, pretty, indent, flushTarget = out).writeContainer(root!!, depth = 0)
+        }
         if (scratch.isNotEmpty()) {
             out.append(scratch)
             scratch.clear()
@@ -132,22 +209,316 @@ internal fun writeJson(
 }
 
 /**
- * Core iterative serializer targeting [StringBuilder] monomorphically to avoid megamorphic
- * `Appendable` interface dispatch on JVM while still streaming into arbitrary [Appendable]
- * targets via constant-size chunked flushes when [flushTarget] is non-null.
- *
- * - Runs iteratively on an explicit heap stack with cycle detection and [MAX_TRAVERSAL_DEPTH].
- * - Streams [Sequence], `Set`, non-`List` [Iterable], and non-[RandomAccess] lists directly
- *   via `iterator()` without copying elements into an intermediate list.
- * - Preserves `-0.0` across JVM, Native, and Kotlin/JS.
- * - Escapes unpaired UTF-16 surrogates as `\uXXXX` so raw invalid surrogates never leak.
+ * Non-capturing shallow serializer for depths `< 64`: splits compact scalar handling from
+ * container traversal so hot loops stay small enough for JIT inlining, handing off to
+ * [writeJsonIterative] seamlessly at depth `>= 64`.
  */
-private fun writeJsonToBuilder(
-    root: Any?,
+private class ShallowSerializer(
+    private val sb: StringBuilder,
+    private val pretty: Boolean,
+    private val indent: String,
+    private val flushTarget: Appendable?
+) {
+    private val ancestors = arrayOfNulls<Any>(SHALLOW_SERIALIZE_DEPTH)
+    private var indentCache: Array<String?>? = null
+    private var maxCachedDepth: Int = 0
+
+    private fun appendNewlineIndent(depth: Int) {
+        if (indent.length > MAX_CACHED_INDENT_LEN || depth > SHALLOW_SERIALIZE_DEPTH) {
+            sb.append('\n')
+            repeat(depth) { sb.append(indent) }
+            return
+        }
+        val cache = indentCache ?: arrayOfNulls<String>(SHALLOW_SERIALIZE_DEPTH + 1).also {
+            it[0] = "\n"
+            indentCache = it
+        }
+        var line = cache[depth]
+        if (line == null) {
+            var cur = cache[maxCachedDepth]!!
+            for (d in (maxCachedDepth + 1)..depth) {
+                cur += indent
+                cache[d] = cur
+            }
+            maxCachedDepth = depth
+            line = cur
+        }
+        sb.append(line)
+    }
+
+    private fun flushIfNeeded() {
+        val target = flushTarget
+        if (target != null && sb.length >= STREAM_FLUSH_THRESHOLD) {
+            target.append(sb)
+            sb.clear()
+        }
+    }
+
+    private fun checkCycle(container: Any, depth: Int) {
+        var i = 0
+        while (i < depth) {
+            if (ancestors[i] === container) {
+                throw IllegalArgumentException("Circular reference detected during JSON serialization")
+            }
+            i++
+        }
+    }
+
+    private fun writeString(s: String) {
+        val target = flushTarget
+        if (target == null) appendEscapedString(s, sb) else appendEscapedStringStreaming(s, sb, target)
+    }
+
+    private fun writeValue(value: Any?, depth: Int) {
+        val handled = if (flushTarget == null) {
+            tryAppendScalarFast(value, sb)
+        } else {
+            tryAppendScalar(value, sb, flushTarget)
+        }
+        if (!handled) writeContainer(value!!, depth)
+    }
+
+    fun writeContainer(value: Any, depth: Int) {
+        if (depth >= SHALLOW_SERIALIZE_DEPTH) {
+            writeJsonIterative(value, sb, pretty, indent, flushTarget, ancestors, baseDepth = depth)
+            return
+        }
+        when (value) {
+            is Map<*, *> -> writeMap(value, depth)
+            is List<*> -> writeList(value, depth)
+            is Sequence<*> -> writeIterableLike(value, value.iterator(), depth)
+            is Iterable<*> -> writeIterableLike(value, value.iterator(), depth)
+            is Array<*> -> writeObjectArray(value, depth)
+            is IntArray -> writePrimitiveArray(value.size, depth) { sb.append(value[it]) }
+            is LongArray -> writePrimitiveArray(value.size, depth) { sb.append(value[it]) }
+            is DoubleArray -> writePrimitiveArray(value.size, depth) {
+                val d = value[it]
+                require(d.isFinite()) { "Cannot serialize non-finite Double: $d" }
+                if (d == 0.0 && 1.0 / d < 0.0) sb.append("-0.0") else sb.append(d)
+            }
+            is FloatArray -> writePrimitiveArray(value.size, depth) {
+                val f = value[it]
+                require(f.isFinite()) { "Cannot serialize non-finite Float: $f" }
+                if (f == 0.0f && 1.0f / f < 0.0f) sb.append("-0.0") else sb.append(f)
+            }
+            is BooleanArray -> writePrimitiveArray(value.size, depth) { sb.append(value[it]) }
+            is ByteArray -> writePrimitiveArray(value.size, depth) { sb.append(value[it].toInt()) }
+            is ShortArray -> writePrimitiveArray(value.size, depth) { sb.append(value[it].toInt()) }
+            is CharArray -> writePrimitiveArray(value.size, depth) { writeString(value[it].toString()) }
+            else -> writeString(value.toString())
+        }
+    }
+
+    private fun writeMap(map: Map<*, *>, depth: Int) {
+        checkCycle(map, depth)
+        ancestors[depth] = map
+        var count = 0
+        val childDepth = depth + 1
+        val out = sb
+        val isPretty = pretty
+        val hasFlush = flushTarget != null
+
+        for (entry in map.entries) {
+            val rawKey = entry.key ?: continue
+            if (count == 0) out.append('{') else out.append(',')
+            count++
+            if (isPretty) appendNewlineIndent(childDepth)
+            val keyStr = if (rawKey is String) rawKey else rawKey.toString()
+            if (!hasFlush) appendEscapedString(keyStr, out) else appendEscapedStringStreaming(keyStr, out, flushTarget!!)
+            out.append(if (isPretty) ": " else ":")
+            val v = entry.value
+            if (!hasFlush) {
+                if (!tryAppendScalarFast(v, out)) writeContainer(v!!, childDepth)
+            } else {
+                if (!tryAppendScalar(v, out, flushTarget!!)) writeContainer(v!!, childDepth)
+                flushIfNeeded()
+            }
+        }
+        ancestors[depth] = null
+        if (count == 0) {
+            out.append("{}")
+        } else {
+            if (isPretty) appendNewlineIndent(depth)
+            out.append('}')
+        }
+    }
+
+    private fun writeList(list: List<*>, depth: Int) {
+        checkCycle(list, depth)
+        if (list is ArrayList<*>) {
+            val size = list.size
+            if (size == 0) {
+                sb.append("[]")
+                return
+            }
+            ancestors[depth] = list
+            sb.append('[')
+            val childDepth = depth + 1
+            var i = 0
+            while (i < size) {
+                if (i > 0) sb.append(',')
+                if (pretty) appendNewlineIndent(childDepth)
+                writeValue(list[i], childDepth)
+                if (flushTarget != null) flushIfNeeded()
+                i++
+            }
+            ancestors[depth] = null
+            if (pretty) appendNewlineIndent(depth)
+            sb.append(']')
+        } else if (list is RandomAccess) {
+            val size = list.size
+            if (size == 0) {
+                sb.append("[]")
+                return
+            }
+            ancestors[depth] = list
+            sb.append('[')
+            val childDepth = depth + 1
+            var i = 0
+            while (i < size) {
+                if (i > 0) sb.append(',')
+                if (pretty) appendNewlineIndent(childDepth)
+                writeValue(list[i], childDepth)
+                if (flushTarget != null) flushIfNeeded()
+                i++
+            }
+            ancestors[depth] = null
+            if (pretty) appendNewlineIndent(depth)
+            sb.append(']')
+        } else {
+            writeIterableLike(list, list.iterator(), depth)
+        }
+    }
+
+    private fun writeIterableLike(container: Any, iter: Iterator<*>, depth: Int) {
+        checkCycle(container, depth)
+        if (!iter.hasNext()) {
+            sb.append("[]")
+            return
+        }
+        ancestors[depth] = container
+        sb.append('[')
+        val childDepth = depth + 1
+        var count = 0
+        while (iter.hasNext()) {
+            if (count > 0) sb.append(',')
+            count++
+            if (pretty) appendNewlineIndent(childDepth)
+            writeValue(iter.next(), childDepth)
+            if (flushTarget != null) flushIfNeeded()
+        }
+        ancestors[depth] = null
+        if (pretty) appendNewlineIndent(depth)
+        sb.append(']')
+    }
+
+    private fun writeObjectArray(arr: Array<*>, depth: Int) {
+        checkCycle(arr, depth)
+        val size = arr.size
+        if (size == 0) {
+            sb.append("[]")
+            return
+        }
+        ancestors[depth] = arr
+        sb.append('[')
+        val childDepth = depth + 1
+        var i = 0
+        while (i < size) {
+            if (i > 0) sb.append(',')
+            if (pretty) appendNewlineIndent(childDepth)
+            writeValue(arr[i], childDepth)
+            if (flushTarget != null) flushIfNeeded()
+            i++
+        }
+        ancestors[depth] = null
+        if (pretty) appendNewlineIndent(depth)
+        sb.append(']')
+    }
+
+    private inline fun writePrimitiveArray(size: Int, depth: Int, writeElem: (Int) -> Unit) {
+        if (size == 0) {
+            sb.append("[]")
+            return
+        }
+        sb.append('[')
+        val childDepth = depth + 1
+        var i = 0
+        while (i < size) {
+            if (i > 0) sb.append(',')
+            if (pretty) appendNewlineIndent(childDepth)
+            writeElem(i)
+            if (flushTarget != null) flushIfNeeded()
+            i++
+        }
+        if (pretty) appendNewlineIndent(depth)
+        sb.append(']')
+    }
+}
+
+/**
+ * Non-streaming scalar writer targeting [StringBuilder] directly with zero streaming branches.
+ */
+private fun tryAppendScalarFast(value: Any?, sb: StringBuilder): Boolean {
+    when (value) {
+        null -> sb.append("null")
+        is String -> appendEscapedString(value, sb)
+        is Boolean -> sb.append(value)
+        is Long -> sb.append(value)
+        is JsonNumber -> sb.append(value.raw)
+        // NOTE: On Kotlin/JS, Int/Float/Double all erase to JS `number`, so Double/Float
+        // MUST precede Int (otherwise NaN/Infinity/-0.0 hit `is Int` on JS).
+        is Double -> {
+            require(value.isFinite()) { "Cannot serialize non-finite Double: $value" }
+            if (value == 0.0 && 1.0 / value < 0.0) sb.append("-0.0") else sb.append(value)
+        }
+        is Float -> {
+            require(value.isFinite()) { "Cannot serialize non-finite Float: $value" }
+            if (value == 0.0f && 1.0f / value < 0.0f) sb.append("-0.0") else sb.append(value)
+        }
+        is Int -> sb.append(value)
+        is Short -> sb.append(value.toInt())
+        is Byte -> sb.append(value.toInt())
+        is Number -> {
+            val raw = value.toString()
+            if (isValidJsonNumber(raw)) {
+                sb.append(raw)
+            } else {
+                val d = value.toDouble()
+                require(d.isFinite()) { "Cannot serialize non-finite Number: $value" }
+                if (d == 0.0 && 1.0 / d < 0.0) sb.append("-0.0") else sb.append(d)
+            }
+        }
+        is Map<*, *>, is Iterable<*>, is Sequence<*>, is Array<*>,
+        is ByteArray, is ShortArray, is IntArray, is LongArray,
+        is FloatArray, is DoubleArray, is BooleanArray, is CharArray -> return false
+        else -> appendEscapedString(value.toString(), sb)
+    }
+    return true
+}
+
+/**
+ * Streaming scalar writer for arbitrary [Appendable] sinks.
+ */
+private fun tryAppendScalar(value: Any?, sb: StringBuilder, flushTarget: Appendable): Boolean {
+    if (value is String) {
+        appendEscapedStringStreaming(value, sb, flushTarget)
+        return true
+    }
+    return tryAppendScalarFast(value, sb)
+}
+
+/**
+ * Explicit heap-stack serializer invoked when container nesting reaches [SHALLOW_SERIALIZE_DEPTH],
+ * preserving exact cycle detection and [MAX_TRAVERSAL_DEPTH] enforcement across the handoff boundary.
+ */
+private fun writeJsonIterative(
+    root: Any,
     sb: StringBuilder,
     pretty: Boolean,
     indent: String,
-    flushTarget: Appendable?
+    flushTarget: Appendable?,
+    ancestors: Array<Any?>,
+    baseDepth: Int
 ) {
     val stack = ArrayList<SerializeFrame>()
 
@@ -158,13 +529,24 @@ private fun writeJsonToBuilder(
         }
     }
 
+    fun writeKey(s: String) {
+        if (flushTarget == null) appendEscapedString(s, sb) else appendEscapedStringStreaming(s, sb, flushTarget)
+    }
+
     fun checkEnterContainer(container: Any) {
-        if (stack.size >= MAX_TRAVERSAL_DEPTH) {
+        if (baseDepth + stack.size >= MAX_TRAVERSAL_DEPTH) {
             throw IllegalArgumentException(
                 "Maximum JSON serialization nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
             )
         }
         var i = 0
+        while (i < baseDepth) {
+            if (ancestors[i] === container) {
+                throw IllegalArgumentException("Circular reference detected during JSON serialization")
+            }
+            i++
+        }
+        i = 0
         val depth = stack.size
         while (i < depth) {
             if (stack[i].container === container) {
@@ -175,36 +557,9 @@ private fun writeJsonToBuilder(
     }
 
     fun writeScalarOrPush(value: Any?): Boolean {
+        val handled = if (flushTarget == null) tryAppendScalarFast(value, sb) else tryAppendScalar(value, sb, flushTarget)
+        if (handled) return false
         when (value) {
-            null -> sb.append("null")
-            is String -> appendEscapedString(value, sb, flushTarget)
-            is Boolean -> sb.append(value)
-            is Long -> sb.append(value)
-            is JsonNumber -> sb.append(value.raw)
-            // NOTE: On Kotlin/JS, Int/Float/Double all erase to JS `number`, so Double/Float
-            // MUST precede Int (otherwise NaN/Infinity/-0.0 hit `is Int` on JS).
-            // On JVM/Native/Wasm, Int hits `sb.append(Int)` monomorphically with zero String allocation.
-            is Double -> {
-                require(value.isFinite()) { "Cannot serialize non-finite Double: $value" }
-                sb.append(formatFiniteNumber(value))
-            }
-            is Float -> {
-                require(value.isFinite()) { "Cannot serialize non-finite Float: $value" }
-                sb.append(formatFiniteNumber(value))
-            }
-            is Int -> sb.append(value)
-            is Short -> sb.append(value.toInt())
-            is Byte -> sb.append(value.toInt())
-            is Number -> {
-                val raw = value.toString()
-                if (isValidJsonNumber(raw)) {
-                    sb.append(raw)
-                } else {
-                    val d = value.toDouble()
-                    require(d.isFinite()) { "Cannot serialize non-finite Number: $value" }
-                    sb.append(formatFiniteNumber(d))
-                }
-            }
             is Map<*, *> -> {
                 checkEnterContainer(value)
                 val iter = value.entries.iterator()
@@ -276,16 +631,35 @@ private fun writeJsonToBuilder(
                 stack += SerializeFrame.ArrayFrame(value, value.asList())
                 return true
             }
-            // Kotlin primitive arrays do not extend Array<*>
-            is ByteArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is ShortArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is IntArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is LongArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is FloatArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is DoubleArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is BooleanArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            is CharArray -> return pushPrimitiveArray(value, value.asList(), sb, stack, ::checkEnterContainer)
-            else -> appendEscapedString(value.toString(), sb, flushTarget)
+            is IntArray -> writeIterativePrimitiveArray(value.size, baseDepth + stack.size, sb, pretty, indent, flushTarget) {
+                sb.append(value[it])
+            }
+            is LongArray -> writeIterativePrimitiveArray(value.size, baseDepth + stack.size, sb, pretty, indent, flushTarget) {
+                sb.append(value[it])
+            }
+            is DoubleArray -> writeIterativePrimitiveArray(value.size, baseDepth + stack.size, sb, pretty, indent, flushTarget) {
+                val d = value[it]
+                require(d.isFinite()) { "Cannot serialize non-finite Double: $d" }
+                if (d == 0.0 && 1.0 / d < 0.0) sb.append("-0.0") else sb.append(d)
+            }
+            is FloatArray -> writeIterativePrimitiveArray(value.size, baseDepth + stack.size, sb, pretty, indent, flushTarget) {
+                val f = value[it]
+                require(f.isFinite()) { "Cannot serialize non-finite Float: $f" }
+                if (f == 0.0f && 1.0f / f < 0.0f) sb.append("-0.0") else sb.append(f)
+            }
+            is BooleanArray -> writeIterativePrimitiveArray(value.size, baseDepth + stack.size, sb, pretty, indent, flushTarget) {
+                sb.append(value[it])
+            }
+            is ByteArray -> writeIterativePrimitiveArray(value.size, baseDepth + stack.size, sb, pretty, indent, flushTarget) {
+                sb.append(value[it].toInt())
+            }
+            is ShortArray -> writeIterativePrimitiveArray(value.size, baseDepth + stack.size, sb, pretty, indent, flushTarget) {
+                sb.append(value[it].toInt())
+            }
+            is CharArray -> writeIterativePrimitiveArray(value.size, baseDepth + stack.size, sb, pretty, indent, flushTarget) {
+                writeKey(value[it].toString())
+            }
+            else -> writeKey(value.toString())
         }
         return false
     }
@@ -293,7 +667,7 @@ private fun writeJsonToBuilder(
     writeScalarOrPush(root)
 
     while (stack.isNotEmpty()) {
-        val depth = stack.size
+        val totalDepth = baseDepth + stack.size
         when (val frame = stack.last()) {
             is SerializeFrame.ObjectFrame -> {
                 val iter = frame.iterator
@@ -317,10 +691,10 @@ private fun writeJsonToBuilder(
                     frame.count++
                     if (pretty) {
                         sb.append('\n')
-                        repeat(depth) { sb.append(indent) }
+                        repeat(totalDepth) { sb.append(indent) }
                     }
                     val rawKey = nextEntry.key
-                    appendEscapedString(if (rawKey is String) rawKey else rawKey.toString(), sb, flushTarget)
+                    writeKey(if (rawKey is String) rawKey else rawKey.toString())
                     sb.append(if (pretty) ": " else ":")
                     if (writeScalarOrPush(nextEntry.value)) {
                         pushed = true
@@ -332,7 +706,7 @@ private fun writeJsonToBuilder(
                     stack.removeAt(stack.lastIndex)
                     if (pretty) {
                         sb.append('\n')
-                        repeat(depth - 1) { sb.append(indent) }
+                        repeat(totalDepth - 1) { sb.append(indent) }
                     }
                     sb.append('}')
                     if (flushTarget != null) flushIfNeeded()
@@ -347,7 +721,7 @@ private fun writeJsonToBuilder(
                     if (idx > 0) sb.append(',')
                     if (pretty) {
                         sb.append('\n')
-                        repeat(depth) { sb.append(indent) }
+                        repeat(totalDepth) { sb.append(indent) }
                     }
                     if (writeScalarOrPush(items[idx])) {
                         pushed = true
@@ -359,7 +733,7 @@ private fun writeJsonToBuilder(
                     stack.removeAt(stack.lastIndex)
                     if (pretty) {
                         sb.append('\n')
-                        repeat(depth - 1) { sb.append(indent) }
+                        repeat(totalDepth - 1) { sb.append(indent) }
                     }
                     sb.append(']')
                     if (flushTarget != null) flushIfNeeded()
@@ -374,7 +748,7 @@ private fun writeJsonToBuilder(
                     frame.count++
                     if (pretty) {
                         sb.append('\n')
-                        repeat(depth) { sb.append(indent) }
+                        repeat(totalDepth) { sb.append(indent) }
                     }
                     if (writeScalarOrPush(item)) {
                         pushed = true
@@ -386,7 +760,7 @@ private fun writeJsonToBuilder(
                     stack.removeAt(stack.lastIndex)
                     if (pretty) {
                         sb.append('\n')
-                        repeat(depth - 1) { sb.append(indent) }
+                        repeat(totalDepth - 1) { sb.append(indent) }
                     }
                     sb.append(']')
                     if (flushTarget != null) flushIfNeeded()
@@ -396,24 +770,49 @@ private fun writeJsonToBuilder(
     }
 }
 
-private fun pushPrimitiveArray(
-    rawArray: Any,
-    asList: List<*>,
+private inline fun writeIterativePrimitiveArray(
+    size: Int,
+    depth: Int,
     sb: StringBuilder,
-    stack: MutableList<SerializeFrame>,
-    checkEnter: (Any) -> Unit
-): Boolean {
-    if (asList.isEmpty()) {
-        sb.append("[]")
-        return false
+    pretty: Boolean,
+    indent: String,
+    flushTarget: Appendable?,
+    writeElem: (Int) -> Unit
+) {
+    if (depth >= MAX_TRAVERSAL_DEPTH) {
+        throw IllegalArgumentException(
+            "Maximum JSON serialization nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
+        )
     }
-    checkEnter(rawArray)
+    if (size == 0) {
+        sb.append("[]")
+        return
+    }
     sb.append('[')
-    stack += SerializeFrame.ArrayFrame(rawArray, asList)
-    return true
+    val childDepth = depth + 1
+    var i = 0
+    while (i < size) {
+        if (i > 0) sb.append(',')
+        if (pretty) {
+            sb.append('\n')
+            repeat(childDepth) { sb.append(indent) }
+        }
+        writeElem(i)
+        if (flushTarget != null && sb.length >= STREAM_FLUSH_THRESHOLD) {
+            flushTarget.append(sb)
+            sb.clear()
+        }
+        i++
+    }
+    if (pretty) {
+        sb.append('\n')
+        repeat(depth) { sb.append(indent) }
+    }
+    sb.append(']')
 }
 
-private fun appendEscapedString(s: String, sb: StringBuilder, flushTarget: Appendable?) {
+/** Fast non-streaming JSON string escaper (zero streaming branches in the per-character loop). */
+private fun appendEscapedString(s: String, sb: StringBuilder) {
     sb.append('"')
     var i = 0
     val len = s.length
@@ -423,7 +822,28 @@ private fun appendEscapedString(s: String, sb: StringBuilder, flushTarget: Appen
         val code = ch.code
         if (code >= 0x20 && code != 34 && code != 92 && (code and 0xF800) != 0xD800) {
             i++
-            if (flushTarget != null && (i - runStart) >= STREAM_FLUSH_THRESHOLD) {
+            continue
+        }
+        if (i > runStart) sb.append(s, runStart, i)
+        i = appendEscapedChar(s, i, len, ch, code, sb)
+        runStart = i
+    }
+    if (len > runStart) sb.append(s, runStart, len)
+    sb.append('"')
+}
+
+/** Streaming JSON string escaper that flushes large strings in [STREAM_FLUSH_THRESHOLD] chunks. */
+private fun appendEscapedStringStreaming(s: String, sb: StringBuilder, flushTarget: Appendable) {
+    sb.append('"')
+    var i = 0
+    val len = s.length
+    var runStart = 0
+    while (i < len) {
+        val ch = s[i]
+        val code = ch.code
+        if (code >= 0x20 && code != 34 && code != 92 && (code and 0xF800) != 0xD800) {
+            i++
+            if ((i - runStart) >= STREAM_FLUSH_THRESHOLD) {
                 sb.append(s, runStart, i)
                 flushTarget.append(sb)
                 sb.clear()
@@ -432,43 +852,50 @@ private fun appendEscapedString(s: String, sb: StringBuilder, flushTarget: Appen
             continue
         }
         if (i > runStart) sb.append(s, runStart, i)
-        when {
-            ch == '"' -> { sb.append("\\\""); i++ }
-            ch == '\\' -> { sb.append("\\\\"); i++ }
-            ch == '\b' -> { sb.append("\\b"); i++ }
-            ch == '\u000C' -> { sb.append("\\f"); i++ }
-            ch == '\n' -> { sb.append("\\n"); i++ }
-            ch == '\r' -> { sb.append("\\r"); i++ }
-            ch == '\t' -> { sb.append("\\t"); i++ }
-            code < 0x20 -> {
-                appendUnicodeEscape4(sb, code)
-                i++
-            }
-            code in 0xD800..0xDBFF -> {
-                // Emit valid UTF-16 surrogate pairs together; escape lone high surrogates
-                if (i + 1 < len && s[i + 1].code in 0xDC00..0xDFFF) {
-                    sb.append(ch)
-                    sb.append(s[i + 1])
-                    i += 2
-                } else {
-                    appendUnicodeEscape4(sb, code)
-                    i++
-                }
-            }
-            else -> {
-                // Escape lone low surrogates
-                appendUnicodeEscape4(sb, code)
-                i++
-            }
-        }
+        i = appendEscapedChar(s, i, len, ch, code, sb)
         runStart = i
-        if (flushTarget != null && sb.length >= STREAM_FLUSH_THRESHOLD) {
+        if (sb.length >= STREAM_FLUSH_THRESHOLD) {
             flushTarget.append(sb)
             sb.clear()
         }
     }
     if (len > runStart) sb.append(s, runStart, len)
     sb.append('"')
+}
+
+private fun appendEscapedChar(
+    s: String,
+    i: Int,
+    len: Int,
+    ch: Char,
+    code: Int,
+    sb: StringBuilder
+): Int = when {
+    ch == '"' -> { sb.append("\\\""); i + 1 }
+    ch == '\\' -> { sb.append("\\\\"); i + 1 }
+    ch == '\b' -> { sb.append("\\b"); i + 1 }
+    ch == '\u000C' -> { sb.append("\\f"); i + 1 }
+    ch == '\n' -> { sb.append("\\n"); i + 1 }
+    ch == '\r' -> { sb.append("\\r"); i + 1 }
+    ch == '\t' -> { sb.append("\\t"); i + 1 }
+    code < 0x20 -> {
+        appendUnicodeEscape4(sb, code)
+        i + 1
+    }
+    code in 0xD800..0xDBFF -> {
+        if (i + 1 < len && s[i + 1].code in 0xDC00..0xDFFF) {
+            sb.append(ch)
+            sb.append(s[i + 1])
+            i + 2
+        } else {
+            appendUnicodeEscape4(sb, code)
+            i + 1
+        }
+    }
+    else -> {
+        appendUnicodeEscape4(sb, code)
+        i + 1
+    }
 }
 
 private fun appendUnicodeEscape4(sb: StringBuilder, code: Int) {

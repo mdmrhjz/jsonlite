@@ -1,4 +1,4 @@
-[README](../README.md) · [Path Syntax](PATH_SYNTAX.md) · [Numbers & Equality](NUMBERS_AND_EQUALITY.md) · [Mutation & Diff](MUTATION_AND_DIFF.md) · [Joins & Streams](JOINS_AND_STREAMS.md) · **API Reference** · [Examples](EXAMPLES.md) · [Comparison](COMPARISON.md)
+[README](../README.md) · [Quick Start](QUICK_START.md) · [Path Syntax](PATH_SYNTAX.md) · [Numbers & Equality](NUMBERS_AND_EQUALITY.md) · [Mutation & Diff](MUTATION_AND_DIFF.md) · [Joins & Streams](JOINS_AND_STREAMS.md) · **API Reference** · [Examples](EXAMPLES.md) · [Comparison](COMPARISON.md)
 
 # API Reference, Scoping & Architecture
 
@@ -93,4 +93,4 @@ val options = JsonParseOptions(
 
 ---
 
-[README](../README.md) · [Path Syntax](PATH_SYNTAX.md) · [Numbers & Equality](NUMBERS_AND_EQUALITY.md) · [Mutation & Diff](MUTATION_AND_DIFF.md) · [Joins & Streams](JOINS_AND_STREAMS.md) · **API Reference** · [Examples](EXAMPLES.md) · [Comparison](COMPARISON.md)
+[README](../README.md) · [Quick Start](QUICK_START.md) · [Path Syntax](PATH_SYNTAX.md) · [Numbers & Equality](NUMBERS_AND_EQUALITY.md) · [Mutation & Diff](MUTATION_AND_DIFF.md) · [Joins & Streams](JOINS_AND_STREAMS.md) · **API Reference** · [Examples](EXAMPLES.md) · [Comparison](COMPARISON.md)

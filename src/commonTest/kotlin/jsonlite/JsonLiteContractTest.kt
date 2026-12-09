@@ -2379,6 +2379,9 @@ class JsonLiteContractTest {
         assertFailsWith<IndexOutOfBoundsException> {
             typedTarget.applyDiff(listOf(JsonDiff("[5]", DiffKind.ADDED, null, shape { "meta.id" to "gap" })))
         }
+        assertFailsWith<IndexOutOfBoundsException> {
+            typedTarget.applyDiff(listOf(JsonDiff("[5].port", DiffKind.ADDED, null, 8080)))
+        }
         assertFailsWith<IllegalArgumentException> {
             typedTarget.applyDiff(listOf(JsonDiff("key", DiffKind.ADDED, null, 1)))
         }
@@ -2715,5 +2718,350 @@ class JsonLiteContractTest {
         assertEquals(Json.key(doc), Json.key(doc.deepCopy()))
         assertEquals(listOf<Any?>(1, 2), doc.findAll("id"))
         assertTrue(doc.walk().any { it.path == "items[2].id" && it.value == 2 })
+    }
+
+    // =========================================================================
+    // 17. Hybrid Depth-64 Boundary & Primitive LongIntHashMap Parity
+    // =========================================================================
+
+    @Test
+    fun hybridDepth64HandoffBoundariesForParseSerializeCopyAndDiff() {
+        fun nestedJson(depth: Int, leaf: Int) = "{\"a\":".repeat(depth) + leaf + "}".repeat(depth)
+        fun nestedArrJson(depth: Int) = "[".repeat(depth) + "1" + "]".repeat(depth)
+
+        // Exercise exact boundary depths 63 (shallow), 64 (handoff), 65 (iterative), and 128
+        for (d in listOf(63, 64, 65, 128)) {
+            val raw1 = nestedJson(d, 1)
+            val raw2 = nestedJson(d, 2)
+
+            val p1 = Json.parseObject(raw1)
+            val p2 = Json.parseObject(raw2)
+            assertEquals(raw1, p1.toJsonString(), "compact serialize at depth $d")
+
+            // Pretty-print across the depth-64 handoff must match exact indentation and re-parse losslessly
+            val pretty1 = p1.toJsonString(pretty = true, indent = "  ")
+            assertEquals(p1, Json.parseObject(pretty1), "pretty round-trip at depth $d")
+            val leafLine = pretty1.lines().first { it.trim().startsWith("\"a\": 1") }
+            assertEquals(d * 2, leafLine.indexOf('"'), "exact indentation at depth $d")
+
+            // Exact maxDepth boundary at 63/64/65
+            assertEquals(raw1, Json.parseObject(raw1, maxDepth = d).toJsonString())
+            assertFailsWith<JsonParseException>("maxDepth=${d - 1} must reject depth $d") {
+                Json.parseObject(raw1, maxDepth = d - 1)
+            }
+            assertEquals(nestedArrJson(d), Json.stringify(Json.parseArray(nestedArrJson(d), maxDepth = d)))
+            assertFailsWith<JsonParseException> {
+                Json.parseArray(nestedArrJson(d), maxDepth = d - 1)
+            }
+
+            // DeepCopy across depth 63/64/65
+            val copy = p1.deepCopy()
+            assertEquals(p1, copy, "deepCopy at depth $d")
+            assertTrue(copy !== p1)
+
+            // Diff + applyDiff across depth 63/64/65 (both INDEX and LCS)
+            val expectedPath = (1..d).joinToString(".") { "a" }
+            val dIdx = p1.diff(p2, ListDiffMode.INDEX)
+            val dLcs = p1.diff(p2, ListDiffMode.LCS)
+            assertEquals(listOf(JsonDiff(expectedPath, DiffKind.CHANGED, 1, 2)), dIdx, "INDEX diff at depth $d")
+            assertEquals(listOf(JsonDiff(expectedPath, DiffKind.CHANGED, 1, 2)), dLcs, "LCS diff at depth $d")
+            assertEquals(p2, p1.deepCopy().applyDiff(dLcs), "applyDiff at depth $d")
+        }
+
+        // Cross-boundary cycle detection: ancestor at depth 2 referenced at depth 70 (inside iterative phase)
+        val root = linkedMapOf<String, Any?>()
+        val level2 = linkedMapOf<String, Any?>()
+        root["r"] = linkedMapOf<String, Any?>("l2" to level2)
+        var cur = level2
+        repeat(68) {
+            val next = linkedMapOf<String, Any?>()
+            cur["n"] = next
+            cur = next
+        }
+        cur["cycleBackToShallow"] = level2
+
+        assertFailsWith<IllegalArgumentException> { root.toJsonString() }
+        assertFailsWith<IllegalArgumentException> { root.deepCopy() }
+
+        // Mirror the exact key path down to depth 70 so diff and Json.equals traverse across the depth-64 handoff
+        val otherRoot = linkedMapOf<String, Any?>()
+        val otherLevel2 = linkedMapOf<String, Any?>()
+        otherRoot["r"] = linkedMapOf<String, Any?>("l2" to otherLevel2)
+        var otherCur = otherLevel2
+        repeat(68) {
+            val next = linkedMapOf<String, Any?>()
+            otherCur["n"] = next
+            otherCur = next
+        }
+        otherCur["cycleBackToShallow"] = linkedMapOf<String, Any?>("n" to 1)
+
+        assertFailsWith<IllegalArgumentException> { root.diff(otherRoot) }
+        assertFailsWith<IllegalArgumentException> { root.diff(otherRoot, ListDiffMode.LCS) }
+        assertFailsWith<IllegalArgumentException> { Json.equals(root, otherRoot) }
+    }
+
+    @Test
+    fun lcsLongIntHashMapHandlesEdgeLongsAndMixedNumericIdentityTypes() {
+        // Test 0L, -0.0, Long.MIN_VALUE, Long.MAX_VALUE, Int/Long/Double/JsonNumber equivalence,
+        // and strict separation from String "1" and null/Json.key(null)
+        val left: List<JMap> = listOf(
+            linkedMapOf("id" to 0, "v" to "zero-old"),
+            linkedMapOf("id" to Long.MIN_VALUE, "v" to "min-old"),
+            linkedMapOf("id" to Long.MAX_VALUE, "v" to "max-old"),
+            linkedMapOf("id" to 1, "v" to "one-int"),
+            linkedMapOf("id" to "1", "v" to "one-str"),
+            linkedMapOf("id" to 1.5, "v" to "frac-old"),
+            linkedMapOf("id" to Double.NaN, "v" to "nan-old")
+        )
+        val right: List<JMap> = listOf(
+            linkedMapOf("id" to JsonNumber("-0"), "v" to "zero-new"),
+            linkedMapOf("id" to JsonNumber("-9223372036854775808"), "v" to "min-new"),
+            linkedMapOf("id" to Long.MAX_VALUE, "v" to "max-new"),
+            linkedMapOf("id" to 1.0, "v" to "one-int-new"),
+            linkedMapOf("id" to "1", "v" to "one-str-new"),
+            linkedMapOf("id" to JsonNumber("1.50"), "v" to "frac-new"),
+            linkedMapOf("id" to Float.NaN, "v" to "nan-new")
+        )
+
+        val diffs = left.diff(right, ListDiffMode.LCS) { it["id"] }
+        // Every single element should match by identity -> 0 REMOVED, 0 INSERTED, only 7 field CHANGED ops on `.v`!
+        assertEquals(0, diffs.count { it.kind == DiffKind.REMOVED || it.kind == DiffKind.INSERTED }, "diffs=$diffs")
+        assertEquals(7, diffs.size, "diffs=$diffs")
+        assertTrue(diffs.all { it.kind == DiffKind.CHANGED && it.path.endsWith(".v") }, "diffs=$diffs")
+        assertTrue(Json.equals(right, left.deepCopy().applyDiff(diffs)))
+
+        // Ensure direct Double/Float/Int/Long arrays serialize & diff cleanly including -0.0 and NaN
+        val primArrs = linkedMapOf<String, Any?>(
+            "ints" to intArrayOf(1, 2, 3),
+            "longs" to longArrayOf(Long.MIN_VALUE, 0L, Long.MAX_VALUE),
+            "dbls" to doubleArrayOf(-0.0, 0.5, 1.25),
+            "flts" to floatArrayOf(-0.0f, 1.5f),
+            "bools" to booleanArrayOf(true, false),
+            "bytes" to byteArrayOf(-1, 2),
+            "shorts" to shortArrayOf(-3, 4),
+            "chars" to charArrayOf('A', '"', '\n')
+        )
+        val serialized = primArrs.toJsonString()
+        assertEquals(
+            """{"ints":[1,2,3],"longs":[-9223372036854775808,0,9223372036854775807],"dbls":[-0.0,0.5,1.25],"flts":[-0.0,1.5],"bools":[true,false],"bytes":[-1,2],"shorts":[-3,4],"chars":["A","\"","\n"]}""",
+            serialized
+        )
+        assertFailsWith<IllegalArgumentException> { Json.stringify(doubleArrayOf(Double.NaN)) }
+        assertFailsWith<IllegalArgumentException> { Json.stringify(floatArrayOf(Float.POSITIVE_INFINITY)) }
+    }
+
+    @Test
+    fun regressionsPow10SkewedCapacityShallowEqualsAndEqualNestedLists() {
+        // 1. POW10_DOUBLE extended to 10^-22..10^22 bit-exactness
+        val expSamples = listOf(
+            "1e16" to 1e16,
+            "1.5e22" to 1.5e22,
+            "123456789012345e-22" to 1.23456789012345e-8,
+            "9e-22" to 9e-22,
+            "-4.25e20" to -4.25e20,
+            "1e23" to 1e23,
+            "1e-23" to 1e-23
+        )
+        for ((raw, expected) in expSamples) {
+            assertEquals(expected, Json.parseAny(raw), "STANDARD double mismatch for '$raw'")
+            assertEquals(JsonNumber(raw), Json.parseAny(raw, exact), "EXACT mismatch for '$raw'")
+        }
+
+        // 2. Hybrid shallow Json.equals across depth 63/64/65 and non-String map keys
+        for (d in listOf(1, 2, 3, 63, 64, 65, 100)) {
+            assertTrue(Json.equals(deepMap(d, 1), deepMap(d, JsonNumber("1.00"))), "equal at depth $d")
+            assertFalse(Json.equals(deepMap(d, 1), deepMap(d, 2)), "not equal at depth $d")
+            assertTrue(Json.equals(deepList(d, 1), deepList(d, 1L)), "equal list at depth $d")
+            assertFalse(Json.equals(deepList(d, 1), deepList(d, "1")), "not equal list at depth $d")
+        }
+        assertTrue(Json.equals(mapOf<Any?, Any?>(1 to "a", "k" to 2), mapOf<Any?, Any?>(1L to "a", "k" to 2.0)))
+        assertFalse(Json.equals(mapOf<Any?, Any?>(1 to "a", 1L to "a"), mapOf<Any?, Any?>(1L to "a", "x" to "b")))
+
+        // 3. Skewed array (huge first element, tiny remaining elements) serializes accurately
+        val hugeFirst = linkedMapOf<String, Any?>("blob" to "x".repeat(20_000))
+        val skewed = ArrayList<JMap>(501).apply {
+            add(hugeFirst)
+            repeat(500) { i -> add(linkedMapOf<String, Any?>("id" to i)) }
+        }
+        val skewedJson = skewed.toJsonString()
+        val reparsedSkewed = Json.parseArray(skewedJson)
+        assertEquals(501, reparsedSkewed.size)
+        assertEquals(20_000, withJson { reparsedSkewed.str("[0].blob")?.length })
+        assertEquals(499, withJson { reparsedSkewed.int("[500].id") })
+
+        // 4. LCS diff equal-list fast path preserves exact diffs on equal vs modified nested lists
+        val before = shape {
+            "items" to listOf(
+                shape { "id" to 1; "tags" to listOf("a", "b"); "codes" to listOf(10, 20) },
+                shape { "id" to 2; "tags" to listOf("c", "d"); "codes" to listOf(30) }
+            )
+        }
+        val after = shape {
+            "items" to listOf(
+                shape { "id" to 1; "tags" to listOf("a", "b"); "codes" to listOf(10L, JsonNumber("20.0")) },
+                shape { "id" to 2; "tags" to listOf("c", "x", "d"); "codes" to listOf(30) }
+            )
+        }
+        val diffs = before.diff(after, ListDiffMode.LCS) { it["id"] }
+        assertEquals(listOf(JsonDiff("items[1].tags[1]", DiffKind.INSERTED, null, "x")), diffs)
+        assertTrue(Json.equals(after, before.deepCopy().applyDiff(diffs)))
+    }
+
+    @Test
+    fun canonicalDoubleAndJsonNumberHashParityAcrossKeysJoinsAndLcsDiff() {
+        // 1. Exact decimal Doubles match equivalent JsonNumbers in Json.equals and Json.key (hashCode + equals)
+        val equivPairs = listOf(
+            19.95 to JsonNumber("19.950"),
+            -19.95 to JsonNumber("-19.9500"),
+            1.5f to JsonNumber("1.50"),
+            1.5f to 1.5,
+            1e20 to JsonNumber("100000000000000000000"),
+            1e20 to JsonNumber("1.0e+20"),
+            1e-7 to JsonNumber("0.00000010"),
+            Double.MAX_VALUE to JsonNumber(Double.MAX_VALUE.toString()),
+            Double.MIN_VALUE to JsonNumber(Double.MIN_VALUE.toString()),
+            -0.0 to JsonNumber("-0"),
+            -0.0f to 0L
+        )
+        for ((a, b) in equivPairs) {
+            assertTrue(Json.equals(a, b), "Json.equals($a, $b)")
+            assertEquals(Json.key(a), Json.key(b), "Json.key($a) == Json.key($b)")
+            assertEquals(Json.key(a).hashCode(), Json.key(b).hashCode(), "hashCode($a) == hashCode($b)")
+        }
+
+        // 2. High-precision JsonNumbers beyond Double precision MUST NOT falsely collide with rounded Double
+        val overPrecise = JsonNumber("100000000000000000001")
+        assertFalse(Json.equals(1e20, overPrecise))
+        assertFalse(Json.key(1e20) == Json.key(overPrecise))
+        val beyondDouble = JsonNumber("1e400")
+        assertFalse(Json.equals(Double.POSITIVE_INFINITY, beyondDouble))
+        assertFalse(Json.key(Double.POSITIVE_INFINITY) == Json.key(beyondDouble))
+
+        // 3. innerJoin and LCS diff matchBy align Double, Float, and JsonNumber fractional keys seamlessly
+        val leftRows: List<JMap> = listOf(
+            linkedMapOf("k" to 19.95, "v" to "a"),
+            linkedMapOf("k" to 1.5f, "v" to "b"),
+            linkedMapOf("k" to 1e20, "v" to "c")
+        )
+        val rightRows: List<JMap> = listOf(
+            linkedMapOf("k" to JsonNumber("19.950"), "v" to "a2"),
+            linkedMapOf("k" to JsonNumber("1.50"), "v" to "b2"),
+            linkedMapOf("k" to JsonNumber("100000000000000000000"), "v" to "c2")
+        )
+        assertEquals(3, leftRows.innerJoin(rightRows, "k", "k", "r").size)
+        val lcsDiffs = leftRows.diff(rightRows, ListDiffMode.LCS) { it["k"] }
+        assertEquals(0, lcsDiffs.count { it.kind == DiffKind.REMOVED || it.kind == DiffKind.INSERTED }, "diffs=$lcsDiffs")
+        assertEquals(3, lcsDiffs.size, "diffs=$lcsDiffs")
+        assertTrue(Json.equals(rightRows, leftRows.deepCopy().applyDiff(lcsDiffs)))
+    }
+
+    @Test
+    fun pathControlCharactersArePrintableAndRoundTripAcrossAllApis() {
+        // Every ASCII control character 0x00..0x1F must escape to printable path text and round-trip cleanly
+        for (code in 0x00..0x1F) {
+            val key = "k${Char(code)}z"
+            val before = linkedMapOf<String, Any?>(key to 1)
+            val after = linkedMapOf<String, Any?>(key to 2)
+            val diffs = before.diff(after)
+            assertEquals(1, diffs.size, "code=$code")
+            val path = diffs[0].path
+            assertTrue(path.all { it.code >= 0x20 }, "raw control char leaked in diff path for 0x${code.toString(16)}: '$path'")
+            assertEquals(2, after.pick(path), "pick failed for 0x${code.toString(16)}: '$path'")
+            assertEquals(2, JsonPath.compile(path).int(after), "JsonPath.compile failed for 0x${code.toString(16)}")
+            assertEquals(after, before.deepCopy().applyDiff(diffs), "applyDiff failed for 0x${code.toString(16)}")
+
+            val walked = after.walk().first { it.depth == 1 }
+            assertEquals(path, walked.path, "walk path must match diff path for 0x${code.toString(16)}")
+        }
+
+        // Verify explicit \b, \f, \uXXXX decoding and invalid \u rejection in readQuotedKey
+        val special = linkedMapOf<String, Any?>(
+            "\u0000" to "nul",
+            "\b" to "bs",
+            "\u000C" to "ff",
+            "a\\b" to "slash",
+            "plain.key" to "dot"
+        )
+        assertEquals("nul", special.str("\"\\u0000\""))
+        assertEquals("bs", special.str("\"\\b\""))
+        assertEquals("ff", special.str("\"\\f\""))
+        assertEquals("slash", special.str("\"a\\\\b\""))
+        assertEquals("dot", special.str("\"plain.key\""))
+        assertEquals("dot", special.str("plain\\.key"))
+        assertNull(special.pick("\"\\u12\""))
+        assertNull(special.pick("\"\\u123G\""))
+    }
+
+    @Test
+    fun numViewsCanConvertPredicateAndPrettyIndentCacheAndDeepPrimitiveArrays() {
+        // 1. numMap / numList membership & size checks match evalNum exactly (including NaN/Inf and huge Number)
+        class HugeCustomNumber(private val text: String) : Number() {
+            override fun toByte(): Byte = 0
+            override fun toDouble(): Double = Double.POSITIVE_INFINITY
+            override fun toFloat(): Float = Float.POSITIVE_INFINITY
+            override fun toInt(): Int = 0
+            override fun toLong(): Long = 0L
+            override fun toShort(): Short = 0
+            override fun toString(): String = text
+        }
+        val huge = HugeCustomNumber("1E+400")
+        val rawMap = linkedMapOf<String, Any?>(
+            "int" to 1,
+            "long" to 2L,
+            "dbl" to 3.5,
+            "num" to JsonNumber("4.25"),
+            "nan" to Double.NaN,
+            "inf" to Float.POSITIVE_INFINITY,
+            "str" to "5",
+            "nil" to null
+        )
+        if ((huge as Any) is Number) rawMap["huge"] = huge
+
+        val doc: JMap = mapOf(
+            "m" to rawMap,
+            "badList" to listOf(Double.NaN, Float.NEGATIVE_INFINITY, "nope", null),
+            "goodList" to listOf(Double.NaN, 42, JsonNumber("1.5"))
+        )
+        val nm = doc.numMap("m")
+        assertFalse(nm.isEmpty())
+        assertTrue(nm.containsKey("int"))
+        assertTrue(nm.containsKey("dbl"))
+        assertTrue(nm.containsKey("num"))
+        assertFalse(nm.containsKey("nan"))
+        assertFalse(nm.containsKey("inf"))
+        assertFalse(nm.containsKey("str"))
+        assertFalse(nm.containsKey("nil"))
+        val expectedCount = if ((huge as Any) is Number) 5 else 4
+        if ((huge as Any) is Number) {
+            assertTrue(nm.containsKey("huge"))
+            assertEquals(JsonNumber("1E+400"), nm["huge"])
+        }
+        assertEquals(expectedCount, nm.size)
+        assertTrue(doc.numList("badList").isEmpty())
+        assertFalse(doc.numList("goodList").isEmpty())
+        assertEquals(2, doc.numList("goodList").size)
+
+        // 2. Pretty-print indent cache with short indent, long (>16 chars) indent, and deep (>=64) primitive arrays
+        val deepPrimRoot = linkedMapOf<String, Any?>()
+        var cur = deepPrimRoot
+        repeat(68) {
+            val next = linkedMapOf<String, Any?>()
+            cur["n"] = next
+            cur = next
+        }
+        cur["ints"] = intArrayOf(1, 2, 3)
+        cur["dbls"] = doubleArrayOf(-0.0, 2.5)
+        cur["chars"] = charArrayOf('X', '\n')
+        cur["empty"] = longArrayOf()
+
+        val compactDeep = deepPrimRoot.toJsonString()
+        val prettyDeep = deepPrimRoot.toJsonString(pretty = true, indent = "  ")
+        val prettyLongIndent = deepPrimRoot.toJsonString(pretty = true, indent = "                    ") // 20 spaces
+        assertEquals(Json.parseObject(compactDeep), Json.parseObject(prettyDeep))
+        assertEquals(Json.parseObject(compactDeep), Json.parseObject(prettyLongIndent))
+        assertTrue(compactDeep.contains("\"ints\":[1,2,3]"))
+        assertTrue(compactDeep.contains("\"dbls\":[-0.0,2.5]"))
+        assertTrue(compactDeep.contains("\"chars\":[\"X\",\"\\n\"]"))
+        assertTrue(compactDeep.contains("\"empty\":[]"))
     }
 }

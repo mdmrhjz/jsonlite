@@ -56,6 +56,8 @@ fun JMap.deepCopy(): JMMap = deepCopyBounded(this, MAX_TRAVERSAL_DEPTH) as JMMap
 fun List<JMap>.deepCopy(): MutableList<JMMap> =
     deepCopyBounded(this, MAX_TRAVERSAL_DEPTH) as MutableList<JMMap>
 
+private const val SHALLOW_COPY_DEPTH = 64
+
 internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
     when (root) {
         is ByteArray -> return root.copyOf()
@@ -70,15 +72,188 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
         else -> return root
     }
 
+    val ancestors = arrayOfNulls<Any>(SHALLOW_COPY_DEPTH)
+    return copyShallow(root, depth = 0, maxDepth = maxDepth, ancestors = ancestors)
+}
+
+private fun copyShallow(
+    value: Any?,
+    depth: Int,
+    maxDepth: Int,
+    ancestors: Array<Any?>
+): Any? {
+    if (value == null || value is String || value is Number || value is Boolean || value is JsonNumber) {
+        return value
+    }
+    when (value) {
+        is ByteArray -> return value.copyOf()
+        is ShortArray -> return value.copyOf()
+        is IntArray -> return value.copyOf()
+        is LongArray -> return value.copyOf()
+        is FloatArray -> return value.copyOf()
+        is DoubleArray -> return value.copyOf()
+        is BooleanArray -> return value.copyOf()
+        is CharArray -> return value.copyOf()
+        is Map<*, *>, is Iterable<*>, is Sequence<*>, is Array<*> -> Unit
+        else -> return value
+    }
+
+    if (depth >= maxDepth) {
+        throw IllegalArgumentException(
+            "Maximum deepCopy nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
+        )
+    }
+    var a = 0
+    while (a < depth) {
+        if (ancestors[a] === value) {
+            throw IllegalArgumentException("Circular reference detected during deepCopy")
+        }
+        a++
+    }
+
+    if (depth >= SHALLOW_COPY_DEPTH) {
+        return deepCopyIterative(value, maxDepth, ancestors, baseDepth = depth)
+    }
+
+    ancestors[depth] = value
+    val childDepth = depth + 1
+    val copied: Any = when (value) {
+        is Map<*, *> -> {
+            val copy: JMMap = if (value is HashMap<*, *>) {
+                LinkedHashMap(mapCapacity(value.size))
+            } else {
+                LinkedHashMap()
+            }
+            for (entry in value.entries) {
+                val rawKey = entry.key ?: continue
+                val k = if (rawKey is String) rawKey else rawKey.toString()
+                val v = entry.value
+                copy[k] = if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
+                    v
+                } else {
+                    copyShallow(v, childDepth, maxDepth, ancestors)
+                }
+            }
+            copy
+        }
+        is ArrayList<*> -> {
+            val size = value.size
+            val copy = ArrayList<Any?>(size)
+            var i = 0
+            while (i < size) {
+                val v = value[i++]
+                copy.add(
+                    if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
+                        v
+                    } else {
+                        copyShallow(v, childDepth, maxDepth, ancestors)
+                    }
+                )
+            }
+            copy
+        }
+        is List<*> -> {
+            if (value is RandomAccess) {
+                val size = value.size
+                val copy = ArrayList<Any?>(size)
+                var i = 0
+                while (i < size) {
+                    val v = value[i++]
+                    copy.add(
+                        if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
+                            v
+                        } else {
+                            copyShallow(v, childDepth, maxDepth, ancestors)
+                        }
+                    )
+                }
+                copy
+            } else {
+                val copy = ArrayList<Any?>()
+                for (v in value) {
+                    copy.add(
+                        if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
+                            v
+                        } else {
+                            copyShallow(v, childDepth, maxDepth, ancestors)
+                        }
+                    )
+                }
+                copy
+            }
+        }
+        is Iterable<*> -> {
+            val copy = if (value is Collection<*>) ArrayList<Any?>(value.size) else ArrayList()
+            for (v in value) {
+                copy.add(
+                    if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
+                        v
+                    } else {
+                        copyShallow(v, childDepth, maxDepth, ancestors)
+                    }
+                )
+            }
+            copy
+        }
+        is Sequence<*> -> {
+            val copy = ArrayList<Any?>()
+            for (v in value) {
+                copy.add(
+                    if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
+                        v
+                    } else {
+                        copyShallow(v, childDepth, maxDepth, ancestors)
+                    }
+                )
+            }
+            copy
+        }
+        is Array<*> -> {
+            val size = value.size
+            val copy = arrayOfNulls<Any?>(size)
+            var i = 0
+            while (i < size) {
+                val v = value[i]
+                copy[i] = if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
+                    v
+                } else {
+                    copyShallow(v, childDepth, maxDepth, ancestors)
+                }
+                i++
+            }
+            copy
+        }
+        else -> value
+    }
+    ancestors[depth] = null
+    return copied
+}
+
+/**
+ * Explicit heap-stack deep copy invoked when container nesting reaches [SHALLOW_COPY_DEPTH].
+ */
+private fun deepCopyIterative(
+    root: Any,
+    maxDepth: Int,
+    ancestors: Array<Any?>,
+    baseDepth: Int
+): Any? {
     val stack = ArrayList<CopyFrame>()
 
     fun checkEnterContainer(container: Any) {
-        if (stack.size >= maxDepth) {
+        if (baseDepth + stack.size >= maxDepth) {
             throw IllegalArgumentException(
                 "Maximum deepCopy nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
             )
         }
         var i = 0
+        while (i < baseDepth) {
+            if (ancestors[i] === container) {
+                throw IllegalArgumentException("Circular reference detected during deepCopy")
+            }
+            i++
+        }
+        i = 0
         val depth = stack.size
         while (i < depth) {
             if (stack[i].source === container) {
@@ -587,6 +762,9 @@ fun JMMap.removeAt(path: String) {
                         // Promote below
                     }
                 }
+                if (d == 0) {
+                    throw IllegalStateException("Target JSON array is read-only; call deepCopy() before mutating")
+                }
                 val promoted = ArrayList<Any?>(parent as List<*>)
                 promoted[idx] = v
                 v = promoted
@@ -632,6 +810,9 @@ fun JMMap.removeAt(path: String) {
                 } catch (_: UnsupportedOperationException) {
                     // Promote below
                 }
+            }
+            if (lastIdx == 0) {
+                throw IllegalStateException("Target JSON array is read-only; call deepCopy() before mutating")
             }
             val promoted = ArrayList<Any?>(list)
             promoted.removeAt(resolved)

@@ -28,19 +28,25 @@ private sealed interface ParseFrame {
     class ArrayFrame(val list: MutableList<Any?>) : ParseFrame
 }
 
+private const val SHALLOW_PARSE_DEPTH = 64
 private const val LONG_MULT_MIN = Long.MIN_VALUE / 10L // -922337203685477580L
 private const val KEY_BUCKET_MASK = 63 // 64 buckets x 2 ways = 128 slots
 private const val MAX_CACHED_KEY_LEN = 64
 private const val MAX_FAST_DOUBLE_SIG_DIGITS = 15
 
-// Exact powers of 10 in IEEE 754 binary64 (10^0..10^15 all fit with 0 rounding error)
+// All exact powers of 10 in IEEE 754 binary64 (5^22 < 2^53, so 10^0..10^22 have 0 rounding error)
 private val POW10_DOUBLE = doubleArrayOf(
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
-    1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+    1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
 )
 
 /**
- * Iterative RFC 8259 JSON parser using an explicit heap stack (zero call-stack recursion).
+ * Hybrid RFC 8259 JSON parser:
+ * - Parses normal nesting depths (`< 64`) directly via tight recursive helpers (eliminating
+ *   `ParseFrame` allocations and container state-machine dispatch).
+ * - Seamlessly hands off to an explicit heap stack at depth `>= 64` so deeply nested or hostile
+ *   documents never cause a `StackOverflowError`.
  */
 private class JsonParser(
     private val src: String,
@@ -59,6 +65,107 @@ private class JsonParser(
         // RFC 8259 §8.1: implementations may ignore a leading UTF-8 BOM
         if (pos < len && src[pos] == '\uFEFF') pos++
 
+        skipWhitespace()
+        if (pos >= len) fail("Unexpected end of JSON input")
+
+        val value = parseValueShallow(depth = 0)
+
+        skipWhitespace()
+        if (pos != len) {
+            fail("Unexpected trailing character '${src[pos]}'")
+        }
+        return value
+    }
+
+    private fun parseValueShallow(depth: Int): Any? = when (val ch = src[pos]) {
+        '{' -> {
+            if (depth >= effectiveMaxDepth) {
+                fail("Maximum JSON nesting depth ($effectiveMaxDepth) exceeded")
+            }
+            if (depth >= SHALLOW_PARSE_DEPTH) parseContainerIterative(depth) else parseObjectShallow(depth)
+        }
+        '[' -> {
+            if (depth >= effectiveMaxDepth) {
+                fail("Maximum JSON nesting depth ($effectiveMaxDepth) exceeded")
+            }
+            if (depth >= SHALLOW_PARSE_DEPTH) parseContainerIterative(depth) else parseArrayShallow(depth)
+        }
+        '"' -> parseString()
+        't' -> expectLiteral("true", true)
+        'f' -> expectLiteral("false", false)
+        'n' -> expectLiteral("null", null)
+        '-', in '0'..'9' -> parseNumber()
+        else -> fail("Unexpected character '$ch'")
+    }
+
+    private fun parseObjectShallow(depth: Int): JMMap {
+        pos++ // consume '{'
+        skipWhitespace()
+        if (pos < len && src[pos] == '}') {
+            pos++
+            return LinkedHashMap(0)
+        }
+        val map: JMMap = LinkedHashMap()
+        val childDepth = depth + 1
+
+        while (true) {
+            if (pos >= len || src[pos] != '"') fail("Expected string key")
+            val key = parseKey()
+            skipWhitespace()
+            expect(':')
+            skipWhitespace()
+            if (pos >= len) fail("Unexpected end of JSON input")
+            map[key] = parseValueShallow(childDepth)
+            skipWhitespace()
+            if (pos >= len) fail("Expected ',' or '}'")
+            when (src[pos]) {
+                ',' -> {
+                    pos++
+                    skipWhitespace()
+                }
+                '}' -> {
+                    pos++
+                    return map
+                }
+                else -> fail("Expected ',' or '}'")
+            }
+        }
+    }
+
+    private fun parseArrayShallow(depth: Int): MutableList<Any?> {
+        pos++ // consume '['
+        skipWhitespace()
+        if (pos < len && src[pos] == ']') {
+            pos++
+            return ArrayList(0)
+        }
+        val list = ArrayList<Any?>()
+        val childDepth = depth + 1
+
+        while (true) {
+            if (pos >= len) fail("Unexpected end of JSON input")
+            list.add(parseValueShallow(childDepth))
+            skipWhitespace()
+            if (pos >= len) fail("Expected ',' or ']'")
+            when (src[pos]) {
+                ',' -> {
+                    pos++
+                    skipWhitespace()
+                }
+                ']' -> {
+                    pos++
+                    return list
+                }
+                else -> fail("Expected ',' or ']'")
+            }
+        }
+    }
+
+    /**
+     * Explicit heap-stack parser invoked only when container nesting reaches [SHALLOW_PARSE_DEPTH],
+     * guaranteeing stack safety up to [effectiveMaxDepth].
+     */
+    private fun parseContainerIterative(baseDepth: Int): Any? {
         val stack = ArrayList<ParseFrame>()
 
         while (true) {
@@ -70,7 +177,7 @@ private class JsonParser(
 
             when (val ch = src[pos]) {
                 '{' -> {
-                    if (stack.size >= effectiveMaxDepth) {
+                    if (baseDepth + stack.size >= effectiveMaxDepth) {
                         fail("Maximum JSON nesting depth ($effectiveMaxDepth) exceeded")
                     }
                     pos++
@@ -89,7 +196,7 @@ private class JsonParser(
                     }
                 }
                 '[' -> {
-                    if (stack.size >= effectiveMaxDepth) {
+                    if (baseDepth + stack.size >= effectiveMaxDepth) {
                         fail("Maximum JSON nesting depth ($effectiveMaxDepth) exceeded")
                     }
                     pos++
@@ -128,7 +235,6 @@ private class JsonParser(
 
             if (!hasValue) continue
 
-            // Deliver the completed value up the active container stack
             while (stack.isNotEmpty()) {
                 when (val top = stack.last()) {
                     is ParseFrame.ObjectFrame -> {
@@ -171,13 +277,7 @@ private class JsonParser(
                 }
             }
 
-            if (stack.isEmpty()) {
-                skipWhitespace()
-                if (pos != len) {
-                    fail("Unexpected trailing character '${src[pos]}'")
-                }
-                return value
-            }
+            if (stack.isEmpty()) return value
         }
     }
 
@@ -334,7 +434,6 @@ private class JsonParser(
                         sb.append(low)
                         return
                     }
-                    // Second escape was not a low surrogate: rewind so it can be parsed normally if lenient
                     if (options.strictSurrogates) {
                         fail(
                             "Unpaired high surrogate '\\u${formatHex4(unit.code)}'",
@@ -391,7 +490,7 @@ private class JsonParser(
      * Zero-allocation integer and bit-exact IEEE 754 `Double` fast path:
      * - Plain integers accumulate negatively (handling `Long.MIN_VALUE` cleanly) with zero substring slicing.
      * - Under [NumberMode.STANDARD], decimals/exponents with <=15 significant digits and net base-10
-     *   exponent in `-15..15` compute via a single exact IEEE 754 multiply/divide (Clinger's theorem).
+     *   exponent in `-22..22` compute via a single exact IEEE 754 multiply/divide (Clinger's theorem).
      * - Complex decimals, >15 significant digits, extreme exponents, `-0`, >64-bit integers, and
      *   [NumberMode.EXACT] decimals fall back to exact substring slicing.
      */
@@ -454,7 +553,7 @@ private class JsonParser(
 
     /**
      * Out-of-line decimal & exponent parser using a bit-exact zero-allocation IEEE 754 `Double`
-     * fast path (Clinger's theorem: <=15 significant digits and net exponent in `-15..15`).
+     * fast path (Clinger's theorem: <=15 significant digits and net exponent in `-22..22`).
      */
     private fun parseDecimalNumber(
         start: Int,
@@ -542,7 +641,7 @@ private class JsonParser(
             }
             val signedExp = if (expNeg) -expVal else expVal
             val netExp = signedExp - fracCount
-            if (netExp in -15..15) {
+            if (netExp in -22..22) {
                 val absVal = when {
                     netExp > 0 -> mantissa.toDouble() * POW10_DOUBLE[netExp]
                     netExp < 0 -> mantissa.toDouble() / POW10_DOUBLE[-netExp]

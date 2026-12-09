@@ -145,7 +145,10 @@ object Json {
 
     /**
      * Streams any JSON-compatible value directly into [out] without allocating an intermediate
-     * JSON [String], using an iterative, cycle-safe traversal.
+     * JSON [String], using a hybrid shallow/iterative, cycle-safe traversal.
+     *
+     * When targeting a [StringBuilder] for large payloads, pass an initial capacity when
+     * constructing the builder to avoid buffer reallocations.
      *
      * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
      * or excessive nesting depth is encountered.
@@ -171,9 +174,12 @@ object Json {
      * Deep structural JSON equality that compares numbers by mathematical value
      * (`1`, `1L`, `1.0`, `JsonNumber("1.00")`) while keeping types like `1` vs `"1"` distinct.
      *
+     * Follows the JSON [Map]/[List] container model (non-`List` containers such as `Set` or
+     * arrays compare via standard `==`, whereas [stringify], [writeTo], and [copy] also accept
+     * them as serialization/isolation inputs).
+     *
      * Prefer [Double] or [JsonNumber] over [Float]: [Float] values widen to [Double] on JVM/Native
      * (so binary32 `1.1f != 1.1`), whereas Kotlin/JS erases [Float] to a 64-bit JS number.
-     * Runs iteratively with cycle and depth guards.
      */
     fun equals(left: Any?, right: Any?): Boolean = jsonValuesEqual(left, right)
 
@@ -182,6 +188,7 @@ object Json {
      * (`1`, `1L`, `1.0`, `JsonNumber("1.00")`) share identical `equals` and `hashCode`
      * across JVM, Native, and JS, while strings (`"1"`) remain distinct.
      *
+     * Follows the JSON [Map]/[List] container model aligned with [Json.equals].
      * Useful when grouping or deduplicating untyped mixed-numeric values with standard Kotlin:
      * `rows.groupBy { Json.key(it["id"]) }` (recover the original value via `key.value`).
      */

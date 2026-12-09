@@ -833,6 +833,18 @@ internal fun evalNum(value: Any?): JsonNumber? = when (value) {
     else -> null
 }
 
+/** Allocation-free membership check mirroring [evalNum] for [FilteredValueList] and [FilteredValueMap]. */
+internal fun canEvalNum(value: Any?): Boolean = when (value) {
+    is JsonNumber -> true
+    is Long -> true
+    // Double/Float MUST precede Int/Short/Byte for Kotlin/JS finite checks.
+    is Double -> value.isFinite()
+    is Float -> value.isFinite()
+    is Int, is Short, is Byte -> true
+    is Number -> isValidJsonNumber(value.toString()) || value.toDouble().isFinite()
+    else -> false
+}
+
 /** Resolves [path] against [root] as a [JMap], or returns `null` if missing or not a map. */
 @Suppress("UNCHECKED_CAST")
 internal fun evalObj(root: Any?, path: String): JMap? {
@@ -849,6 +861,7 @@ internal val AS_INT: (Any?) -> Int? = ::evalInt
 internal val AS_LONG: (Any?) -> Long? = ::evalLong
 internal val AS_DBL: (Any?) -> Double? = ::evalDbl
 internal val AS_NUM: (Any?) -> JsonNumber? = ::evalNum
+internal val CAN_NUM: (Any?) -> Boolean = ::canEvalNum
 internal val AS_BOOL: (Any?) -> Boolean? = { it as? Boolean }
 internal val AS_LIST: (Any?) -> List<Any?>? = { it as? List<*> }
 @Suppress("UNCHECKED_CAST")
@@ -904,13 +917,17 @@ internal fun evalDblList(root: Any?, path: String): List<Double> =
     wrapTypedListFromRaw(resolveListForView(root, path), AS_DBL)
 
 internal fun evalNumList(root: Any?, path: String): List<JsonNumber> =
-    wrapTypedListFromRaw(resolveListForView(root, path), AS_NUM)
+    wrapTypedListFromRaw(resolveListForView(root, path), AS_NUM, CAN_NUM)
 
 internal fun evalBoolList(root: Any?, path: String): List<Boolean> =
     wrapTypedListFromRaw(resolveListForView(root, path), AS_BOOL)
 
-internal fun <V : Any> wrapTypedListFromRaw(raw: List<*>?, convert: (Any?) -> V?): List<V> =
-    if (raw == null || raw.isEmpty()) emptyList() else FilteredValueList(raw, convert)
+internal fun <V : Any> wrapTypedListFromRaw(
+    raw: List<*>?,
+    convert: (Any?) -> V?,
+    canConvert: ((Any?) -> Boolean)? = null
+): List<V> =
+    if (raw == null || raw.isEmpty()) emptyList() else FilteredValueList(raw, convert, canConvert)
 
 /**
  * Live read-only [List] view filtering [raw] to [JMap] elements
@@ -1051,7 +1068,8 @@ private class FilteredObjList(private val raw: List<*>) : AbstractList<JMap>() {
  */
 private class FilteredValueList<V : Any>(
     private val raw: List<*>,
-    private val convert: (Any?) -> V?
+    private val convert: (Any?) -> V?,
+    private val canConvert: ((Any?) -> Boolean)? = null
 ) : AbstractList<V>() {
     private val materialized: ArrayList<V> by lazy {
         val out = ArrayList<V>(raw.size)
@@ -1078,15 +1096,16 @@ private class FilteredValueList<V : Any>(
         get() = materialized.size
 
     override fun isEmpty(): Boolean {
+        val pred = canConvert
         if (raw is RandomAccess) {
             for (i in raw.indices) {
                 val item = raw[i]
-                if (item != null && convert(item) != null) return false
+                if (item != null && (if (pred != null) pred(item) else convert(item) != null)) return false
             }
             return true
         }
         for (item in raw) {
-            if (item != null && convert(item) != null) return false
+            if (item != null && (if (pred != null) pred(item) else convert(item) != null)) return false
         }
         return true
     }
@@ -1140,7 +1159,8 @@ internal fun evalLongMap(root: Any?, path: String): Map<String, Long> = wrapType
 
 internal fun evalDblMap(root: Any?, path: String): Map<String, Double> = wrapTypedMap(root, path, AS_DBL)
 
-internal fun evalNumMap(root: Any?, path: String): Map<String, JsonNumber> = wrapTypedMap(root, path, AS_NUM)
+internal fun evalNumMap(root: Any?, path: String): Map<String, JsonNumber> =
+    wrapTypedMap(root, path, AS_NUM, CAN_NUM)
 
 internal fun evalBoolMap(root: Any?, path: String): Map<String, Boolean> = wrapTypedMap(root, path, AS_BOOL)
 
@@ -1148,15 +1168,24 @@ internal fun evalListMap(root: Any?, path: String): Map<String, List<Any?>> = wr
 
 internal fun evalObjMap(root: Any?, path: String): Map<String, JMap> = wrapTypedMap(root, path, AS_OBJ)
 
-private fun <V : Any> wrapTypedMap(root: Any?, path: String, convert: (Any?) -> V?): Map<String, V> {
+private fun <V : Any> wrapTypedMap(
+    root: Any?,
+    path: String,
+    convert: (Any?) -> V?,
+    canConvert: ((Any?) -> Boolean)? = null
+): Map<String, V> {
     if (root == null) return emptyMap()
     val raw = if (path.isEmpty()) root as? Map<*, *> else evalPick(root, path) as? Map<*, *>
-    return wrapTypedMapFromRaw(raw, convert)
+    return wrapTypedMapFromRaw(raw, convert, canConvert)
 }
 
-internal fun <V : Any> wrapTypedMapFromRaw(raw: Map<*, *>?, convert: (Any?) -> V?): Map<String, V> {
+internal fun <V : Any> wrapTypedMapFromRaw(
+    raw: Map<*, *>?,
+    convert: (Any?) -> V?,
+    canConvert: ((Any?) -> Boolean)? = null
+): Map<String, V> {
     if (raw == null || raw.isEmpty()) return emptyMap()
-    return FilteredValueMap(raw, convert)
+    return FilteredValueMap(raw, convert, canConvert)
 }
 
 /**
@@ -1169,15 +1198,17 @@ internal fun <V : Any> wrapTypedMapFromRaw(raw: Map<*, *>?, convert: (Any?) -> V
  */
 private class FilteredValueMap<V : Any>(
     private val raw: Map<*, *>,
-    private val convert: (Any?) -> V?
+    private val convert: (Any?) -> V?,
+    private val canConvert: ((Any?) -> Boolean)? = null
 ) : AbstractMap<String, V>() {
 
     private val cachedSize: Int by lazy {
         var count = 0
+        val pred = canConvert
         for (entry in raw.entries) {
             if (entry.key is String) {
                 val rawVal = entry.value
-                if (rawVal != null && convert(rawVal) != null) {
+                if (rawVal != null && (if (pred != null) pred(rawVal) else convert(rawVal) != null)) {
                     count++
                 }
             }
@@ -1189,10 +1220,11 @@ private class FilteredValueMap<V : Any>(
         get() = cachedSize
 
     override fun isEmpty(): Boolean {
+        val pred = canConvert
         for (entry in raw.entries) {
             if (entry.key is String) {
                 val rawVal = entry.value
-                if (rawVal != null && convert(rawVal) != null) {
+                if (rawVal != null && (if (pred != null) pred(rawVal) else convert(rawVal) != null)) {
                     return false
                 }
             }
@@ -1202,7 +1234,8 @@ private class FilteredValueMap<V : Any>(
 
     override fun containsKey(key: String): Boolean {
         val rawVal = raw[key] ?: return false
-        return convert(rawVal) != null
+        val pred = canConvert
+        return if (pred != null) pred(rawVal) else convert(rawVal) != null
     }
 
     override fun get(key: String): V? {
