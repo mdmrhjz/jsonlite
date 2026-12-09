@@ -145,29 +145,129 @@ private class ShallowDiffer(
     private val matchBy: (JsonScope.(JMap) -> Any?)?,
     private val result: ArrayList<JsonDiff>
 ) {
-    private val leftAncestors = arrayOfNulls<Any>(SHALLOW_DIFF_DEPTH)
-    private val rightAncestors = arrayOfNulls<Any>(SHALLOW_DIFF_DEPTH)
-    private val segKeys = arrayOfNulls<String>(SHALLOW_DIFF_DEPTH)
-    private val segIndices = IntArray(SHALLOW_DIFF_DEPTH)
+    // Track depths 0 and 1 in scalar fields; allocate 64-slot ancestor & path-segment arrays
+    // lazily at depth >= 2 so tiny/flat diffs pay zero upfront array allocations.
+    private var lAnc0: Any? = null
+    private var rAnc0: Any? = null
+    private var lAnc1: Any? = null
+    private var rAnc1: Any? = null
+    private var segKey0: String? = null
+    private var segIdx0: Int = 0
+    private var segKey1: String? = null
+    private var segIdx1: Int = 0
+
+    private var leftAncestors: Array<Any?>? = null
+    private var rightAncestors: Array<Any?>? = null
+    private var segKeys: Array<String?>? = null
+    private var segIndices: IntArray? = null
+
+    private fun ensureArrays() {
+        if (leftAncestors != null) return
+        leftAncestors = arrayOfNulls<Any>(SHALLOW_DIFF_DEPTH).also {
+            it[0] = lAnc0
+            it[1] = lAnc1
+        }
+        rightAncestors = arrayOfNulls<Any>(SHALLOW_DIFF_DEPTH).also {
+            it[0] = rAnc0
+            it[1] = rAnc1
+        }
+        segKeys = arrayOfNulls<String>(SHALLOW_DIFF_DEPTH).also {
+            it[0] = segKey0
+            it[1] = segKey1
+        }
+        segIndices = IntArray(SHALLOW_DIFF_DEPTH).also {
+            it[0] = segIdx0
+            it[1] = segIdx1
+        }
+    }
+
+    private fun pushAncestors(left: Any, right: Any, depth: Int) {
+        val la = leftAncestors
+        if (la != null) {
+            la[depth] = left
+            rightAncestors!![depth] = right
+        } else if (depth == 0) {
+            lAnc0 = left
+            rAnc0 = right
+        } else if (depth == 1) {
+            lAnc1 = left
+            rAnc1 = right
+        } else {
+            ensureArrays()
+            leftAncestors!![depth] = left
+            rightAncestors!![depth] = right
+        }
+    }
+
+    private fun popAncestors(depth: Int) {
+        val la = leftAncestors
+        if (la != null) {
+            la[depth] = null
+            rightAncestors!![depth] = null
+        } else if (depth == 0) {
+            lAnc0 = null
+            rAnc0 = null
+        } else if (depth == 1) {
+            lAnc1 = null
+            rAnc1 = null
+        }
+    }
+
+    private fun setSegKey(depth: Int, key: String?) {
+        val sk = segKeys
+        if (sk != null) {
+            sk[depth] = key
+        } else if (depth == 0) {
+            segKey0 = key
+        } else if (depth == 1) {
+            segKey1 = key
+        } else {
+            ensureArrays()
+            segKeys!![depth] = key
+        }
+    }
+
+    private fun setSegIndex(depth: Int, index: Int) {
+        val si = segIndices
+        if (si != null) {
+            si[depth] = index
+        } else if (depth == 0) {
+            segIdx0 = index
+        } else if (depth == 1) {
+            segIdx1 = index
+        } else {
+            ensureArrays()
+            segIndices!![depth] = index
+        }
+    }
 
     private fun formatPath(depth: Int): String {
         if (depth == 0) return ""
+        val sk = segKeys
         if (depth == 1) {
-            val k = segKeys[0]
+            val k = if (sk != null) sk[0] else segKey0
             return if (k != null) {
                 if (isSimpleKey(k)) k else appendKeyPath("", k)
             } else {
-                "[${segIndices[0]}]"
+                "[${if (sk != null) segIndices!![0] else segIdx0}]"
             }
         }
         val sb = StringBuilder(depth * 12)
+        if (sk == null) {
+            val k0 = segKey0
+            if (k0 != null) appendKeySegment(sb, k0) else sb.append('[').append(segIdx0).append(']')
+            val k1 = segKey1
+            if (k1 != null) appendKeySegment(sb, k1) else sb.append('[').append(segIdx1).append(']')
+            return sb.toString()
+        }
+        val si = segIndices!!
         var i = 0
         while (i < depth) {
-            val k = segKeys[i]
+            val k = sk[i]
             if (k != null) {
                 appendKeySegment(sb, k)
             } else {
-                sb.append('[').append(segIndices[i]).append(']')
+                sb.append('[').append(si[i]).append(']')
             }
             i++
         }
@@ -175,12 +275,23 @@ private class ShallowDiffer(
     }
 
     private fun checkCycle(left: Any, right: Any, depth: Int) {
-        var i = 0
-        while (i < depth) {
-            if (leftAncestors[i] === left || rightAncestors[i] === right) {
+        val la = leftAncestors
+        if (la != null) {
+            val ra = rightAncestors!!
+            var i = 0
+            while (i < depth) {
+                if (la[i] === left || ra[i] === right) {
+                    throw IllegalArgumentException("Circular reference detected during diff")
+                }
+                i++
+            }
+        } else {
+            if (depth >= 1 && (lAnc0 === left || rAnc0 === right)) {
                 throw IllegalArgumentException("Circular reference detected during diff")
             }
-            i++
+            if (depth >= 2 && (lAnc1 === left || rAnc1 === right)) {
+                throw IllegalArgumentException("Circular reference detected during diff")
+            }
         }
     }
 
@@ -201,13 +312,12 @@ private class ShallowDiffer(
         if (depth >= SHALLOW_DIFF_DEPTH) {
             diffIterative(
                 left, right, formatPath(depth),
-                leftAncestors, rightAncestors, depth,
+                leftAncestors!!, rightAncestors!!, depth,
                 listMode, matchBy, result
             )
             return
         }
-        leftAncestors[depth] = left
-        rightAncestors[depth] = right
+        pushAncestors(left, right, depth)
         val childDepth = depth + 1
         var matchedInRight = 0
 
@@ -217,7 +327,7 @@ private class ShallowDiffer(
             val inRight = rv != null || right.containsKey(rawKey)
             if (inRight) matchedInRight++
             val key = if (rawKey == null) continue else if (rawKey is String) rawKey else rawKey.toString()
-            segKeys[depth] = key
+            setSegKey(depth, key)
 
             if (!inRight) {
                 result += JsonDiff(formatPath(childDepth), DiffKind.REMOVED, entry.value, null)
@@ -240,15 +350,14 @@ private class ShallowDiffer(
                 val rawKey = entry.key ?: continue
                 if (!left.containsKey(rawKey)) {
                     val key = if (rawKey is String) rawKey else rawKey.toString()
-                    segKeys[depth] = key
+                    setSegKey(depth, key)
                     result += JsonDiff(formatPath(childDepth), DiffKind.ADDED, null, entry.value)
                 }
             }
         }
 
-        leftAncestors[depth] = null
-        rightAncestors[depth] = null
-        segKeys[depth] = null
+        popAncestors(depth)
+        setSegKey(depth, null)
     }
 
     private fun diffLists(left: List<*>, right: List<*>, depth: Int) {
@@ -257,23 +366,21 @@ private class ShallowDiffer(
         if (depth >= SHALLOW_DIFF_DEPTH) {
             diffIterative(
                 left, right, formatPath(depth),
-                leftAncestors, rightAncestors, depth,
+                leftAncestors!!, rightAncestors!!, depth,
                 listMode, matchBy, result
             )
             return
         }
-        leftAncestors[depth] = left
-        rightAncestors[depth] = right
+        pushAncestors(left, right, depth)
         val leftRandom = if (left is RandomAccess) left else ArrayList(left)
         val rightRandom = if (right is RandomAccess) right else ArrayList(right)
         val childDepth = depth + 1
-        segKeys[depth] = null
+        setSegKey(depth, null)
 
         if (listMode == ListDiffMode.LCS) {
             // Zero-allocation fast path: skip hash tables and Myers LCS completely when lists are already equal
             if (leftRandom.size == rightRandom.size && listsEqualFast(leftRandom, rightRandom, childDepth)) {
-                leftAncestors[depth] = null
-                rightAncestors[depth] = null
+                popAncestors(depth)
                 return
             }
 
@@ -290,7 +397,7 @@ private class ShallowDiffer(
             // 1. Emit removals using source indices
             for (li in leftRandom.indices) {
                 if (!matchedLeft[li]) {
-                    segIndices[depth] = li
+                    setSegIndex(depth, li)
                     result += JsonDiff(formatPath(childDepth), DiffKind.REMOVED, leftRandom[li], null)
                 }
             }
@@ -298,7 +405,7 @@ private class ShallowDiffer(
             // 2. Emit insertions using post-alignment target indices
             for (rj in rightRandom.indices) {
                 if (!matchedRight[rj]) {
-                    segIndices[depth] = rj
+                    setSegIndex(depth, rj)
                     result += JsonDiff(formatPath(childDepth), DiffKind.INSERTED, null, rightRandom[rj])
                 }
             }
@@ -313,7 +420,7 @@ private class ShallowDiffer(
                 val rj = rIdx[k]
                 val rv = rightRandom[rj]
                 if (lv !== rv) {
-                    segIndices[depth] = rj
+                    setSegIndex(depth, rj)
                     diffValues(lv, rv, childDepth)
                 }
                 k++
@@ -324,7 +431,7 @@ private class ShallowDiffer(
             val maxLen = maxOf(leftSize, rightSize)
             var i = 0
             while (i < maxLen) {
-                segIndices[depth] = i
+                setSegIndex(depth, i)
                 when {
                     i >= leftSize -> result += JsonDiff(formatPath(childDepth), DiffKind.ADDED, null, rightRandom[i])
                     i >= rightSize -> result += JsonDiff(formatPath(childDepth), DiffKind.REMOVED, leftRandom[i], null)
@@ -346,8 +453,7 @@ private class ShallowDiffer(
             }
         }
 
-        leftAncestors[depth] = null
-        rightAncestors[depth] = null
+        popAncestors(depth)
     }
 
     private fun listsEqualFast(left: List<*>, right: List<*>, childDepth: Int): Boolean {

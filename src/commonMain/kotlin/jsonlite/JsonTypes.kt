@@ -50,9 +50,10 @@ data class JsonParseOptions(
 )
 
 /**
- * Thrown when a JSON string violates RFC 8259 syntax or exceeds the nesting limit.
+ * Thrown when a JSON input violates RFC 8259 syntax, contains invalid UTF-8 bytes, or exceeds the nesting limit.
  *
- * @property position Zero-based character index where parsing failed.
+ * @property position Zero-based character index (for [String] inputs) or relative byte offset
+ * (for [ByteArray] inputs) where parsing failed.
  */
 class JsonParseException(
     message: String,
@@ -91,7 +92,7 @@ object Json {
     /**
      * Parses a JSON string whose top-level value must be a JSON object (`{ ... }`).
      *
-     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and runs iteratively on the heap.
+     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and uses hybrid shallow/iterative traversal.
      *
      * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an object.
      */
@@ -103,9 +104,76 @@ object Json {
         parseJsonObjectImpl(json, JsonParseOptions(maxDepth = maxDepth))
 
     /**
+     * Parses a UTF-8 [ByteArray] whose top-level value must be a JSON object (`{ ... }`) directly
+     * without decoding the entire payload into an intermediate [String].
+     *
+     * Accepts an optional leading 3-byte UTF-8 BOM (`EF BB BF`) and validates all multi-byte UTF-8
+     * sequences strictly per RFC 3629.
+     *
+     * @throws JsonParseException if the input is malformed, contains invalid UTF-8, exceeds `maxDepth`,
+     * or is not an object (`position` is a zero-based byte offset).
+     */
+    fun parseObject(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions()): JMMap =
+        parseJsonObjectUtf8Impl(bytes, 0, bytes.size, options)
+
+    /**
+     * Parses a UTF-8 [ByteArray] slice `[offset, offset + length)` whose top-level value must be
+     * a JSON object (`{ ... }`), ideal for pooled network or I/O buffers without slicing first.
+     *
+     * @throws IndexOutOfBoundsException if [offset] or [length] are out of range for [bytes].
+     * @throws JsonParseException if the slice is malformed, contains invalid UTF-8, exceeds `maxDepth`,
+     * or is not an object (`position` is a byte offset relative to [offset]).
+     */
+    fun parseObject(
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        options: JsonParseOptions = JsonParseOptions()
+    ): JMMap = parseJsonObjectUtf8Impl(bytes, offset, length, options)
+
+    /**
+     * Parses a JSON string as a top-level JSON object, returning `null` if the input is malformed,
+     * exceeds `maxDepth`, or is not an object.
+     */
+    fun parseObjectOrNull(json: String, options: JsonParseOptions = JsonParseOptions()): JMMap? =
+        try {
+            parseJsonObjectImpl(json, options)
+        } catch (_: JsonParseException) {
+            null
+        }
+
+    /**
+     * Parses a UTF-8 [ByteArray] as a top-level JSON object, returning `null` if the input is
+     * malformed, contains invalid UTF-8, exceeds `maxDepth`, or is not an object.
+     */
+    fun parseObjectOrNull(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions()): JMMap? =
+        try {
+            parseJsonObjectUtf8Impl(bytes, 0, bytes.size, options)
+        } catch (_: JsonParseException) {
+            null
+        }
+
+    /**
+     * Parses a UTF-8 [ByteArray] slice `[offset, offset + length)` as a top-level JSON object,
+     * returning `null` on [JsonParseException].
+     *
+     * @throws IndexOutOfBoundsException if [offset] or [length] are out of range for [bytes].
+     */
+    fun parseObjectOrNull(
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        options: JsonParseOptions = JsonParseOptions()
+    ): JMMap? = try {
+        parseJsonObjectUtf8Impl(bytes, offset, length, options)
+    } catch (_: JsonParseException) {
+        null
+    }
+
+    /**
      * Parses a JSON string whose top-level value must be a JSON array (`[ ... ]`).
      *
-     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and runs iteratively on the heap.
+     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and uses hybrid shallow/iterative traversal.
      *
      * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an array.
      */
@@ -117,9 +185,73 @@ object Json {
         parseJsonArrayImpl(json, JsonParseOptions(maxDepth = maxDepth))
 
     /**
+     * Parses a UTF-8 [ByteArray] whose top-level value must be a JSON array (`[ ... ]`) directly
+     * without decoding the entire payload into an intermediate [String].
+     *
+     * @throws JsonParseException if the input is malformed, contains invalid UTF-8, exceeds `maxDepth`,
+     * or is not an array (`position` is a zero-based byte offset).
+     */
+    fun parseArray(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions()): MutableList<Any?> =
+        parseJsonArrayUtf8Impl(bytes, 0, bytes.size, options)
+
+    /**
+     * Parses a UTF-8 [ByteArray] slice `[offset, offset + length)` whose top-level value must be
+     * a JSON array (`[ ... ]`), ideal for pooled network or I/O buffers without slicing first.
+     *
+     * @throws IndexOutOfBoundsException if [offset] or [length] are out of range for [bytes].
+     * @throws JsonParseException if the slice is malformed, contains invalid UTF-8, exceeds `maxDepth`,
+     * or is not an array (`position` is a byte offset relative to [offset]).
+     */
+    fun parseArray(
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        options: JsonParseOptions = JsonParseOptions()
+    ): MutableList<Any?> = parseJsonArrayUtf8Impl(bytes, offset, length, options)
+
+    /**
+     * Parses a JSON string as a top-level JSON array, returning `null` if the input is malformed,
+     * exceeds `maxDepth`, or is not an array.
+     */
+    fun parseArrayOrNull(json: String, options: JsonParseOptions = JsonParseOptions()): MutableList<Any?>? =
+        try {
+            parseJsonArrayImpl(json, options)
+        } catch (_: JsonParseException) {
+            null
+        }
+
+    /**
+     * Parses a UTF-8 [ByteArray] as a top-level JSON array, returning `null` if the input is
+     * malformed, contains invalid UTF-8, exceeds `maxDepth`, or is not an array.
+     */
+    fun parseArrayOrNull(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions()): MutableList<Any?>? =
+        try {
+            parseJsonArrayUtf8Impl(bytes, 0, bytes.size, options)
+        } catch (_: JsonParseException) {
+            null
+        }
+
+    /**
+     * Parses a UTF-8 [ByteArray] slice `[offset, offset + length)` as a top-level JSON array,
+     * returning `null` on [JsonParseException].
+     *
+     * @throws IndexOutOfBoundsException if [offset] or [length] are out of range for [bytes].
+     */
+    fun parseArrayOrNull(
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        options: JsonParseOptions = JsonParseOptions()
+    ): MutableList<Any?>? = try {
+        parseJsonArrayUtf8Impl(bytes, offset, length, options)
+    } catch (_: JsonParseException) {
+        null
+    }
+
+    /**
      * Parses any valid RFC 8259 JSON value (object, array, string, number, boolean, or `null`).
      *
-     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and runs iteratively on the heap.
+     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and uses hybrid shallow/iterative traversal.
      *
      * @throws JsonParseException if the input is malformed or exceeds `maxDepth`.
      */
@@ -129,6 +261,31 @@ object Json {
     /** Convenience overload specifying only [maxDepth]. */
     fun parseAny(json: String, maxDepth: Int): Any? =
         parseJsonAnyImpl(json, JsonParseOptions(maxDepth = maxDepth))
+
+    /**
+     * Parses any valid RFC 8259 JSON value directly from a UTF-8 [ByteArray] without decoding
+     * the entire payload into an intermediate [String].
+     *
+     * @throws JsonParseException if the input is malformed, contains invalid UTF-8, or exceeds `maxDepth`
+     * (`position` is a zero-based byte offset).
+     */
+    fun parseAny(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions()): Any? =
+        parseJsonAnyUtf8Impl(bytes, 0, bytes.size, options)
+
+    /**
+     * Parses any valid RFC 8259 JSON value directly from a UTF-8 [ByteArray] slice
+     * `[offset, offset + length)`.
+     *
+     * @throws IndexOutOfBoundsException if [offset] or [length] are out of range for [bytes].
+     * @throws JsonParseException if the slice is malformed, contains invalid UTF-8, or exceeds `maxDepth`
+     * (`position` is a byte offset relative to [offset]).
+     */
+    fun parseAny(
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        options: JsonParseOptions = JsonParseOptions()
+    ): Any? = parseJsonAnyUtf8Impl(bytes, offset, length, options)
 
     /**
      * Serializes any JSON-compatible value (maps, lists, sets, sequences, arrays, primitives,

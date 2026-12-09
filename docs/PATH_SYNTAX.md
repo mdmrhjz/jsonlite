@@ -21,7 +21,7 @@ All path-accepting APIs (`pick`, typed readers, `list`, `obj`, `objs`, `*List`, 
 | Wildcard projection           | `users[*].name`                        |  Yes (preserves nest)  |              —               |
 | Inclusive slice               | `users[0..2].id`, `users[-2..-1]`      |          Yes           |              —               |
 | Multi-index                   | `users[0, 2, -1].id`                   |          Yes           |              —               |
-| Root-level list               | `objs()` or `[0].title` (`withJson`)   |          Yes           |              —               |
+| Root-level list               | `objs()` or `[0].title` (`withJson`)   |          Yes           |  Yes (`MutableList<JMMap>`)  |
 
 ---
 
@@ -66,20 +66,20 @@ Given these two root inputs:
 ]
 ```
 
-| Method                                                                                  | On `mapDoc` (`Map`)                                                   | On `listDoc` (`List`)                                          |
-|:----------------------------------------------------------------------------------------|:----------------------------------------------------------------------|:---------------------------------------------------------------|
-| **`pick("")`**                                                                          | `null`                                                                | `null`                                                         |
-| **`list("")`**                                                                          | `null`                                                                | `null`                                                         |
-| **`obj("")` / `str("")` / `int("")` / `long("")` / `dbl("")` / `num("")` / `bool("")`** | `null`                                                                | `null`                                                         |
-| **`objs()` / `objs("")`**                                                               | `[]` *(not a root `List`)*                                            | `[{"id": 1}]` *(filters root `List` for `JMap`s; skips `"x"`)* |
-| **`strList()` / `strList("")`** *(and `intList`..`boolList`)*                           | `[]` *(not a root `List`)*                                            | `["x"]` *(filters root `List` for matching scalars)*           |
-| **`objMap()` / `objMap("")`** *(and `strMap`..`listMap`)*                               | Filters root `Map` for matching entries (`{}` if none match)          | `{}` *(not a root `Map`)*                                      |
-| **`pick("\"\"")` / `pick("''")`**                                                       | `["a", {"id": 2}]` *(reads literal `""` key)*                         | `null` *(a `List` has no map keys)*                            |
-| **`list("\"\"")`**                                                                      | `["a", {"id": 2}]`                                                    | `null`                                                         |
-| **`objs("\"\"")` / `strList("\"\"")`**                                                  | Filters `mapDoc[""]` (`[{"id": 2}]` / `["a"]`)                        | `[]`                                                           |
-| **`objMap("\"\"")`** *(and `strMap`..`listMap`)*                                        | Filters `mapDoc[""]` if it is a `Map` (`{}` here since it's a `List`) | `{}`                                                           |
-| **`putAt("", v)` / `removeAt("")`**                                                     | Throws `IllegalArgumentException`                                     | *(N/A — only on `JMMap`)*                                      |
-| **`putAt("\"\"", v)` / `removeAt("\"\"")`**                                             | Writes / removes literal `""` key                                     | *(N/A — only on `JMMap`)*                                      |
+| Method                                                                                  | On `mapDoc` (`Map`)                                                   | On `listDoc` (`List`)                                                                |
+|:----------------------------------------------------------------------------------------|:----------------------------------------------------------------------|:-------------------------------------------------------------------------------------|
+| **`pick("")`**                                                                          | `null`                                                                | `null`                                                                               |
+| **`list("")`**                                                                          | `null`                                                                | `null`                                                                               |
+| **`obj("")` / `str("")` / `int("")` / `long("")` / `dbl("")` / `num("")` / `bool("")`** | `null`                                                                | `null`                                                                               |
+| **`objs()` / `objs("")`**                                                               | `[]` *(not a root `List`)*                                            | `[{"id": 1}]` *(filters root `List` for `JMap`s; skips `"x"`)*                       |
+| **`strList()` / `strList("")`** *(and `intList`..`boolList`)*                           | `[]` *(not a root `List`)*                                            | `["x"]` *(filters root `List` for matching scalars)*                                 |
+| **`objMap()` / `objMap("")`** *(and `strMap`..`listMap`)*                               | Filters root `Map` for matching entries (`{}` if none match)          | `{}` *(not a root `Map`)*                                                            |
+| **`pick("\"\"")` / `pick("''")`**                                                       | `["a", {"id": 2}]` *(reads literal `""` key)*                         | `null` *(a `List` has no map keys)*                                                  |
+| **`list("\"\"")`**                                                                      | `["a", {"id": 2}]`                                                    | `null`                                                                               |
+| **`objs("\"\"")` / `strList("\"\"")`**                                                  | Filters `mapDoc[""]` (`[{"id": 2}]` / `["a"]`)                        | `[]`                                                                                 |
+| **`objMap("\"\"")`** *(and `strMap`..`listMap`)*                                        | Filters `mapDoc[""]` if it is a `Map` (`{}` here since it's a `List`) | `{}`                                                                                 |
+| **`putAt("", v)` / `removeAt("")`**                                                     | Throws `IllegalArgumentException`                                     | Throws `IllegalArgumentException` *(on `MutableList<JMMap>`; must start with index)* |
+| **`putAt("\"\"", v)` / `removeAt("\"\"")`**                                             | Writes / removes literal `""` key                                     | Throws `IllegalArgumentException` *(on `MutableList<JMMap>`; must start with index)* |
 
 ---
 
@@ -226,7 +226,7 @@ Like `objs(path)` and `*List(path)`, `*Map` views skip `null` and mismatched val
 
 ---
 
-## 5. Pre-Compiled Paths (`JsonPath.compile`)
+## 5. Pre-Compiled & Dynamic Paths (`JsonPath.compile`, `JsonPath.quote`, `JsonPath.of`)
 
 Unquoted paths (`org.users[0].name`) already walk in a single pass. When running complex quoted, escaped, wildcard, or slice paths inside tight loops—or when you want upfront syntax validation—compile the path once with `JsonPath.compile(...)`:
 
@@ -238,7 +238,15 @@ val ports = snapshots.mapNotNull { portPath.int(it) }
 val tags  = tagsPath.strList(snapshots.first())
 ```
 
-`JsonPath` is immutable and thread-safe, throws `IllegalArgumentException` on empty or malformed paths, and exposes `pick`, `str`..`obj`, `objs`, `*List`, and `*Map` directly.
+When building paths from runtime keys (IP addresses, tenant IDs, emails, or untrusted input), use `JsonPath.quote(key)` or `JsonPath.of(...)` to avoid path injection and manual escaping:
+
+```kotlin
+val hostPath = JsonPath.of("hosts", runtimeHostIp, "ports", 0) // hosts."192.168.1.1".ports[0]
+val port     = doc.int(hostPath)
+val escaped  = "hosts.${JsonPath.quote(runtimeHostIp)}.port"
+```
+
+`JsonPath` is immutable and thread-safe, throws `IllegalArgumentException` on empty or malformed paths, and exposes `pick`, `str`..`obj`, `objs`, `*List`, and `*Map` directly. `JsonPath.quote` returns simple keys unchanged with zero allocation.
 
 ---
 
@@ -246,7 +254,7 @@ val tags  = tagsPath.strList(snapshots.first())
 
 Write operations use the exact same key and index syntax (including negative indices), with two rules:
 
-1. `JMMap.putAt` and `JMMap.removeAt` paths must start with a map key (not `[0]`).
+1. `JMMap.putAt` / `JMMap.removeAt` paths must start with a map key (not `[0]`), while `MutableList<JMMap>.putAt` / `removeAt` paths must start with an array index (`[0]`, `[-1]`).
 2. Read-only projections (`[*]`, `[0..1]`, `[0,1]`) are rejected with `IllegalArgumentException`.
 
 ```kotlin

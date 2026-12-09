@@ -8,11 +8,15 @@ import java.util.Locale
 import kotlin.time.measureTime
 
 @Volatile
-private var blackhole: Any? = null
+private var objBlackhole: Any? = null
+
+@Volatile
+private var longBlackhole: Long = 0L
 
 object BenchDefaults {
-    // Quick defaults when clicking Run directly in IntelliJ (overridden by CLI args in `benchAll`)
-    val suites: Set<Int> = emptySet()      // empty = run all 11 suites
+    // Quick defaults when clicking Run directly in IntelliJ (overridden by CLI args / -P properties in `benchAll`)
+    val profiles: Set<String> = emptySet() // empty = run all profiles: tiny, medium, utf8, large
+    val suites: Set<Int> = emptySet()      // empty = run all suites in active profiles
     val targets: Set<String> = emptySet()  // empty = run all targets in this JVM
     val warmupMs: Long = 600L
     val batches: Int = 5
@@ -23,6 +27,7 @@ fun main(args: Array<String>) {
     var outFile: File? = null
     var label = System.getProperty("jsonlite.bench.label") ?: "jsonlite (local)"
     var targetFilter = BenchDefaults.targets
+    var profileFilter = BenchDefaults.profiles
     var suiteFilter = BenchDefaults.suites
     var warmupMs = BenchDefaults.warmupMs
     var batches = BenchDefaults.batches
@@ -38,6 +43,12 @@ fun main(args: Array<String>) {
                     .filter { it.isNotEmpty() }
                     .toSet()
             }
+            arg.startsWith("--profiles=") -> {
+                profileFilter = arg.substringAfter("=").split(",")
+                    .map { it.trim().lowercase() }
+                    .filter { it.isNotEmpty() && it != "all" }
+                    .toSet()
+            }
             arg.startsWith("--suites=") -> {
                 suiteFilter = arg.substringAfter("=").split(",")
                     .mapNotNull { it.trim().toIntOrNull() }
@@ -48,39 +59,63 @@ fun main(args: Array<String>) {
         }
     }
 
-    val (rawJson, joinJson) = PayloadGenerator.loadOrGenerate(dataDir)
+    val payloads = PayloadGenerator.loadOrGenerate(dataDir)
 
     val allFactories = linkedMapOf<String, () -> BenchTarget>(
-        "jsonlite" to { JsonliteTarget(label, rawJson, joinJson) },
-        "jackson-map" to { JacksonMapTarget(rawJson, joinJson) },
-        "jackson-dto" to { JacksonDtoTarget(rawJson, joinJson) },
-        "kotlinx-elem" to { KotlinxElementTarget(rawJson, joinJson) },
-        "kotlinx-dto" to { KotlinxDtoTarget(rawJson, joinJson) },
-        "gson-map" to { GsonMapTarget(rawJson, joinJson) },
-        "org-json" to { OrgJsonTarget(rawJson, joinJson) }
+        "jsonlite" to { JsonliteTarget(label, payloads) },
+        "jackson-map" to { JacksonMapTarget(payloads) },
+        "jackson-dto" to { JacksonDtoTarget(payloads) },
+        "kotlinx-elem" to { KotlinxElementTarget(payloads) },
+        "kotlinx-dto" to { KotlinxDtoTarget(payloads) },
+        "gson-map" to { GsonMapTarget(payloads) },
+        "org-json" to { OrgJsonTarget(payloads) }
     )
 
     val activeNames = if (targetFilter.isEmpty()) allFactories.keys else allFactories.keys.filter { it in targetFilter }
     val targets = activeNames.map { allFactories.getValue(it).invoke() }
 
-    // Behavioral parity verification against jsonlite reference (semantic JSON equality)
-    val ref = JsonliteTarget("ref", rawJson, joinJson)
-    val refDoc = Json.parseObject(rawJson)
+    // -------------------------------------------------------------------------
+    // Full Behavioral Parity Verification across ALL 4 profiles (semantic JSON equality)
+    // -------------------------------------------------------------------------
+    val ref = JsonliteTarget("ref", payloads)
+    val refTinyDoc = Json.parseObject(payloads.tinyJson)
+    val refMediumDoc = Json.parseObject(payloads.mediumJson)
+    val refUtf8Doc = Json.parseObject(payloads.utf8Json)
+    val refLargeDoc = Json.parseObject(payloads.largeJson)
     val refFullScan = ref.fullScanAndAggregate()
     val refPaths = ref.nestedAndWildcardPaths()
     val refQuoted = ref.quotedPathLoop()
     val refScalar = ref.typedScalarArraySum()
     val refJoin = Json.parseAny(ref.lazyJoinTop5())
-    val verifySink = StringBuilder(rawJson.length + 64)
+    val verifySink = StringBuilder(payloads.largeJson.length + 64)
 
     for (t in targets) {
+        // Tiny parity (String, UTF-8 ByteArray, Serialize)
+        check(Json.equals(Json.parseAny(t.serializeTiny()), refTinyDoc)) { "${t.name} tiny serialize mismatch" }
+        check(Json.equals(Json.parseAny(t.serializeParsed(t.parseTinyBytes(payloads.tinyBytes))), refTinyDoc)) {
+            "${t.name} tiny UTF-8 byte parse mismatch"
+        }
+        // Medium parity
+        check(Json.equals(Json.parseAny(t.serializeMedium()), refMediumDoc)) { "${t.name} medium serialize mismatch" }
+        check(Json.equals(Json.parseAny(t.serializeParsed(t.parseMediumBytes(payloads.mediumBytes))), refMediumDoc)) {
+            "${t.name} medium UTF-8 byte parse mismatch"
+        }
+        // Multilingual UTF-8 + escapes parity
+        check(Json.equals(Json.parseAny(t.serializeUtf8()), refUtf8Doc)) { "${t.name} utf8 serialize mismatch" }
+        check(Json.equals(Json.parseAny(t.serializeParsed(t.parseUtf8Bytes(payloads.utf8Bytes))), refUtf8Doc)) {
+            "${t.name} utf8 UTF-8 byte parse mismatch"
+        }
+        // Large parity (Serialize, UTF-8 bytes, Streaming, Queries, Views, Join)
+        check(Json.equals(Json.parseAny(t.serializeLarge()), refLargeDoc)) { "${t.name} large serialize mismatch" }
+        check(Json.equals(Json.parseAny(t.serializeParsed(t.parseLargeBytes(payloads.largeBytes))), refLargeDoc)) {
+            "${t.name} large UTF-8 byte parse mismatch"
+        }
+        t.streamLargeToAppendable(verifySink)
+        check(Json.equals(Json.parseAny(verifySink.toString()), refLargeDoc)) { "${t.name} stream output mismatch" }
         check(t.fullScanAndAggregate() == refFullScan) { "${t.name} fullScan mismatch" }
         check(t.nestedAndWildcardPaths() == refPaths) { "${t.name} path mismatch" }
         check(t.quotedPathLoop() == refQuoted) { "${t.name} quoted path mismatch" }
         check(t.typedScalarArraySum() == refScalar) { "${t.name} scalar array mismatch" }
-        check(Json.equals(Json.parseAny(t.serialize()), refDoc)) { "${t.name} serialize output mismatch" }
-        t.streamToAppendable(verifySink)
-        check(Json.equals(Json.parseAny(verifySink.toString()), refDoc)) { "${t.name} stream output mismatch" }
         t.lazyJoinTop5()?.let { j ->
             check(Json.equals(Json.parseAny(j), refJoin)) { "${t.name} join mismatch" }
         }
@@ -91,16 +126,55 @@ fun main(args: Array<String>) {
     val warmupNanos = warmupMs * 1_000_000L
     outFile?.parentFile?.mkdirs()
 
-    fun runSuite(id: Int, title: String, opsPerBatch: Int, op: (BenchTarget) -> Any?) {
-        if (suiteFilter.isNotEmpty() && id !in suiteFilter) return
-        val fullTitle = "$id. $title"
+    fun shouldRun(id: Int, profile: String): Boolean {
+        if (profileFilter.isNotEmpty() && profile !in profileFilter) return false
+        if (suiteFilter.isNotEmpty() && id !in suiteFilter) return false
+        return true
+    }
+
+    fun recordAndPrint(
+        fullTitle: String,
+        profile: String,
+        targetName: String,
+        batchUs: DoubleArray,
+        batchKb: DoubleArray,
+        payloadBytes: Int
+    ) {
+        batchUs.sort()
+        batchKb.sort()
+        val mid = batches / 2
+        val medianUs = batchUs[mid]
+        val medianKb = batchKb[mid]
+        val usStr = String.format(Locale.US, "%.2f", medianUs)
+        val kbStr = String.format(Locale.US, "%.2f", medianKb)
+        val mbpsStr = if (payloadBytes > 0 && medianUs > 0.0) {
+            val mbPerSec = (payloadBytes / (1024.0 * 1024.0)) / (medianUs / 1_000_000.0)
+            String.format(Locale.US, "%.1f", mbPerSec)
+        } else {
+            "-"
+        }
+        val extra = if (mbpsStr != "-") " | %7s MB/s".format(Locale.US, mbpsStr) else ""
+        println(String.format(Locale.US, "%-22s | %9s µs/op | %9s KB/op%s", targetName, usStr, kbStr, extra))
+        outFile?.appendText("$fullTitle\t$profile\t$targetName\t$usStr\t$kbStr\t$mbpsStr\n")
+    }
+
+    fun runObjSuite(
+        id: Int,
+        profile: String,
+        title: String,
+        opsPerBatch: Int,
+        payloadBytes: Int = 0,
+        op: (BenchTarget) -> Any?
+    ) {
+        if (!shouldRun(id, profile)) return
+        val fullTitle = "$id. [$profile] $title"
         println("\n=== $fullTitle ===")
         for (target in targets) {
             if (op(target) == null) continue
 
             val warmupStart = System.nanoTime()
             while (System.nanoTime() - warmupStart < warmupNanos) {
-                blackhole = op(target)
+                objBlackhole = op(target)
             }
 
             val batchUs = DoubleArray(batches)
@@ -111,37 +185,163 @@ fun main(args: Array<String>) {
                 val allocBefore = threadBean.getThreadAllocatedBytes(tid)
                 val elapsed = measureTime {
                     repeat(opsPerBatch) {
-                        blackhole = op(target)
+                        objBlackhole = op(target)
                     }
                 }
                 val allocAfter = threadBean.getThreadAllocatedBytes(tid)
                 batchUs[b] = elapsed.inWholeNanoseconds / (opsPerBatch * 1000.0)
                 batchKb[b] = ((allocAfter - allocBefore).coerceAtLeast(0L) / opsPerBatch.toDouble()) / 1024.0
             }
-            batchUs.sort()
-            batchKb.sort()
-            val mid = batches / 2
-            val usStr = String.format(Locale.US, "%.2f", batchUs[mid])
-            val kbStr = String.format(Locale.US, "%.2f", batchKb[mid])
-            println(String.format(Locale.US, "%-14s | %9s µs/op (median) | %9s KB alloc/op", target.name, usStr, kbStr))
-            outFile?.appendText("$fullTitle\t${target.name}\t$usStr\t$kbStr\n")
+            recordAndPrint(fullTitle, profile, target.name, batchUs, batchKb, payloadBytes)
         }
     }
 
-    println("Payload size: ${rawJson.length / 1024} KB (6,000 wide 14-key telemetry events + 20k e-commerce orders)")
+    /** Zero-boxing runner for primitive `Long`-returning read/query suites. */
+    fun runLongSuite(
+        id: Int,
+        profile: String,
+        title: String,
+        opsPerBatch: Int,
+        payloadBytes: Int = 0,
+        supported: (BenchTarget) -> Boolean = { true },
+        op: (BenchTarget) -> Long
+    ) {
+        if (!shouldRun(id, profile)) return
+        if (targets.none(supported)) return
+        val fullTitle = "$id. [$profile] $title"
+        println("\n=== $fullTitle ===")
+        for (target in targets) {
+            if (!supported(target)) continue
 
-    runSuite(1, "Parse JSON String (14-key objects + floats + strings)", 100) { it.parseStandard(rawJson) }
-    runSuite(2, "Serialize to JSON String", 100) { it.serialize() }
-    runSuite(3, "Full Scan & Aggregation", 200) { it.fullScanAndAggregate() }
-    runSuite(4, "Nested Paths + Wildcard Projection (`events[*].statusCode`)", 200) { it.nestedAndWildcardPaths() }
-    runSuite(5, "EXACT Mode Numeric Reads (jsonlite-only)", 500) { it.exactModeReads() }
-    runSuite(6, "DeepCopy + Merge (jsonlite-only)", 100) { it.deepCopyAndMerge() }
-    runSuite(7, "Linear Myers LCS Diff + matchBy (6,000 objects, jsonlite-only)", 100) { it.lcsDiff() }
-    runSuite(8, "Lazy Inner Join + Filter + Top-5 Short-Circuit (20k orders)", 300) { it.lazyJoinTop5() }
-    runSuite(9, "Quoted Path in Hot Loop (`geo.\"region.code\"`)", 200) { it.quotedPathLoop() }
-    runSuite(10, "Typed Scalar List View (`intList` over 6,000 mixed items)", 500) { it.typedScalarArraySum() }
-    runSuite(11, "Streaming Appendable Output", 100) {
-        val sink = StringBuilder(rawJson.length + 64)
-        it.streamToAppendable(sink)
+            var acc = 0L
+            val warmupStart = System.nanoTime()
+            while (System.nanoTime() - warmupStart < warmupNanos) {
+                acc = acc xor op(target)
+            }
+            longBlackhole = acc
+
+            val batchUs = DoubleArray(batches)
+            val batchKb = DoubleArray(batches)
+            for (b in 0 until batches) {
+                System.gc()
+                Thread.sleep(15)
+                var batchAcc = 0L
+                val allocBefore = threadBean.getThreadAllocatedBytes(tid)
+                val elapsed = measureTime {
+                    repeat(opsPerBatch) {
+                        batchAcc = batchAcc xor op(target)
+                    }
+                }
+                val allocAfter = threadBean.getThreadAllocatedBytes(tid)
+                longBlackhole = batchAcc
+                batchUs[b] = elapsed.inWholeNanoseconds / (opsPerBatch * 1000.0)
+                batchKb[b] = ((allocAfter - allocBefore).coerceAtLeast(0L) / opsPerBatch.toDouble()) / 1024.0
+            }
+            recordAndPrint(fullTitle, profile, target.name, batchUs, batchKb, payloadBytes)
+        }
+    }
+
+    val jsonliteTarget = targets.filterIsInstance<JsonliteTarget>().firstOrNull()
+    val utf8ModeLabel = jsonliteTarget?.let {
+        if (it.usesNativeUtf8Bytes) "native UTF-8 ByteArray" else "fallback (decodeToString)"
+    }
+
+    println("==========================================================================")
+    println(" jsonlite Multi-Profile Benchmark (warmup=${warmupMs}ms, batches=$batches)")
+    println("  tiny   : ${payloads.tinyBytes.size} B  (flat 9-field webhook / RPC object)")
+    println("  medium : ${payloads.mediumBytes.size / 1024} KB (${payloads.mediumBytes.size} B — 45 nested catalog items)")
+    println("  utf8   : ${payloads.utf8Bytes.size / 1024} KB (${payloads.utf8Bytes.size} B — 75 Arabic/CJK/Cyrillic/emoji + escapes)")
+    println("  large  : ${payloads.largeBytes.size / 1024} KB (6,000 wide 14-key telemetry events + 20k orders)")
+    if (utf8ModeLabel != null) {
+        println("  jsonlite byte parser: $utf8ModeLabel")
+    }
+    println("==========================================================================")
+
+    // -------------------------------------------------------------------------
+    // Profile 1: TINY (~170 B flat webhook / RPC)
+    // -------------------------------------------------------------------------
+    runObjSuite(1, "tiny", "Parse JSON String (${payloads.tinyBytes.size} B)", 20_000, payloads.tinyBytes.size) {
+        it.parseTinyString(payloads.tinyJson)
+    }
+    runObjSuite(2, "tiny", "Parse UTF-8 ByteArray (${payloads.tinyBytes.size} B)", 20_000, payloads.tinyBytes.size) {
+        it.parseTinyBytes(payloads.tinyBytes)
+    }
+    runObjSuite(3, "tiny", "Serialize to JSON String (${payloads.tinyBytes.size} B)", 20_000, payloads.tinyBytes.size) {
+        it.serializeTiny()
+    }
+    runObjSuite(4, "tiny", "DeepCopy + Merge (jsonlite-only)", 10_000) { it.tinyDeepCopyAndMerge() }
+    runLongSuite(5, "tiny", "Structural Diff (jsonlite-only)", 10_000, supported = { it.supportsJsonliteOnly }) {
+        (it.tinyDiff() ?: 0).toLong()
+    }
+
+    // -------------------------------------------------------------------------
+    // Profile 2: MEDIUM (~14 KB nested REST API response)
+    // -------------------------------------------------------------------------
+    runObjSuite(6, "medium", "Parse JSON String (${payloads.mediumBytes.size / 1024} KB)", 1_000, payloads.mediumBytes.size) {
+        it.parseMediumString(payloads.mediumJson)
+    }
+    runObjSuite(7, "medium", "Parse UTF-8 ByteArray (${payloads.mediumBytes.size / 1024} KB)", 1_000, payloads.mediumBytes.size) {
+        it.parseMediumBytes(payloads.mediumBytes)
+    }
+    runObjSuite(8, "medium", "Serialize to JSON String (${payloads.mediumBytes.size / 1024} KB)", 1_000, payloads.mediumBytes.size) {
+        it.serializeMedium()
+    }
+
+    // -------------------------------------------------------------------------
+    // Profile 3: UTF-8 (~25 KB multilingual Arabic/CJK/emojis + escapes)
+    // -------------------------------------------------------------------------
+    runObjSuite(9, "utf8", "Parse JSON String (${payloads.utf8Bytes.size / 1024} KB multilingual + escapes)", 800, payloads.utf8Bytes.size) {
+        it.parseUtf8String(payloads.utf8Json)
+    }
+    runObjSuite(10, "utf8", "Parse UTF-8 ByteArray (${payloads.utf8Bytes.size / 1024} KB multilingual + escapes)", 800, payloads.utf8Bytes.size) {
+        it.parseUtf8Bytes(payloads.utf8Bytes)
+    }
+    runObjSuite(11, "utf8", "Serialize to JSON String (${payloads.utf8Bytes.size / 1024} KB multilingual + escapes)", 800, payloads.utf8Bytes.size) {
+        it.serializeUtf8()
+    }
+
+    // -------------------------------------------------------------------------
+    // Profile 4: LARGE (2.3 MB telemetry + 20k orders)
+    // -------------------------------------------------------------------------
+    runObjSuite(12, "large", "Parse JSON String (2.3 MB, 6,000 events)", 50, payloads.largeBytes.size) {
+        it.parseLargeString(payloads.largeJson)
+    }
+    runObjSuite(13, "large", "Parse UTF-8 ByteArray (2.3 MB, 6,000 events)", 50, payloads.largeBytes.size) {
+        it.parseLargeBytes(payloads.largeBytes)
+    }
+    runObjSuite(14, "large", "Serialize to JSON String (2.3 MB)", 50, payloads.largeBytes.size) {
+        it.serializeLarge()
+    }
+    // Pre-allocated reusable Appendable isolates pure serializer streaming overhead
+    val reusableSink = StringBuilder(payloads.largeJson.length + 64)
+    runLongSuite(15, "large", "Streaming Output into Reusable Appendable (2.3 MB)", 50, payloads.largeBytes.size) {
+        it.streamLargeToAppendable(reusableSink).toLong()
+    }
+    runObjSuite(16, "large", "Full Scan & Aggregation (6,000 events)", 200) {
+        it.fullScanAndAggregate()
+    }
+    runLongSuite(17, "large", "Nested Paths + Wildcard Projection (`events[*].statusCode`)", 200) {
+        it.nestedAndWildcardPaths()
+    }
+    runLongSuite(18, "large", "Quoted Path in Hot Loop (`geo.\"region.code\"[0]`)", 200) {
+        it.quotedPathLoop()
+    }
+    runLongSuite(19, "large", "Typed Scalar List View (`intList` over 6,000 mixed items)", 2_000) {
+        it.typedScalarArraySum()
+    }
+    runObjSuite(20, "large", "Lazy Inner Join + Filter + Top-5 Short-Circuit (20k orders)", 500) {
+        it.lazyJoinTop5()
+    }
+    runLongSuite(21, "large", "EXACT Mode Numeric Reads (6,000 events, jsonlite-only)", 500, supported = { it.supportsJsonliteOnly }) {
+        it.exactModeReads()
+    }
+    runObjSuite(22, "large", "EXACT Mode Decimal `sumExact` (6,000 decimals, jsonlite-only)", 50) {
+        it.exactDecimalSum()
+    }
+    runObjSuite(23, "large", "DeepCopy + Merge (2.3 MB, jsonlite-only)", 80) {
+        it.largeDeepCopyAndMerge()
+    }
+    runLongSuite(24, "large", "Linear Myers LCS Diff + matchBy (6,000 objects, jsonlite-only)", 60, supported = { it.supportsJsonliteOnly }) {
+        (it.largeLcsDiff() ?: 0).toLong()
     }
 }

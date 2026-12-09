@@ -3064,4 +3064,420 @@ class JsonLiteContractTest {
         assertTrue(compactDeep.contains("\"chars\":[\"X\",\"\\n\"]"))
         assertTrue(compactDeep.contains("\"empty\":[]"))
     }
+
+    // =========================================================================
+    // 18. UTF-8 ByteArray Parser, OrNull, JsonPath.quote/of, Root-Array Mutation,
+    //     ExactDecimalAccumulator, Hybrid Merge & Lazy-Setup Boundaries
+    // =========================================================================
+
+    @Test
+    fun utf8ByteArrayParserMatchesStringParserAcrossCorpusAndSlices() {
+        val samples = listOf(
+            "{}",
+            "[]",
+            "{\"id\":42,\"ok\":true,\"no\":false,\"nil\":null,\"price\":19.95,\"neg\":-0,\"big\":999999999999999999999999999999}",
+            "{\"ar\":\"مرحباً بالعالم 🚀\",\"ja\":\"東京都渋谷区\\n\\\"ビル\\\"\\\\8階\\t会議室\",\"zh\":\"实时同步🎯\",\"ko\":\"결제승인💎\",\"fr\":\"Résumé n°1\"}",
+            "{\"items\":[{\"id\":1,\"k\":\"a\"},{\"id\":2,\"k\":\"b\"},{\"id\":3,\"k\":\"c\"}]}",
+            "{\"escaped\":\"line1\\nline2\\t\\\"q\\\"\\\\slash\\/\\b\\f\\r\\u0041\\uD83D\\uDE00\"}",
+            "{\"\":1,\"a\\nb\":\"مرحبا\\nعالم\"}"
+        )
+
+        for (raw in samples) {
+            val utf8 = raw.encodeToByteArray()
+
+            // Whole-array STANDARD & EXACT parity
+            assertEquals(Json.parseAny(raw), Json.parseAny(utf8), "STANDARD parity for $raw")
+            assertEquals(Json.parseAny(raw, exact), Json.parseAny(utf8, exact), "EXACT parity for $raw")
+
+            // Pooled-buffer non-zero offset slice with surrounding garbage bytes (including invalid UTF-8)
+            val padded = ByteArray(utf8.size + 10) { 0xFF.toByte() }
+            utf8.copyInto(padded, destinationOffset = 5)
+            assertEquals(Json.parseAny(raw), Json.parseAny(padded, 5, utf8.size), "slice STANDARD parity for $raw")
+            assertEquals(Json.parseAny(raw, exact), Json.parseAny(padded, 5, utf8.size, exact), "slice EXACT parity for $raw")
+
+            if (raw.startsWith("{")) {
+                assertEquals(Json.parseObject(raw), Json.parseObject(utf8))
+                assertEquals(Json.parseObject(raw), Json.parseObject(padded, 5, utf8.size))
+            }
+            if (raw.startsWith("[")) {
+                assertEquals(Json.parseArray(raw), Json.parseArray(utf8))
+                assertEquals(Json.parseArray(raw), Json.parseArray(padded, 5, utf8.size))
+            }
+        }
+
+        // 3-byte UTF-8 BOM (EF BB BF) at start of whole array & slice
+        val bomJson = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + "{\"a\":1}".encodeToByteArray()
+        assertEquals(1, Json.parseObject(bomJson)["a"])
+        val bomPadded = byteArrayOf(0x80.toByte(), 0x80.toByte()) + bomJson + byteArrayOf(0xFF.toByte())
+        assertEquals(1, Json.parseObject(bomPadded, 2, bomJson.size)["a"])
+
+        // Unpaired surrogate escapes in UTF-8 bytes respect strictSurrogates
+        val badSurrogate = """{"s":"\uD83D\u0041"}""".encodeToByteArray()
+        assertFailsWith<JsonParseException> { Json.parseObject(badSurrogate) }
+        assertEquals(
+            "\uFFFDA",
+            Json.parseObject(badSurrogate, JsonParseOptions(strictSurrogates = false))["s"]
+        )
+
+        // Slice bounds checks throw IndexOutOfBoundsException (never JsonParseException)
+        val tiny = "{}".encodeToByteArray()
+        assertFailsWith<IndexOutOfBoundsException> { Json.parseObject(tiny, -1, 2) }
+        assertFailsWith<IndexOutOfBoundsException> { Json.parseObject(tiny, 0, -1) }
+        assertFailsWith<IndexOutOfBoundsException> { Json.parseObject(tiny, 1, 2) }
+        assertFailsWith<IndexOutOfBoundsException> { Json.parseObject(tiny, 3, 0) }
+        assertFailsWith<IndexOutOfBoundsException> { Json.parseObjectOrNull(tiny, -1, 2) }
+        assertFailsWith<IndexOutOfBoundsException> { Json.parseArrayOrNull(tiny, 0, 5) }
+
+        // Relative byte offset in JsonParseException.position for slices
+        val sliceBad = "XXXX{\"a\":@}YYYY".encodeToByteArray()
+        val ex = assertFailsWith<JsonParseException> { Json.parseObject(sliceBad, 4, 7) }
+        assertEquals(5, ex.position) // index of '@' within "{\"a\":@}"
+
+        // Depth-64 handoff & maxDepth boundaries on UTF-8 bytes
+        for (d in listOf(63, 64, 65, 128)) {
+            val nestedObj = ("{\"a\":".repeat(d) + "1" + "}".repeat(d)).encodeToByteArray()
+            assertEquals(Json.parseObject(nestedObj.decodeToString()), Json.parseObject(nestedObj))
+            assertFailsWith<JsonParseException> {
+                Json.parseObject(nestedObj, JsonParseOptions(maxDepth = d - 1))
+            }
+            val nestedArr = ("[".repeat(d) + "1" + "]".repeat(d)).encodeToByteArray()
+            assertEquals(Json.parseArray(nestedArr.decodeToString()), Json.parseArray(nestedArr))
+            assertFailsWith<JsonParseException> {
+                Json.parseArray(nestedArr, JsonParseOptions(maxDepth = d - 1))
+            }
+        }
+    }
+
+    @Test
+    fun utf8ByteArrayParserRejectsMalformedRfc3629SequencesStrictly() {
+        fun wrapStringBytes(vararg raw: Int): ByteArray {
+            val out = ByteArray(raw.size + 2)
+            out[0] = '"'.code.toByte()
+            for (i in raw.indices) out[i + 1] = raw[i].toByte()
+            out[out.lastIndex] = '"'.code.toByte()
+            return out
+        }
+
+        val malformedVectors = listOf(
+            // Stray continuation byte
+            wrapStringBytes(0x80) to 1,
+            wrapStringBytes(0xBF) to 1,
+            // Overlong 2-byte encodings (0xC0, 0xC1)
+            wrapStringBytes(0xC0, 0xAF) to 1,
+            wrapStringBytes(0xC1, 0xBF) to 1,
+            // Truncated 2-byte / 3-byte / 4-byte sequences
+            wrapStringBytes(0xC2) to 2, // quote byte fails continuation check at index 2
+            wrapStringBytes(0xE2, 0x82) to 3,
+            wrapStringBytes(0xF0, 0x9F, 0x98) to 4,
+            // Overlong 3-byte (E0 80..9F)
+            wrapStringBytes(0xE0, 0x80, 0x80) to 2,
+            wrapStringBytes(0xE0, 0x9F, 0xBF) to 2,
+            // UTF-16 surrogates encoded in UTF-8 (ED A0..BF)
+            wrapStringBytes(0xED, 0xA0, 0x80) to 2,
+            wrapStringBytes(0xED, 0xBF, 0xBF) to 2,
+            // Overlong 4-byte (F0 80..8F)
+            wrapStringBytes(0xF0, 0x80, 0x80, 0x80) to 2,
+            wrapStringBytes(0xF0, 0x8F, 0xBF, 0xBF) to 2,
+            // Code points above U+10FFFF (F4 90..BF, F5..FF)
+            wrapStringBytes(0xF4, 0x90, 0x80, 0x80) to 2,
+            wrapStringBytes(0xF5, 0x80, 0x80, 0x80) to 1,
+            wrapStringBytes(0xFE) to 1,
+            wrapStringBytes(0xFF) to 1,
+            // Truncated right at end of buffer (no closing quote)
+            byteArrayOf('"'.code.toByte(), 0xC2.toByte()) to 1,
+            byteArrayOf('"'.code.toByte(), 0xE2.toByte(), 0x82.toByte()) to 1,
+            byteArrayOf('"'.code.toByte(), 0xF0.toByte(), 0x9F.toByte(), 0x98.toByte()) to 1,
+            // Stray non-ASCII byte outside string / truncated BOM
+            byteArrayOf(0x80.toByte()) to 0,
+            byteArrayOf(0xEF.toByte(), 0xBB.toByte()) to 0
+        )
+
+        for ((vec, expectedPos) in malformedVectors) {
+            val ex = assertFailsWith<JsonParseException>("should reject malformed UTF-8 vector") {
+                Json.parseAny(vec)
+            }
+            assertEquals(expectedPos, ex.position, "failing byte offset mismatch")
+            assertNull(Json.parseObjectOrNull(vec))
+        }
+
+        // Valid RFC 3629 boundary code points must succeed (U+0080, U+07FF, U+0800, U+D7FF, U+E000, U+FFFF, U+10000, U+10FFFF)
+        val validBoundary = listOf(
+            "\u0080", "\u07FF", "\u0800", "\uD7FF", "\uE000", "\uFFFF",
+            "\uD800\uDC00", "\uDBFF\uDFFF"
+        )
+        for (s in validBoundary) {
+            val json = Json.stringify(s)
+            val bytes = json.encodeToByteArray()
+            assertEquals(s, Json.parseAny(bytes), "valid UTF-8 boundary failed")
+        }
+    }
+
+    @Test
+    fun utf8ParserFuzzMatchesStringParserAndOnlyThrowsJsonParseException() {
+        val r = rng(18)
+        // 1. Round-trip parity on 800 random documents (both direct and offset-sliced)
+        repeat(800) {
+            val doc = randomJson(r, 4)
+            val text = Json.stringify(doc, pretty = r.nextBoolean())
+            val bytes = text.encodeToByteArray()
+            assertEquals(Json.parseAny(text, exact), Json.parseAny(bytes, exact), "EXACT byte parity")
+            assertEquals(Json.parseAny(text), Json.parseAny(bytes), "STANDARD byte parity")
+
+            val padLeft = r.nextInt(0, 7)
+            val padded = ByteArray(padLeft + bytes.size + 3) { 0xFF.toByte() }
+            bytes.copyInto(padded, padLeft)
+            assertEquals(Json.parseAny(text, exact), Json.parseAny(padded, padLeft, bytes.size, exact), "slice parity")
+        }
+
+        // 2. 2,000 raw byte mutations must only ever produce a valid value or JsonParseException with in-range position
+        repeat(2000) {
+            val base = Json.stringify(randomJson(r, 3)).encodeToByteArray()
+            val mutated = base.copyOf()
+            if (mutated.isNotEmpty()) {
+                repeat(r.nextInt(1, 4)) {
+                    mutated[r.nextInt(mutated.size)] = r.nextInt(0, 256).toByte()
+                }
+            }
+            try {
+                val v = Json.parseAny(mutated, exact)
+                val re = Json.stringify(v)
+                assertEquals(re, Json.stringify(Json.parseAny(re.encodeToByteArray(), exact)))
+            } catch (e: JsonParseException) {
+                assertTrue(e.position in 0..mutated.size, "byte position ${e.position} out of range 0..${mutated.size}")
+            }
+        }
+    }
+
+    @Test
+    fun parseObjectOrNullAndParseArrayOrNullBehaveConsistently() {
+        assertEquals<JMap?>(mapOf("a" to 1), Json.parseObjectOrNull("""{"a":1}"""))
+        assertEquals<JMap?>(mapOf("a" to 1), Json.parseObjectOrNull("""{"a":1}""".encodeToByteArray()))
+        val slicedObj = "zz{\"a\":1}zz".encodeToByteArray()
+        assertEquals<JMap?>(mapOf("a" to 1), Json.parseObjectOrNull(slicedObj, 2, 7))
+
+        assertNull(Json.parseObjectOrNull("""{"a":}"""))
+        assertNull(Json.parseObjectOrNull("""[1,2]"""))
+        assertNull(Json.parseObjectOrNull("null"))
+        assertNull(Json.parseObjectOrNull("""{"a":1}""", JsonParseOptions(maxDepth = 0)))
+        assertNull(Json.parseObjectOrNull("""[1,2]""".encodeToByteArray()))
+        assertNull(Json.parseObjectOrNull(slicedObj, 2, 6))
+
+        assertEquals<List<Any?>?>(listOf(1, 2), Json.parseArrayOrNull("""[1,2]"""))
+        assertEquals<List<Any?>?>(listOf(1, 2), Json.parseArrayOrNull("""[1,2]""".encodeToByteArray()))
+        val slicedArr = "zz[1,2]zz".encodeToByteArray()
+        assertEquals<List<Any?>?>(listOf(1, 2), Json.parseArrayOrNull(slicedArr, 2, 5))
+
+        assertNull(Json.parseArrayOrNull("""[1,]"""))
+        assertNull(Json.parseArrayOrNull("""{"a":1}"""))
+        assertNull(Json.parseArrayOrNull("null"))
+        assertNull(Json.parseArrayOrNull("""[1,2]""", JsonParseOptions(maxDepth = 0)))
+        assertNull(Json.parseArrayOrNull("""{"a":1}""".encodeToByteArray()))
+        assertNull(Json.parseArrayOrNull(slicedArr, 2, 4))
+    }
+
+    @Test
+    fun jsonPathQuoteAndOfPreventPathInjectionAndRoundTrip() {
+        // Simple keys return the exact same String instance (zero allocation)
+        val simple = "hostName_1"
+        assertSame(simple, JsonPath.quote(simple))
+        assertSame(simple, JsonPath.of(simple))
+
+        // Special keys are quoted and escaped identically to diff/walk paths
+        assertEquals("\"\"", JsonPath.quote(""))
+        assertEquals("\"192.168.1.1\"", JsonPath.quote("192.168.1.1"))
+        assertEquals("\"a\\\"b\\\\c\\nd\"", JsonPath.quote("a\"b\\c\nd"))
+        assertEquals("\"k\\u0000z\"", JsonPath.quote("k\u0000z"))
+
+        assertEquals("""hosts."192.168.1.1".ports[0]""", JsonPath.of("hosts", "192.168.1.1", "ports", 0))
+        assertEquals("""[0]."a.b"[-1]""", JsonPath.of(0, "a.b", -1))
+        assertEquals("[2]", JsonPath.of(2))
+
+        // Injection-resistant round-trip: malicious runtime key cannot escape into sibling path
+        val hostileKey = """192.168.1.1"].admin."x"""
+        val dynamicPath = JsonPath.of("hosts", hostileKey, "ports", 0)
+        val doc: JMMap = LinkedHashMap()
+        doc.putAt(dynamicPath, 8443)
+        assertEquals(8443, doc.int(dynamicPath))
+        assertEquals(8443, JsonPath.compile(dynamicPath).int(doc))
+        assertNull(doc.pick("hosts.\"192.168.1.1\""))
+
+        doc.removeAt(dynamicPath)
+        assertEquals(emptyList<Any?>(), doc.list(JsonPath.of("hosts", hostileKey, "ports")))
+
+        // Invalid JsonPath.of arguments throw IllegalArgumentException
+        assertFailsWith<IllegalArgumentException> { JsonPath.of() }
+        assertFailsWith<IllegalArgumentException> { JsonPath.of("a", 1L) }
+        assertFailsWith<IllegalArgumentException> { JsonPath.of("a", true) }
+    }
+
+    @Test
+    fun mutableObjectListPutAtAndRemoveAtEnforceStrictRootGuards() {
+        val nodes: MutableList<JMMap> = mutableListOf(
+            shape { "id" to "n1"; "port" to 8080; "tags" to mutableListOf("a", "b") },
+            shape { "id" to "n2"; "port" to 8080 }
+        )
+
+        // Nested updates, negative root index, nested list auto-padding, and depth-0 append/replace
+        nodes.putAt("[0].port", 8443)
+        nodes.putAt("[-1].region", "eu-west-1")
+        nodes.putAt("[1].tags[2]", "padded-nested-ok")
+        nodes.putAt("[2]", mapOf("id" to "n3", "port" to 443)) // append at size (immutable Map promoted to JMMap)
+        nodes.putAt("[-1].port", 9443)
+
+        assertEquals(3, nodes.size)
+        assertEquals(8443, nodes[0].int("port"))
+        assertEquals("eu-west-1", nodes[1].str("region"))
+        assertEquals(listOf<Any?>(null, null, "padded-nested-ok"), nodes[1].list("tags"))
+        assertEquals(9443, nodes[2].int("port"))
+
+        // Strict rejections leave list untouched (atomic)
+        val snap = nodes.toJsonString()
+        assertFailsWith<IllegalStateException> { nodes.putAt("[0]", "not-an-object") }
+        assertFailsWith<IllegalStateException> { nodes.putAt("[0]", null) }
+        assertFailsWith<IllegalStateException> { nodes.putAt("[3]", 123) }
+        assertFailsWith<IndexOutOfBoundsException> { nodes.putAt("[5]", shape { "id" to "gap" }) }
+        assertFailsWith<IndexOutOfBoundsException> { nodes.putAt("[3].port", 80) }
+        assertFailsWith<IndexOutOfBoundsException> { nodes.putAt("[-5].port", 80) }
+        assertFailsWith<IllegalArgumentException> { nodes.putAt("key", 1) }
+        assertFailsWith<IllegalArgumentException> { nodes.putAt("[*].port", 80) }
+        assertFailsWith<IllegalArgumentException> { nodes.removeAt("key") }
+        assertEquals(snap, nodes.toJsonString())
+
+        // Root & nested removeAt
+        nodes.removeAt("[0].tags[1]")
+        assertEquals(listOf("a"), nodes[0].strList("tags"))
+        nodes.removeAt("[-1]")
+        assertEquals(2, nodes.size)
+        nodes.removeAt("[99]") // out-of-bounds remove is safe no-op
+        assertEquals(2, nodes.size)
+    }
+
+    @Test
+    fun exactDecimalAccumulatorMatchesPairwiseAdditionAcrossAllEdgeCases() {
+        // 1. Deterministic fuzz comparing sum() / sumExact() / sumExactOf() against pairwise JsonNumber.plus
+        val r = rng(19)
+        val tokens = listOf(
+            "0", "-0", "0.000", "1", "-1", "19.95", "0.05", "-20.00", "0.425", "1e2", "1e-2",
+            "1.50", "-1.50", "9223372036854775807", "-9223372036854775808",
+            "9223372036854775808", "-9223372036854775809",
+            "999999999999999999999999999999", "0.000000000000000000001", "1e25", "-1e25", "12.3400"
+        )
+        repeat(500) {
+            val seq = List(r.nextInt(0, 12)) { JsonNumber(tokens[r.nextInt(tokens.size)]) }
+            var expected = JsonNumber.ZERO
+            for (n in seq) expected += n
+
+            assertEquals(expected, seq.sum(), "Iterable.sum mismatch on $seq")
+            assertEquals(expected, seq.asSequence().sum(), "Sequence.sum mismatch on $seq")
+
+            val rows: List<JMap> = seq.map { mapOf("v" to it) }
+            assertEquals(expected, rows.sumExact("v"), "Iterable.sumExact mismatch on $seq")
+            assertEquals(expected, rows.asSequence().sumExact("v"), "Sequence.sumExact mismatch on $seq")
+            assertEquals(expected, rows.sumExactOf { it.num("v") }, "sumExactOf mismatch on $seq")
+        }
+
+        // 2. Large 6,000-row exact decimal sum stays in scaled-Long fast path with exact scale
+        val sixK = List<JMap>(6_000) { mapOf("cpu" to JsonNumber("0.425")) }
+        assertEquals(JsonNumber("2550.000"), sixK.sumExact("cpu"))
+
+        // 3. Extreme exponent safety limit still throws IllegalArgumentException
+        assertFailsWith<IllegalArgumentException> {
+            listOf(JsonNumber("1e999999999"), JsonNumber("1")).sum()
+        }
+        assertFailsWith<IllegalArgumentException> {
+            listOf<JMap>(mapOf("v" to JsonNumber("0e99999999999999999999"))).sumExact("v")
+        }
+    }
+
+    @Test
+    fun hybridMergeWithDepth64HandoffAndDirectViewIteratorContracts() {
+        // 1. Hybrid mergeWith across exact depth 0, 1, 2, 63, 64, 65, 128 boundaries (both deepCopy & ignoreNulls modes)
+        for (d in listOf(1, 2, 3, 63, 64, 65, 128)) {
+            val base = deepMap(d, 1)
+            val over = deepMap(d, 2)
+            assertEquals(over, base.mergeWith(over, deepCopy = true), "mergeWith(deepCopy=true) at depth $d")
+            assertEquals(over, base.mergeWith(over, deepCopy = false), "mergeWith(deepCopy=false) at depth $d")
+            assertEquals(base, base.mergeWith(deepMap(d, null), ignoreNulls = true), "ignoreNulls at depth $d")
+        }
+
+        // Cross-boundary cycle detection in hybrid mergeWith: ancestor at depth 2 referenced at depth 70
+        val baseDeep = deepMap(72, 1)
+        val cycOver = linkedMapOf<String, Any?>()
+        val lvl2 = linkedMapOf<String, Any?>()
+        cycOver["a"] = linkedMapOf<String, Any?>("a" to lvl2)
+        var cur = lvl2
+        repeat(68) {
+            val next = linkedMapOf<String, Any?>()
+            cur["a"] = next
+            cur = next
+        }
+        cur["a"] = lvl2
+        assertFailsWith<IllegalArgumentException> { baseDeep.mergeWith(cycOver, deepCopy = true) }
+        assertFailsWith<IllegalArgumentException> { baseDeep.mergeWith(cycOver, deepCopy = false) }
+        assertFailsWith<IllegalArgumentException> { emptyMap<String, Any?>().mergeWith(cycOver, ignoreNulls = true) }
+
+        // 2. Lazy depth-0/1 -> depth-2 transition & unwind in ShallowDiffer / ShallowSerializer / deepCopy
+        val shallowDepth2Left = shape { "a.b" to 1 }
+        val shallowDepth2Right = shape { "a.b" to 2 }
+        assertEquals(listOf(JsonDiff("a.b", DiffKind.CHANGED, 1, 2)), shallowDepth2Left.diff(shallowDepth2Right))
+
+        val mixedDepthLeft = shape {
+            "flat" to 1
+            "deep.a.b" to 10
+            "afterDeep" to 2
+            "arr" to listOf(shape { "x" to 1 })
+        }
+        val mixedDepthRight = shape {
+            "flat" to 100
+            "deep.a.b" to 20
+            "afterDeep" to 200
+            "arr" to listOf(shape { "x" to 2 })
+        }
+        val diffs = mixedDepthLeft.diff(mixedDepthRight, ListDiffMode.INDEX)
+        assertEquals(
+            setOf("flat", "deep.a.b", "afterDeep", "arr[0].x"),
+            diffs.map { it.path }.toSet()
+        )
+        assertEquals(mixedDepthRight, mixedDepthLeft.deepCopy().applyDiff(diffs))
+        assertEquals(mixedDepthRight, Json.parseObject(mixedDepthRight.toJsonString()))
+
+        // 3. Direct view Iterator contracts (next without hasNext, repeated hasNext, NoSuchElementException)
+        class SeqList<E>(private val backing: List<E>) : AbstractList<E>() {
+            override val size: Int get() = backing.size
+            override fun get(index: Int): E = backing[index]
+        }
+        val doc: JMap = linkedMapOf(
+            "raObjs" to listOf(null, mapOf("id" to 1), "skip", mapOf("id" to 2)),
+            "seqObjs" to SeqList<Any?>(listOf("skip", mapOf("id" to 3))),
+            "raInts" to listOf(null, 10, "x", 20),
+            "seqInts" to SeqList<Any?>(listOf("x", 30)),
+            "dict" to linkedMapOf("a" to 1, "bad" to "no", "b" to 2)
+        )
+
+        fun <T> verifyIterator(it: Iterator<T>, expected: List<T>) {
+            val got = ArrayList<T>()
+            if (expected.isNotEmpty()) {
+                // Calling next() without calling hasNext() first must work
+                got += it.next()
+            }
+            while (it.hasNext()) {
+                assertTrue(it.hasNext()) // repeated hasNext() must be idempotent
+                got += it.next()
+            }
+            assertFalse(it.hasNext())
+            assertFailsWith<NoSuchElementException> { it.next() }
+            assertEquals(expected, got)
+        }
+
+        verifyIterator(doc.objs("raObjs").iterator(), listOf(mapOf("id" to 1), mapOf("id" to 2)))
+        verifyIterator(doc.objs("seqObjs").iterator(), listOf(mapOf("id" to 3)))
+        verifyIterator(doc.intList("raInts").iterator(), listOf(10, 20))
+        verifyIterator(doc.intList("seqInts").iterator(), listOf(30))
+        verifyIterator(doc.intMap("dict").entries.iterator().let { eIt ->
+            object : Iterator<Pair<String, Int>> {
+                override fun hasNext() = eIt.hasNext()
+                override fun next() = eIt.next().let { it.key to it.value }
+            }
+        }, listOf("a" to 1, "b" to 2))
+    }
 }

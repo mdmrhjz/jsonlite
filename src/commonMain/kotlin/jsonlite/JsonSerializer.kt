@@ -219,7 +219,11 @@ private class ShallowSerializer(
     private val indent: String,
     private val flushTarget: Appendable?
 ) {
-    private val ancestors = arrayOfNulls<Any>(SHALLOW_SERIALIZE_DEPTH)
+    // Track depths 0 and 1 in scalar fields; allocate the 64-slot ancestor array lazily at depth == 2
+    // so flat and shallow objects pay zero ancestor-array allocation.
+    private var anc0: Any? = null
+    private var anc1: Any? = null
+    private var ancestors: Array<Any?>? = null
     private var indentCache: Array<String?>? = null
     private var maxCachedDepth: Int = 0
 
@@ -255,12 +259,50 @@ private class ShallowSerializer(
     }
 
     private fun checkCycle(container: Any, depth: Int) {
-        var i = 0
-        while (i < depth) {
-            if (ancestors[i] === container) {
+        val arr = ancestors
+        if (arr != null) {
+            var i = 0
+            while (i < depth) {
+                if (arr[i] === container) {
+                    throw IllegalArgumentException("Circular reference detected during JSON serialization")
+                }
+                i++
+            }
+        } else {
+            if (depth >= 1 && anc0 === container) {
                 throw IllegalArgumentException("Circular reference detected during JSON serialization")
             }
-            i++
+            if (depth >= 2 && anc1 === container) {
+                throw IllegalArgumentException("Circular reference detected during JSON serialization")
+            }
+        }
+    }
+
+    private fun pushAncestor(container: Any, depth: Int) {
+        val arr = ancestors
+        if (arr != null) {
+            arr[depth] = container
+        } else if (depth == 0) {
+            anc0 = container
+        } else if (depth == 1) {
+            anc1 = container
+        } else {
+            val fresh = arrayOfNulls<Any>(SHALLOW_SERIALIZE_DEPTH)
+            fresh[0] = anc0
+            fresh[1] = anc1
+            fresh[2] = container
+            ancestors = fresh
+        }
+    }
+
+    private fun popAncestor(depth: Int) {
+        val arr = ancestors
+        if (arr != null) {
+            arr[depth] = null
+        } else if (depth == 0) {
+            anc0 = null
+        } else if (depth == 1) {
+            anc1 = null
         }
     }
 
@@ -280,7 +322,7 @@ private class ShallowSerializer(
 
     fun writeContainer(value: Any, depth: Int) {
         if (depth >= SHALLOW_SERIALIZE_DEPTH) {
-            writeJsonIterative(value, sb, pretty, indent, flushTarget, ancestors, baseDepth = depth)
+            writeJsonIterative(value, sb, pretty, indent, flushTarget, ancestors!!, baseDepth = depth)
             return
         }
         when (value) {
@@ -311,7 +353,7 @@ private class ShallowSerializer(
 
     private fun writeMap(map: Map<*, *>, depth: Int) {
         checkCycle(map, depth)
-        ancestors[depth] = map
+        pushAncestor(map, depth)
         var count = 0
         val childDepth = depth + 1
         val out = sb
@@ -325,7 +367,7 @@ private class ShallowSerializer(
             if (isPretty) appendNewlineIndent(childDepth)
             val keyStr = if (rawKey is String) rawKey else rawKey.toString()
             if (!hasFlush) appendEscapedString(keyStr, out) else appendEscapedStringStreaming(keyStr, out, flushTarget!!)
-            out.append(if (isPretty) ": " else ":")
+            if (isPretty) out.append(": ") else out.append(':')
             val v = entry.value
             if (!hasFlush) {
                 if (!tryAppendScalarFast(v, out)) writeContainer(v!!, childDepth)
@@ -334,7 +376,7 @@ private class ShallowSerializer(
                 flushIfNeeded()
             }
         }
-        ancestors[depth] = null
+        popAncestor(depth)
         if (count == 0) {
             out.append("{}")
         } else {
@@ -351,7 +393,7 @@ private class ShallowSerializer(
                 sb.append("[]")
                 return
             }
-            ancestors[depth] = list
+            pushAncestor(list, depth)
             sb.append('[')
             val childDepth = depth + 1
             var i = 0
@@ -362,7 +404,7 @@ private class ShallowSerializer(
                 if (flushTarget != null) flushIfNeeded()
                 i++
             }
-            ancestors[depth] = null
+            popAncestor(depth)
             if (pretty) appendNewlineIndent(depth)
             sb.append(']')
         } else if (list is RandomAccess) {
@@ -371,7 +413,7 @@ private class ShallowSerializer(
                 sb.append("[]")
                 return
             }
-            ancestors[depth] = list
+            pushAncestor(list, depth)
             sb.append('[')
             val childDepth = depth + 1
             var i = 0
@@ -382,7 +424,7 @@ private class ShallowSerializer(
                 if (flushTarget != null) flushIfNeeded()
                 i++
             }
-            ancestors[depth] = null
+            popAncestor(depth)
             if (pretty) appendNewlineIndent(depth)
             sb.append(']')
         } else {
@@ -396,7 +438,7 @@ private class ShallowSerializer(
             sb.append("[]")
             return
         }
-        ancestors[depth] = container
+        pushAncestor(container, depth)
         sb.append('[')
         val childDepth = depth + 1
         var count = 0
@@ -407,7 +449,7 @@ private class ShallowSerializer(
             writeValue(iter.next(), childDepth)
             if (flushTarget != null) flushIfNeeded()
         }
-        ancestors[depth] = null
+        popAncestor(depth)
         if (pretty) appendNewlineIndent(depth)
         sb.append(']')
     }
@@ -419,7 +461,7 @@ private class ShallowSerializer(
             sb.append("[]")
             return
         }
-        ancestors[depth] = arr
+        pushAncestor(arr, depth)
         sb.append('[')
         val childDepth = depth + 1
         var i = 0
@@ -430,7 +472,7 @@ private class ShallowSerializer(
             if (flushTarget != null) flushIfNeeded()
             i++
         }
-        ancestors[depth] = null
+        popAncestor(depth)
         if (pretty) appendNewlineIndent(depth)
         sb.append(']')
     }
@@ -521,6 +563,33 @@ private fun writeJsonIterative(
     baseDepth: Int
 ) {
     val stack = ArrayList<SerializeFrame>()
+    var cachedIndentDepth = -1
+    var cachedIndentLine = ""
+
+    fun appendDeepIndent(depth: Int) {
+        if (indent.length > MAX_CACHED_INDENT_LEN) {
+            sb.append('\n')
+            repeat(depth) { sb.append(indent) }
+            return
+        }
+        if (depth == cachedIndentDepth) {
+            sb.append(cachedIndentLine)
+            return
+        }
+        val line = if (depth == cachedIndentDepth + 1 && cachedIndentDepth >= 0) {
+            cachedIndentLine + indent
+        } else if (depth == cachedIndentDepth - 1 && cachedIndentDepth > 0) {
+            cachedIndentLine.substring(0, cachedIndentLine.length - indent.length)
+        } else {
+            buildString(1 + depth * indent.length) {
+                append('\n')
+                repeat(depth) { append(indent) }
+            }
+        }
+        cachedIndentDepth = depth
+        cachedIndentLine = line
+        sb.append(line)
+    }
 
     fun flushIfNeeded() {
         if (flushTarget != null && sb.length >= STREAM_FLUSH_THRESHOLD) {
@@ -689,10 +758,7 @@ private fun writeJsonIterative(
 
                     if (frame.count > 0) sb.append(',')
                     frame.count++
-                    if (pretty) {
-                        sb.append('\n')
-                        repeat(totalDepth) { sb.append(indent) }
-                    }
+                    if (pretty) appendDeepIndent(totalDepth)
                     val rawKey = nextEntry.key
                     writeKey(if (rawKey is String) rawKey else rawKey.toString())
                     sb.append(if (pretty) ": " else ":")
@@ -704,10 +770,7 @@ private fun writeJsonIterative(
                 }
                 if (!pushed) {
                     stack.removeAt(stack.lastIndex)
-                    if (pretty) {
-                        sb.append('\n')
-                        repeat(totalDepth - 1) { sb.append(indent) }
-                    }
+                    if (pretty) appendDeepIndent(totalDepth - 1)
                     sb.append('}')
                     if (flushTarget != null) flushIfNeeded()
                 }
@@ -719,10 +782,7 @@ private fun writeJsonIterative(
                 while (frame.index < size) {
                     val idx = frame.index++
                     if (idx > 0) sb.append(',')
-                    if (pretty) {
-                        sb.append('\n')
-                        repeat(totalDepth) { sb.append(indent) }
-                    }
+                    if (pretty) appendDeepIndent(totalDepth)
                     if (writeScalarOrPush(items[idx])) {
                         pushed = true
                         break
@@ -731,10 +791,7 @@ private fun writeJsonIterative(
                 }
                 if (!pushed) {
                     stack.removeAt(stack.lastIndex)
-                    if (pretty) {
-                        sb.append('\n')
-                        repeat(totalDepth - 1) { sb.append(indent) }
-                    }
+                    if (pretty) appendDeepIndent(totalDepth - 1)
                     sb.append(']')
                     if (flushTarget != null) flushIfNeeded()
                 }
@@ -746,10 +803,7 @@ private fun writeJsonIterative(
                     val item = iter.next()
                     if (frame.count > 0) sb.append(',')
                     frame.count++
-                    if (pretty) {
-                        sb.append('\n')
-                        repeat(totalDepth) { sb.append(indent) }
-                    }
+                    if (pretty) appendDeepIndent(totalDepth)
                     if (writeScalarOrPush(item)) {
                         pushed = true
                         break
@@ -758,10 +812,7 @@ private fun writeJsonIterative(
                 }
                 if (!pushed) {
                     stack.removeAt(stack.lastIndex)
-                    if (pretty) {
-                        sb.append('\n')
-                        repeat(totalDepth - 1) { sb.append(indent) }
-                    }
+                    if (pretty) appendDeepIndent(totalDepth - 1)
                     sb.append(']')
                     if (flushTarget != null) flushIfNeeded()
                 }
@@ -820,15 +871,25 @@ private fun appendEscapedString(s: String, sb: StringBuilder) {
     while (i < len) {
         val ch = s[i]
         val code = ch.code
-        if (code >= 0x20 && code != 34 && code != 92 && (code and 0xF800) != 0xD800) {
-            i++
-            continue
+        if (code >= 0x20 && code != 34 && code != 92) {
+            if ((code and 0xF800) != 0xD800) {
+                i++
+                continue
+            }
+            if (code <= 0xDBFF && i + 1 < len && s[i + 1].code in 0xDC00..0xDFFF) {
+                i += 2
+                continue
+            }
         }
         if (i > runStart) sb.append(s, runStart, i)
         i = appendEscapedChar(s, i, len, ch, code, sb)
         runStart = i
     }
-    if (len > runStart) sb.append(s, runStart, len)
+    if (runStart == 0) {
+        if (len > 0) sb.append(s)
+    } else if (len > runStart) {
+        sb.append(s, runStart, len)
+    }
     sb.append('"')
 }
 
@@ -841,8 +902,21 @@ private fun appendEscapedStringStreaming(s: String, sb: StringBuilder, flushTarg
     while (i < len) {
         val ch = s[i]
         val code = ch.code
-        if (code >= 0x20 && code != 34 && code != 92 && (code and 0xF800) != 0xD800) {
-            i++
+        if (code >= 0x20 && code != 34 && code != 92) {
+            if ((code and 0xF800) != 0xD800) {
+                i++
+            } else if (code <= 0xDBFF && i + 1 < len && s[i + 1].code in 0xDC00..0xDFFF) {
+                i += 2
+            } else {
+                if (i > runStart) sb.append(s, runStart, i)
+                i = appendEscapedChar(s, i, len, ch, code, sb)
+                runStart = i
+                if (sb.length >= STREAM_FLUSH_THRESHOLD) {
+                    flushTarget.append(sb)
+                    sb.clear()
+                }
+                continue
+            }
             if ((i - runStart) >= STREAM_FLUSH_THRESHOLD) {
                 sb.append(s, runStart, i)
                 flushTarget.append(sb)
@@ -859,7 +933,11 @@ private fun appendEscapedStringStreaming(s: String, sb: StringBuilder, flushTarg
             sb.clear()
         }
     }
-    if (len > runStart) sb.append(s, runStart, len)
+    if (runStart == 0) {
+        if (len > 0) sb.append(s)
+    } else if (len > runStart) {
+        sb.append(s, runStart, len)
+    }
     sb.append('"')
 }
 

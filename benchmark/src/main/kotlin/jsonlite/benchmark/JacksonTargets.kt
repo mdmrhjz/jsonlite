@@ -5,21 +5,48 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 
 @Suppress("UNCHECKED_CAST")
-class JacksonMapTarget(rawJson: String, joinJson: String) : BenchTarget {
+class JacksonMapTarget(payloads: BenchPayloads) : BenchTarget {
     override val name = "jackson-map"
     private val mapper = ObjectMapper().registerKotlinModule()
     private val mapType = object : TypeReference<LinkedHashMap<String, Any?>>() {}
-    private val doc: LinkedHashMap<String, Any?> = mapper.readValue(rawJson, mapType)
-    private val joinDb: LinkedHashMap<String, Any?> = mapper.readValue(joinJson, mapType)
 
-    override fun parseStandard(raw: String): Any = mapper.readValue(raw, mapType)
-    override fun serialize(): String = mapper.writeValueAsString(doc)
+    private val tinyDoc: LinkedHashMap<String, Any?> = mapper.readValue(payloads.tinyJson, mapType)
+    private val mediumDoc: LinkedHashMap<String, Any?> = mapper.readValue(payloads.mediumJson, mapType)
+    private val utf8Doc: LinkedHashMap<String, Any?> = mapper.readValue(payloads.utf8Json, mapType)
+    private val largeDoc: LinkedHashMap<String, Any?> = mapper.readValue(payloads.largeJson, mapType)
+    private val joinDb: LinkedHashMap<String, Any?> = mapper.readValue(payloads.joinJson, mapType)
+
+    // --- TINY ---
+    override fun parseTinyString(raw: String): Any = mapper.readValue(raw, mapType)
+    override fun parseTinyBytes(bytes: ByteArray): Any = mapper.readValue(bytes, mapType)
+    override fun serializeTiny(): String = mapper.writeValueAsString(tinyDoc)
+
+    // --- MEDIUM ---
+    override fun parseMediumString(raw: String): Any = mapper.readValue(raw, mapType)
+    override fun parseMediumBytes(bytes: ByteArray): Any = mapper.readValue(bytes, mapType)
+    override fun serializeMedium(): String = mapper.writeValueAsString(mediumDoc)
+
+    // --- UTF-8 ---
+    override fun parseUtf8String(raw: String): Any = mapper.readValue(raw, mapType)
+    override fun parseUtf8Bytes(bytes: ByteArray): Any = mapper.readValue(bytes, mapType)
+    override fun serializeUtf8(): String = mapper.writeValueAsString(utf8Doc)
+
+    // --- LARGE ---
+    override fun parseLargeString(raw: String): Any = mapper.readValue(raw, mapType)
+    override fun parseLargeBytes(bytes: ByteArray): Any = mapper.readValue(bytes, mapType)
+    override fun serializeLarge(): String = mapper.writeValueAsString(largeDoc)
+
+    override fun streamLargeToAppendable(sink: StringBuilder): Int {
+        sink.setLength(0)
+        mapper.writeValue(StringBuilderWriter(sink), largeDoc)
+        return sink.length
+    }
 
     override fun fullScanAndAggregate(): Any {
         var payloadBytes = 0L
         var totalLatency = 0L
         val services = HashSet<String>()
-        val events = doc["events"] as List<Map<String, Any?>>
+        val events = largeDoc["events"] as List<Map<String, Any?>>
         for (ev in events) {
             payloadBytes += (ev["message"] as? String)?.length ?: 0
             totalLatency += (ev["latencyMs"] as? Number)?.toLong() ?: 0L
@@ -30,7 +57,7 @@ class JacksonMapTarget(rawJson: String, joinJson: String) : BenchTarget {
 
     override fun nestedAndWildcardPaths(): Long {
         var sum = 0L
-        val events = doc["events"] as List<Map<String, Any?>>
+        val events = largeDoc["events"] as List<Map<String, Any?>>
         for (ev in events) {
             val geo = ev["geo"] as Map<String, Any?>
             sum += (geo["datacenterId"] as? Number)?.toInt() ?: 0
@@ -40,6 +67,25 @@ class JacksonMapTarget(rawJson: String, joinJson: String) : BenchTarget {
         }
         val statuses = events.map { it["statusCode"] }
         for (s in statuses) sum += (s as? Number)?.toInt() ?: 0
+        return sum
+    }
+
+    override fun quotedPathLoop(): Long {
+        var sum = 0L
+        val events = largeDoc["events"] as List<Map<String, Any?>>
+        for (ev in events) {
+            val geo = ev["geo"] as Map<String, Any?>
+            val codes = geo["region.code"] as List<*>
+            sum += (codes[0] as? Number)?.toInt() ?: 0
+        }
+        return sum
+    }
+
+    override fun typedScalarArraySum(): Long {
+        var sum = 0L
+        val metrics = largeDoc["metrics"] as Map<String, Any?>
+        val latencies = metrics["latencies"] as List<*>
+        for (v in latencies) if (v is Number) sum += v.toInt()
         return sum
     }
 
@@ -58,46 +104,50 @@ class JacksonMapTarget(rawJson: String, joinJson: String) : BenchTarget {
         return mapper.writeValueAsString(top5)
     }
 
-    override fun quotedPathLoop(): Long {
-        var sum = 0L
-        val events = doc["events"] as List<Map<String, Any?>>
-        for (ev in events) {
-            val geo = ev["geo"] as Map<String, Any?>
-            val codes = geo["region.code"] as List<*>
-            sum += (codes[0] as? Number)?.toInt() ?: 0
-        }
-        return sum
-    }
-
-    override fun typedScalarArraySum(): Long {
-        var sum = 0L
-        val metrics = doc["metrics"] as Map<String, Any?>
-        val latencies = metrics["latencies"] as List<*>
-        for (v in latencies) if (v is Number) sum += v.toInt()
-        return sum
-    }
-
-    override fun streamToAppendable(sink: StringBuilder): Int {
-        sink.setLength(0)
-        mapper.writeValue(StringBuilderWriter(sink), doc)
-        return sink.length
-    }
+    override fun serializeParsed(parsed: Any): String = mapper.writeValueAsString(parsed)
 }
 
-class JacksonDtoTarget(rawJson: String, joinJson: String) : BenchTarget {
+class JacksonDtoTarget(payloads: BenchPayloads) : BenchTarget {
     override val name = "jackson-dto"
     private val mapper = ObjectMapper().registerKotlinModule()
-    private val doc: TelemetryPayloadDto = mapper.readValue(rawJson, TelemetryPayloadDto::class.java)
-    private val joinDb: JoinDbDto = mapper.readValue(joinJson, JoinDbDto::class.java)
 
-    override fun parseStandard(raw: String): Any = mapper.readValue(raw, TelemetryPayloadDto::class.java)
-    override fun serialize(): String = mapper.writeValueAsString(doc)
+    private val tinyDoc: TinyWebhookDto = mapper.readValue(payloads.tinyJson, TinyWebhookDto::class.java)
+    private val mediumDoc: MediumApiResponseDto = mapper.readValue(payloads.mediumJson, MediumApiResponseDto::class.java)
+    private val utf8Doc: Utf8MultilingualDto = mapper.readValue(payloads.utf8Json, Utf8MultilingualDto::class.java)
+    private val largeDoc: TelemetryPayloadDto = mapper.readValue(payloads.largeJson, TelemetryPayloadDto::class.java)
+    private val joinDb: JoinDbDto = mapper.readValue(payloads.joinJson, JoinDbDto::class.java)
+
+    // --- TINY ---
+    override fun parseTinyString(raw: String): Any = mapper.readValue(raw, TinyWebhookDto::class.java)
+    override fun parseTinyBytes(bytes: ByteArray): Any = mapper.readValue(bytes, TinyWebhookDto::class.java)
+    override fun serializeTiny(): String = mapper.writeValueAsString(tinyDoc)
+
+    // --- MEDIUM ---
+    override fun parseMediumString(raw: String): Any = mapper.readValue(raw, MediumApiResponseDto::class.java)
+    override fun parseMediumBytes(bytes: ByteArray): Any = mapper.readValue(bytes, MediumApiResponseDto::class.java)
+    override fun serializeMedium(): String = mapper.writeValueAsString(mediumDoc)
+
+    // --- UTF-8 ---
+    override fun parseUtf8String(raw: String): Any = mapper.readValue(raw, Utf8MultilingualDto::class.java)
+    override fun parseUtf8Bytes(bytes: ByteArray): Any = mapper.readValue(bytes, Utf8MultilingualDto::class.java)
+    override fun serializeUtf8(): String = mapper.writeValueAsString(utf8Doc)
+
+    // --- LARGE ---
+    override fun parseLargeString(raw: String): Any = mapper.readValue(raw, TelemetryPayloadDto::class.java)
+    override fun parseLargeBytes(bytes: ByteArray): Any = mapper.readValue(bytes, TelemetryPayloadDto::class.java)
+    override fun serializeLarge(): String = mapper.writeValueAsString(largeDoc)
+
+    override fun streamLargeToAppendable(sink: StringBuilder): Int {
+        sink.setLength(0)
+        mapper.writeValue(StringBuilderWriter(sink), largeDoc)
+        return sink.length
+    }
 
     override fun fullScanAndAggregate(): Any {
         var payloadBytes = 0L
         var totalLatency = 0L
         val services = HashSet<String>()
-        for (ev in doc.events) {
+        for (ev in largeDoc.events) {
             payloadBytes += ev.message.length
             totalLatency += ev.latencyMs
             services.add(ev.service)
@@ -107,13 +157,25 @@ class JacksonDtoTarget(rawJson: String, joinJson: String) : BenchTarget {
 
     override fun nestedAndWildcardPaths(): Long {
         var sum = 0L
-        for (ev in doc.events) {
+        for (ev in largeDoc.events) {
             sum += ev.geo.datacenterId
             sum += ev.geo.rackId
             sum += ev.geo.tags[0].length
         }
-        val statuses = doc.events.map { it.statusCode }
+        val statuses = largeDoc.events.map { it.statusCode }
         for (s in statuses) sum += s
+        return sum
+    }
+
+    override fun quotedPathLoop(): Long {
+        var sum = 0L
+        for (ev in largeDoc.events) sum += ev.geo.regionCode[0]
+        return sum
+    }
+
+    override fun typedScalarArraySum(): Long {
+        var sum = 0L
+        for (v in largeDoc.metrics.latencies) if (v != null) sum += v
         return sum
     }
 
@@ -131,21 +193,5 @@ class JacksonDtoTarget(rawJson: String, joinJson: String) : BenchTarget {
         return mapper.writeValueAsString(top5)
     }
 
-    override fun quotedPathLoop(): Long {
-        var sum = 0L
-        for (ev in doc.events) sum += ev.geo.regionCode[0]
-        return sum
-    }
-
-    override fun typedScalarArraySum(): Long {
-        var sum = 0L
-        for (v in doc.metrics.latencies) if (v != null) sum += v
-        return sum
-    }
-
-    override fun streamToAppendable(sink: StringBuilder): Int {
-        sink.setLength(0)
-        mapper.writeValue(StringBuilderWriter(sink), doc)
-        return sink.length
-    }
+    override fun serializeParsed(parsed: Any): String = mapper.writeValueAsString(parsed)
 }

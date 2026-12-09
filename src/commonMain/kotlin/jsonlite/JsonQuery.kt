@@ -170,16 +170,18 @@ private val PATH_FALLBACK = Any()
 
 /** Evaluates a read [path] against [root], returning `null` if invalid or unresolved. */
 internal fun evalPick(root: Any?, path: String): Any? {
-    if (root == null || path.isEmpty()) return null
+    if (root == null) return null
     val len = path.length
+    if (len == 0) return null
+    val table = PATH_CHAR_CLASS
     var pos = 0
     while (pos < len) {
-        val c = path[pos]
-        if (c == '.' || c == '[') {
-            return evalPickNestedOrComplex(root, path, pos)
-        }
-        if (c == ']' || c == '"' || c == '\'' || c == '\\' || c.code < 0x20) {
-            return evalPickComplex(root, path)
+        val code = path[pos].code
+        if (code < 128) {
+            val cls = table[code].toInt()
+            if (cls != 0) {
+                return if (cls == 1) evalPickNestedOrComplex(root, path, pos) else evalPickComplex(root, path)
+            }
         }
         pos++
     }
@@ -238,11 +240,13 @@ private fun walkSimpleNestedPath(root: Any, path: String, firstDelimPos: Int): A
                 }
                 else -> {
                     val keyStart = pos
+                    val table = PATH_CHAR_CLASS
                     while (pos < len) {
-                        val c = path[pos]
-                        if (c == '.' || c == '[') break
-                        if (c == ']' || c == '"' || c == '\'' || c == '\\' || c.code < 0x20) {
-                            return PATH_FALLBACK
+                        val code = path[pos].code
+                        if (code < 128) {
+                            val cls = table[code].toInt()
+                            if (cls == 1) break
+                            if (cls != 0) return PATH_FALLBACK
                         }
                         pos++
                     }
@@ -379,6 +383,29 @@ private class FanOutFrame(
 ) {
     fun hasNext(): Boolean = if (iter != null) iter.hasNext() else index < endExclusive
     fun next(): Any? = if (iter != null) iter.next() else source[index++]
+}
+
+/**
+ * Tight zero-allocation evaluator for compiled linear [JsonPath]s containing only
+ * [ReadStep.Key] and [ReadStep.Index] steps (small enough for direct JIT inlining).
+ */
+internal fun evalLinearSteps(root: Any, steps: Array<ReadStep>): Any? {
+    var node: Any = root
+    var i = 0
+    val n = steps.size
+    while (i < n) {
+        val next = when (val step = steps[i++]) {
+            is ReadStep.Key -> (node as? Map<*, *>)?.get(step.name)
+            is ReadStep.Index -> {
+                val list = node as? List<*> ?: return null
+                val resolved = resolveExistingIndex(list.size, step.index) ?: return null
+                list[resolved]
+            }
+            else -> return null
+        } ?: return null
+        node = next
+    }
+    return node
 }
 
 /**
@@ -1024,35 +1051,55 @@ private class FilteredObjList(private val raw: List<*>) : AbstractList<JMap>() {
     }
 
     override fun iterator(): Iterator<JMap> = if (raw is RandomAccess) {
-        object : AbstractIterator<JMap>() {
+        object : Iterator<JMap> {
+            private val list = raw
+            private val size = raw.size
             private var cursor = 0
+            private var nextItem: JMap? = null
 
             @Suppress("UNCHECKED_CAST")
-            override fun computeNext() {
-                while (cursor < raw.size) {
-                    val item = raw[cursor++]
+            private fun advance(): Boolean {
+                while (cursor < size) {
+                    val item = list[cursor++]
                     if (item is Map<*, *>) {
-                        setNext(item as JMap)
-                        return
+                        nextItem = item as JMap
+                        return true
                     }
                 }
-                done()
+                return false
+            }
+
+            override fun hasNext(): Boolean = nextItem != null || advance()
+
+            override fun next(): JMap {
+                val item = nextItem ?: if (advance()) nextItem!! else throw NoSuchElementException()
+                nextItem = null
+                return item
             }
         }
     } else {
-        object : AbstractIterator<JMap>() {
+        object : Iterator<JMap> {
             private val rawIter = raw.iterator()
+            private var nextItem: JMap? = null
 
             @Suppress("UNCHECKED_CAST")
-            override fun computeNext() {
+            private fun advance(): Boolean {
                 while (rawIter.hasNext()) {
                     val item = rawIter.next()
                     if (item is Map<*, *>) {
-                        setNext(item as JMap)
-                        return
+                        nextItem = item as JMap
+                        return true
                     }
                 }
-                done()
+                return false
+            }
+
+            override fun hasNext(): Boolean = nextItem != null || advance()
+
+            override fun next(): JMap {
+                val item = nextItem ?: if (advance()) nextItem!! else throw NoSuchElementException()
+                nextItem = null
+                return item
             }
         }
     }
@@ -1113,35 +1160,55 @@ private class FilteredValueList<V : Any>(
     override fun get(index: Int): V = materialized[index]
 
     override fun iterator(): Iterator<V> = if (raw is RandomAccess) {
-        object : AbstractIterator<V>() {
+        object : Iterator<V> {
+            private val list = raw
+            private val size = raw.size
             private var cursor = 0
+            private var nextItem: V? = null
 
-            override fun computeNext() {
-                while (cursor < raw.size) {
-                    val item = raw[cursor++] ?: continue
+            private fun advance(): Boolean {
+                while (cursor < size) {
+                    val item = list[cursor++] ?: continue
                     val converted = convert(item)
                     if (converted != null) {
-                        setNext(converted)
-                        return
+                        nextItem = converted
+                        return true
                     }
                 }
-                done()
+                return false
+            }
+
+            override fun hasNext(): Boolean = nextItem != null || advance()
+
+            override fun next(): V {
+                val item = nextItem ?: if (advance()) nextItem!! else throw NoSuchElementException()
+                nextItem = null
+                return item
             }
         }
     } else {
-        object : AbstractIterator<V>() {
+        object : Iterator<V> {
             private val rawIter = raw.iterator()
+            private var nextItem: V? = null
 
-            override fun computeNext() {
+            private fun advance(): Boolean {
                 while (rawIter.hasNext()) {
                     val item = rawIter.next() ?: continue
                     val converted = convert(item)
                     if (converted != null) {
-                        setNext(converted)
-                        return
+                        nextItem = converted
+                        return true
                     }
                 }
-                done()
+                return false
+            }
+
+            override fun hasNext(): Boolean = nextItem != null || advance()
+
+            override fun next(): V {
+                val item = nextItem ?: if (advance()) nextItem!! else throw NoSuchElementException()
+                nextItem = null
+                return item
             }
         }
     }
@@ -1258,21 +1325,30 @@ private class FilteredValueMap<V : Any>(
         }
 
         override fun iterator(): Iterator<Map.Entry<String, V>> =
-            object : AbstractIterator<Map.Entry<String, V>>() {
+            object : Iterator<Map.Entry<String, V>> {
                 private val rawIter = raw.entries.iterator()
+                private var nextEntry: Map.Entry<String, V>? = null
 
-                override fun computeNext() {
+                private fun advance(): Boolean {
                     while (rawIter.hasNext()) {
                         val entry = rawIter.next()
                         val k = entry.key as? String ?: continue
                         val rawVal = entry.value ?: continue
                         val converted = convert(rawVal)
                         if (converted != null) {
-                            setNext(FilteredMapEntry(k, converted))
-                            return
+                            nextEntry = FilteredMapEntry(k, converted)
+                            return true
                         }
                     }
-                    done()
+                    return false
+                }
+
+                override fun hasNext(): Boolean = nextEntry != null || advance()
+
+                override fun next(): Map.Entry<String, V> {
+                    val entry = nextEntry ?: if (advance()) nextEntry!! else throw NoSuchElementException()
+                    nextEntry = null
+                    return entry
                 }
             }
     }

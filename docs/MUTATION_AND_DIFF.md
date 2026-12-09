@@ -2,7 +2,7 @@
 
 # Shaping, Mutation, Merging & Structural Diff
 
-All mutation, copying, merging, and diffing engines run iteratively on explicit heap stacks with reference-identity (`===`) cycle detection and a `4096` nesting-depth ceiling.
+All copying, merging, and diffing engines use hybrid shallow recursion (`< 64`) with explicit heap-stack fallback, reference-identity (`===`) cycle detection, and a `4096` nesting-depth ceiling.
 
 ---
 
@@ -33,6 +33,12 @@ val doc = shape { "tags[0]" to "edge"; "tags[1]" to "tls" }
 doc.putAt("tags[-1]", "mtls")        // overwrites "tls"
 doc.putAt("meta.retries", 3)         // auto-creates missing intermediate maps
 doc.removeAt("tags[0]")              // removes "edge"; missing paths are a safe no-op
+
+// Root-array mutation parity on MutableList<JMMap>
+val nodes = mutableListOf(shape { "id" to "n1"; "port" to 8080 })
+nodes.putAt("[0].port", 8443)         // updates nested field
+nodes.putAt("[1]", shape { "id" to "n2"; "port" to 443 }) // appends at size (rejects non-maps & null gaps)
+nodes.removeAt("[-1]")               // removes last element
 ```
 
 - **Strict container conflict checks:** Traversing through an existing non-null scalar or incompatible container (e.g., `putAt("a.b", 1)` when `a` is `5` or a `List`) throws `IllegalStateException` without modifying the document. Explicit `null` values count as absent and can be replaced by a new container.

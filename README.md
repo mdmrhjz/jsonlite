@@ -37,7 +37,8 @@ val names = Json.parseObject(rawJson).pick("""users[*]."first.name"""")
 - **Pure KMP `commonMain`:** No external dependencies or `java.*` imports; verified on JVM, Linux Native, and Kotlin/JS.
 - **Stack-Safe & Cycle-Safe:** Every engine (parse, stringify, `writeTo`, `pick`, `deepCopy`, `mergeWith`, `diff`, `walk`, `Json.equals`, `Json.key`) is iterative with cycle detection and a unified `4096` depth ceiling.
 - **Clean Autocomplete:** Top-level extensions attach strictly to JSON types (`JMap`, `JMMap`, `List<JMap>`, `MutableList<JMMap>`, `Sequence<JMap>`), universal `Any?` operations live under `Json.*`, and `withJson { ... }` unlocks opt-in read-only `Any?` navigation.
-- **Expressive Paths & Strict Readers:** Quoted/escaped keys, negative indices, slices, wildcards, and reusable `JsonPath.compile(...)` paired with non-wrapping `int()`/`long()`, `obj()`, `list()`, live `*List` views (`objs`, `strList`..`boolList`), and `*Map` dictionary views (`objMap`..`listMap`).
+- **Direct UTF-8 `ByteArray` & Non-Throwing Parsers:** Parse `String`, UTF-8 `ByteArray`, or pooled-buffer `(bytes, offset, length)` slices directly without upfront payload copies, plus `parseObjectOrNull` / `parseArrayOrNull`.
+- **Expressive Paths & Strict Readers:** Quoted/escaped keys, negative indices, slices, wildcards, safe dynamic builders (`JsonPath.quote`, `JsonPath.of`), and reusable `JsonPath.compile(...)` paired with non-wrapping `int()`/`long()`, `obj()`, `list()`, live `*List` views (`objs`, `strList`..`boolList`), and `*Map` dictionary views (`objMap`..`listMap`).
 - **Lazy `Sequence` Pipelines, Streaming & Exact Math:** Lazy `innerJoin`/`leftJoin`, DFS `walk()`, direct `Appendable` streaming (`Json.writeTo` / `writeJsonTo`), `JsonKey` canonical grouping, and lossless `JsonNumber` decimal arithmetic (`sumExact`).
 - **Atomic Mutation & Myers LCS Diff:** Pre-validated `putAt`, deep override `mergeWith`, linear-space Myers `LCS` `JsonDiff` across objects, root arrays, and scalars (`Json.diff`, `JMap.diff`, `List<JMap>.diff`), and atomic `applyDiff`.
 
@@ -78,14 +79,14 @@ Add the dependency in `build.gradle.kts`:
 ```kotlin
 // JVM / Android
 dependencies {
-    implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.2")
+    implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.3")
 }
 
 // Kotlin Multiplatform (commonMain)
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.2")
+            implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.3")
         }
     }
 }
@@ -161,7 +162,7 @@ Every topic has a dedicated guide under `docs/`:
 | **[Numbers & Equality](docs/NUMBERS_AND_EQUALITY.md)**         | `STANDARD` vs. `EXACT`, `JsonNumber`, `Json.str`..`Json.bool`, `sumExact`, `JsonKey`, `Json.equals`, `Float`.      |
 | **[Mutation, Merging & Diffing](docs/MUTATION_AND_DIFF.md)**   | `shape`, atomic `putAt`/`removeAt`, `deepCopy`, `mergeWith`, `JsonDiff` (objects/arrays/scalars), and `applyDiff`. |
 | **[Joins, Streams & Tree Walking](docs/JOINS_AND_STREAMS.md)** | `objs`/`*List`/`*Map` streaming, lazy & eager hash joins, `walk()`, `findAllSeq()`, and `Appendable` output.       |
-| **[API Reference & Architecture](docs/API_REFERENCE.md)**      | Complete API table, `Json` vs. `withJson`, `JsonParseOptions`, safety limits, and 12-file layout.                  |
+| **[API Reference & Architecture](docs/API_REFERENCE.md)**      | Complete API table, `Json` vs. `withJson`, `JsonParseOptions`, safety limits, and 13-file layout.                  |
 | **[Production Examples](docs/EXAMPLES.md)**                    | 11 end-to-end recipes (cart sync, analytics, K8s drift, PII redaction, typed boundaries, manifests).               |
 | **[Library Comparison](docs/COMPARISON.md)**                   | Side-by-side comparison vs. Pure Kotlin, `kotlinx.serialization`, and Jackson.                                     |
 

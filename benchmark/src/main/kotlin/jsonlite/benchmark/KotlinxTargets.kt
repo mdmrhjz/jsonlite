@@ -2,21 +2,54 @@ package jsonlite.benchmark
 
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.*
+import java.io.ByteArrayInputStream
 
-class KotlinxElementTarget(rawJson: String, joinJson: String) : BenchTarget {
+@OptIn(ExperimentalSerializationApi::class)
+class KotlinxElementTarget(payloads: BenchPayloads) : BenchTarget {
     override val name = "kotlinx-elem"
     private val json = Json
-    private val doc: JsonObject = json.parseToJsonElement(rawJson).jsonObject
-    private val joinDb: JsonObject = json.parseToJsonElement(joinJson).jsonObject
 
-    override fun parseStandard(raw: String): Any = json.parseToJsonElement(raw)
-    override fun serialize(): String = json.encodeToString(JsonElement.serializer(), doc)
+    private val tinyDoc: JsonObject = json.parseToJsonElement(payloads.tinyJson).jsonObject
+    private val mediumDoc: JsonObject = json.parseToJsonElement(payloads.mediumJson).jsonObject
+    private val utf8Doc: JsonObject = json.parseToJsonElement(payloads.utf8Json).jsonObject
+    private val largeDoc: JsonObject = json.parseToJsonElement(payloads.largeJson).jsonObject
+    private val joinDb: JsonObject = json.parseToJsonElement(payloads.joinJson).jsonObject
+
+    // --- TINY ---
+    override fun parseTinyString(raw: String): Any = json.parseToJsonElement(raw)
+    override fun parseTinyBytes(bytes: ByteArray): Any =
+        json.decodeFromStream(JsonElement.serializer(), ByteArrayInputStream(bytes))
+    override fun serializeTiny(): String = json.encodeToString(JsonElement.serializer(), tinyDoc)
+
+    // --- MEDIUM ---
+    override fun parseMediumString(raw: String): Any = json.parseToJsonElement(raw)
+    override fun parseMediumBytes(bytes: ByteArray): Any =
+        json.decodeFromStream(JsonElement.serializer(), ByteArrayInputStream(bytes))
+    override fun serializeMedium(): String = json.encodeToString(JsonElement.serializer(), mediumDoc)
+
+    // --- UTF-8 ---
+    override fun parseUtf8String(raw: String): Any = json.parseToJsonElement(raw)
+    override fun parseUtf8Bytes(bytes: ByteArray): Any =
+        json.decodeFromStream(JsonElement.serializer(), ByteArrayInputStream(bytes))
+    override fun serializeUtf8(): String = json.encodeToString(JsonElement.serializer(), utf8Doc)
+
+    // --- LARGE ---
+    override fun parseLargeString(raw: String): Any = json.parseToJsonElement(raw)
+    override fun parseLargeBytes(bytes: ByteArray): Any =
+        json.decodeFromStream(JsonElement.serializer(), ByteArrayInputStream(bytes))
+    override fun serializeLarge(): String = json.encodeToString(JsonElement.serializer(), largeDoc)
+
+    override fun streamLargeToAppendable(sink: StringBuilder): Int {
+        sink.setLength(0)
+        json.encodeToStream(JsonElement.serializer(), largeDoc, StringBuilderOutputStream(sink))
+        return sink.length
+    }
 
     override fun fullScanAndAggregate(): Any {
         var payloadBytes = 0L
         var totalLatency = 0L
         val services = HashSet<String>()
-        for (el in doc["events"]!!.jsonArray) {
+        for (el in largeDoc["events"]!!.jsonArray) {
             val ev = el.jsonObject
             payloadBytes += ev["message"]!!.jsonPrimitive.content.length
             totalLatency += ev["latencyMs"]!!.jsonPrimitive.long
@@ -27,7 +60,7 @@ class KotlinxElementTarget(rawJson: String, joinJson: String) : BenchTarget {
 
     override fun nestedAndWildcardPaths(): Long {
         var sum = 0L
-        val events = doc["events"]!!.jsonArray
+        val events = largeDoc["events"]!!.jsonArray
         for (el in events) {
             val geo = el.jsonObject["geo"]!!.jsonObject
             sum += geo["datacenterId"]!!.jsonPrimitive.int
@@ -36,6 +69,22 @@ class KotlinxElementTarget(rawJson: String, joinJson: String) : BenchTarget {
         }
         val statuses = events.map { it.jsonObject["statusCode"]!!.jsonPrimitive.int }
         for (s in statuses) sum += s
+        return sum
+    }
+
+    override fun quotedPathLoop(): Long {
+        var sum = 0L
+        for (el in largeDoc["events"]!!.jsonArray) {
+            sum += el.jsonObject["geo"]!!.jsonObject["region.code"]!!.jsonArray[0].jsonPrimitive.int
+        }
+        return sum
+    }
+
+    override fun typedScalarArraySum(): Long {
+        var sum = 0L
+        for (el in largeDoc["metrics"]!!.jsonObject["latencies"]!!.jsonArray) {
+            el.jsonPrimitive.intOrNull?.let { sum += it }
+        }
         return sum
     }
 
@@ -56,44 +105,56 @@ class KotlinxElementTarget(rawJson: String, joinJson: String) : BenchTarget {
         return json.encodeToString(JsonArray.serializer(), JsonArray(top5))
     }
 
-    override fun quotedPathLoop(): Long {
-        var sum = 0L
-        for (el in doc["events"]!!.jsonArray) {
-            sum += el.jsonObject["geo"]!!.jsonObject["region.code"]!!.jsonArray[0].jsonPrimitive.int
-        }
-        return sum
-    }
-
-    override fun typedScalarArraySum(): Long {
-        var sum = 0L
-        for (el in doc["metrics"]!!.jsonObject["latencies"]!!.jsonArray) {
-            el.jsonPrimitive.intOrNull?.let { sum += it }
-        }
-        return sum
-    }
-
-    @OptIn(ExperimentalSerializationApi::class)
-    override fun streamToAppendable(sink: StringBuilder): Int {
-        sink.setLength(0)
-        json.encodeToStream(JsonElement.serializer(), doc, StringBuilderOutputStream(sink))
-        return sink.length
-    }
+    override fun serializeParsed(parsed: Any): String =
+        json.encodeToString(JsonElement.serializer(), parsed as JsonElement)
 }
 
-class KotlinxDtoTarget(rawJson: String, joinJson: String) : BenchTarget {
+@OptIn(ExperimentalSerializationApi::class)
+class KotlinxDtoTarget(payloads: BenchPayloads) : BenchTarget {
     override val name = "kotlinx-dto"
     private val json = Json
-    private val doc: TelemetryPayloadDto = json.decodeFromString(TelemetryPayloadDto.serializer(), rawJson)
-    private val joinDb: JoinDbDto = json.decodeFromString(JoinDbDto.serializer(), joinJson)
 
-    override fun parseStandard(raw: String): Any = json.decodeFromString(TelemetryPayloadDto.serializer(), raw)
-    override fun serialize(): String = json.encodeToString(TelemetryPayloadDto.serializer(), doc)
+    private val tinyDoc: TinyWebhookDto = json.decodeFromString(TinyWebhookDto.serializer(), payloads.tinyJson)
+    private val mediumDoc: MediumApiResponseDto = json.decodeFromString(MediumApiResponseDto.serializer(), payloads.mediumJson)
+    private val utf8Doc: Utf8MultilingualDto = json.decodeFromString(Utf8MultilingualDto.serializer(), payloads.utf8Json)
+    private val largeDoc: TelemetryPayloadDto = json.decodeFromString(TelemetryPayloadDto.serializer(), payloads.largeJson)
+    private val joinDb: JoinDbDto = json.decodeFromString(JoinDbDto.serializer(), payloads.joinJson)
+
+    // --- TINY ---
+    override fun parseTinyString(raw: String): Any = json.decodeFromString(TinyWebhookDto.serializer(), raw)
+    override fun parseTinyBytes(bytes: ByteArray): Any =
+        json.decodeFromStream(TinyWebhookDto.serializer(), ByteArrayInputStream(bytes))
+    override fun serializeTiny(): String = json.encodeToString(TinyWebhookDto.serializer(), tinyDoc)
+
+    // --- MEDIUM ---
+    override fun parseMediumString(raw: String): Any = json.decodeFromString(MediumApiResponseDto.serializer(), raw)
+    override fun parseMediumBytes(bytes: ByteArray): Any =
+        json.decodeFromStream(MediumApiResponseDto.serializer(), ByteArrayInputStream(bytes))
+    override fun serializeMedium(): String = json.encodeToString(MediumApiResponseDto.serializer(), mediumDoc)
+
+    // --- UTF-8 ---
+    override fun parseUtf8String(raw: String): Any = json.decodeFromString(Utf8MultilingualDto.serializer(), raw)
+    override fun parseUtf8Bytes(bytes: ByteArray): Any =
+        json.decodeFromStream(Utf8MultilingualDto.serializer(), ByteArrayInputStream(bytes))
+    override fun serializeUtf8(): String = json.encodeToString(Utf8MultilingualDto.serializer(), utf8Doc)
+
+    // --- LARGE ---
+    override fun parseLargeString(raw: String): Any = json.decodeFromString(TelemetryPayloadDto.serializer(), raw)
+    override fun parseLargeBytes(bytes: ByteArray): Any =
+        json.decodeFromStream(TelemetryPayloadDto.serializer(), ByteArrayInputStream(bytes))
+    override fun serializeLarge(): String = json.encodeToString(TelemetryPayloadDto.serializer(), largeDoc)
+
+    override fun streamLargeToAppendable(sink: StringBuilder): Int {
+        sink.setLength(0)
+        json.encodeToStream(TelemetryPayloadDto.serializer(), largeDoc, StringBuilderOutputStream(sink))
+        return sink.length
+    }
 
     override fun fullScanAndAggregate(): Any {
         var payloadBytes = 0L
         var totalLatency = 0L
         val services = HashSet<String>()
-        for (ev in doc.events) {
+        for (ev in largeDoc.events) {
             payloadBytes += ev.message.length
             totalLatency += ev.latencyMs
             services.add(ev.service)
@@ -103,13 +164,25 @@ class KotlinxDtoTarget(rawJson: String, joinJson: String) : BenchTarget {
 
     override fun nestedAndWildcardPaths(): Long {
         var sum = 0L
-        for (ev in doc.events) {
+        for (ev in largeDoc.events) {
             sum += ev.geo.datacenterId
             sum += ev.geo.rackId
             sum += ev.geo.tags[0].length
         }
-        val statuses = doc.events.map { it.statusCode }
+        val statuses = largeDoc.events.map { it.statusCode }
         for (s in statuses) sum += s
+        return sum
+    }
+
+    override fun quotedPathLoop(): Long {
+        var sum = 0L
+        for (ev in largeDoc.events) sum += ev.geo.regionCode[0]
+        return sum
+    }
+
+    override fun typedScalarArraySum(): Long {
+        var sum = 0L
+        for (v in largeDoc.metrics.latencies) if (v != null) sum += v
         return sum
     }
 
@@ -133,22 +206,11 @@ class KotlinxDtoTarget(rawJson: String, joinJson: String) : BenchTarget {
         return json.encodeToString(JsonArray.serializer(), JsonArray(top5))
     }
 
-    override fun quotedPathLoop(): Long {
-        var sum = 0L
-        for (ev in doc.events) sum += ev.geo.regionCode[0]
-        return sum
-    }
-
-    override fun typedScalarArraySum(): Long {
-        var sum = 0L
-        for (v in doc.metrics.latencies) if (v != null) sum += v
-        return sum
-    }
-
-    @OptIn(ExperimentalSerializationApi::class)
-    override fun streamToAppendable(sink: StringBuilder): Int {
-        sink.setLength(0)
-        json.encodeToStream(TelemetryPayloadDto.serializer(), doc, StringBuilderOutputStream(sink))
-        return sink.length
+    override fun serializeParsed(parsed: Any): String = when (parsed) {
+        is TinyWebhookDto -> json.encodeToString(TinyWebhookDto.serializer(), parsed)
+        is MediumApiResponseDto -> json.encodeToString(MediumApiResponseDto.serializer(), parsed)
+        is Utf8MultilingualDto -> json.encodeToString(Utf8MultilingualDto.serializer(), parsed)
+        is TelemetryPayloadDto -> json.encodeToString(TelemetryPayloadDto.serializer(), parsed)
+        else -> error("Unexpected DTO type: ${parsed::class.simpleName}")
     }
 }

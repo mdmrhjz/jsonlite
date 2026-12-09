@@ -9,18 +9,133 @@ import java.io.Writer
 
 interface BenchTarget {
     val name: String
-    fun parseStandard(raw: String): Any
-    fun serialize(): String
+    val supportsJsonliteOnly: Boolean get() = false
+
+    // --- TINY (~170 B) ---
+    fun parseTinyString(raw: String): Any
+    fun parseTinyBytes(bytes: ByteArray): Any
+    fun serializeTiny(): String
+    fun tinyDeepCopyAndMerge(): Any? = null
+    fun tinyDiff(): Int? = null
+
+    // --- MEDIUM (~14 KB) ---
+    fun parseMediumString(raw: String): Any
+    fun parseMediumBytes(bytes: ByteArray): Any
+    fun serializeMedium(): String
+
+    // --- UTF-8 MULTILINGUAL + ESCAPES (~25 KB) ---
+    fun parseUtf8String(raw: String): Any
+    fun parseUtf8Bytes(bytes: ByteArray): Any
+    fun serializeUtf8(): String
+
+    // --- LARGE (2.3 MB + 20k orders) ---
+    fun parseLargeString(raw: String): Any
+    fun parseLargeBytes(bytes: ByteArray): Any
+    fun serializeLarge(): String
+    fun streamLargeToAppendable(sink: StringBuilder): Int
     fun fullScanAndAggregate(): Any
     fun nestedAndWildcardPaths(): Long
-    fun exactModeReads(): Long? = null
-    fun deepCopyAndMerge(): Any? = null
-    fun lcsDiff(): Int? = null
-    fun lazyJoinTop5(): String? = null
     fun quotedPathLoop(): Long
     fun typedScalarArraySum(): Long
-    fun streamToAppendable(sink: StringBuilder): Int
+    fun lazyJoinTop5(): String? = null
+    fun exactModeReads(): Long = Long.MIN_VALUE
+    fun exactDecimalSum(): Any? = null
+    fun largeDeepCopyAndMerge(): Any? = null
+    fun largeLcsDiff(): Int? = null
+
+    // --- Startup verification helper (not timed) ---
+    fun serializeParsed(parsed: Any): String
 }
+
+// =============================================================================
+// DTO Models (1-to-1 with PayloadGenerator across all 4 profiles)
+// =============================================================================
+
+@Serializable
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class TinyWebhookDto(
+    val id: Int,
+    val event: String,
+    val ok: Boolean,
+    val statusCode: Int,
+    val latencyMs: Int,
+    val amount: Double,
+    val currency: String,
+    val region: String,
+    val traceId: String
+)
+
+@Serializable
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class MediumApiResponseDto(
+    val requestId: String,
+    val page: Int,
+    val pageSize: Int,
+    val hasMore: Boolean,
+    val filters: MediumFiltersDto,
+    val items: List<MediumItemDto>
+)
+
+@Serializable
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class MediumFiltersDto(
+    val inStockOnly: Boolean,
+    val minRating: Double,
+    val maxPrice: Double,
+    val note: String?
+)
+
+@Serializable
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class MediumItemDto(
+    val sku: String,
+    val name: String,
+    val category: String,
+    val price: Double,
+    val discount: Double?,
+    val inStock: Boolean,
+    val rating: Double,
+    val inventory: MediumInventoryDto,
+    val tags: List<String>,
+    val specs: MediumSpecsDto
+)
+
+@Serializable
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class MediumInventoryDto(
+    val warehouse: String,
+    val available: Int,
+    val reserved: Int
+)
+
+@Serializable
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class MediumSpecsDto(
+    val weightGrams: Int,
+    val warrantyMonths: Int,
+    val certified: Boolean
+)
+
+@Serializable
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class Utf8MultilingualDto(
+    val batchId: String,
+    val generatedBy: String,
+    val entries: List<Utf8EntryDto>
+)
+
+@Serializable
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class Utf8EntryDto(
+    val id: Int,
+    val locale: String,
+    val title: String,
+    val address: String,
+    val note: String?,
+    val score: Double,
+    val verified: Boolean,
+    val labels: List<String>
+)
 
 @Serializable
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -94,6 +209,10 @@ data class CustomerDto(val id: Int, val name: String, val tier: String)
 
 @Serializable
 data class OrderDto(val id: Int, val customerId: Int, val status: String, val totalUsd: Double)
+
+// =============================================================================
+// Streaming Adapters (Writer & UTF-8-safe OutputStream over StringBuilder)
+// =============================================================================
 
 /** Direct [Writer] adapter over [StringBuilder] for genuine streaming in Jackson and org.json. */
 internal class StringBuilderWriter(private val sb: StringBuilder) : Writer() {

@@ -504,4 +504,36 @@ class JsonLiteTest {
         val path = JsonPath.compile("""[0].port""")
         assertEquals(8443, path.int(after))
     }
+
+    @Test
+    fun utf8BytesOrNullDynamicPathsAndRootArrayMutation() {
+        // 1. Direct UTF-8 ByteArray & pooled-buffer slice parsing
+        val wire = """{"hosts":{"192.168.1.1":{"port":8443}},"note":"مرحباً 🚀"}""".encodeToByteArray()
+        val parsed = Json.parseObject(wire)
+        assertEquals(8443, parsed.int(JsonPath.of("hosts", "192.168.1.1", "port")))
+        assertEquals("مرحباً 🚀", parsed.str("note"))
+
+        val pooled = "HDR:".encodeToByteArray() + wire + ":END".encodeToByteArray()
+        val fromSlice = Json.parseObject(pooled, offset = 4, length = wire.size)
+        assertEquals(parsed, fromSlice)
+
+        // 2. Non-throwing parseObjectOrNull / parseArrayOrNull
+        assertNull(Json.parseObjectOrNull("{bad json"))
+        assertNull(Json.parseArrayOrNull("""{"not":"an array"}"""))
+        assertEquals<List<Any?>?>(listOf(1, 2), Json.parseArrayOrNull("[1,2]".encodeToByteArray()))
+
+        // 3. Safe dynamic path construction (JsonPath.quote / JsonPath.of)
+        val dynamicHost = "10.0.0.1"
+        val portPath = "hosts.${JsonPath.quote(dynamicHost)}.port"
+        parsed.putAt(portPath, 443)
+        assertEquals(443, parsed.int(JsonPath.of("hosts", dynamicHost, "port")))
+
+        // 4. Root-array putAt / removeAt on MutableList<JMMap>
+        val nodes = mutableListOf(shape { "id" to "n1"; "port" to 8080 })
+        nodes.putAt("[0].port", 8443)
+        nodes.putAt("[1]", shape { "id" to "n2"; "port" to 443 })
+        nodes.removeAt("[0]")
+        assertEquals(1, nodes.size)
+        assertEquals("n2", nodes[0].str("id"))
+    }
 }

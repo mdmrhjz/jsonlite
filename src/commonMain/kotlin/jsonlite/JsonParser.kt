@@ -56,8 +56,13 @@ private class JsonParser(
     private val len = src.length
     private var pos = 0
 
-    // Per-parse 2-way set-associative key table (64 buckets x 2 ways, lazy-allocated on first object).
+    // Per-parse 2-way set-associative key table (64 buckets x 2 ways, deferred until objectsSeen > 1
+    // so single flat objects pay zero cache allocation or key hashing).
+    private var objectsSeen = 0
     private var keyCache: Array<String?>? = null
+
+    // Reusable per-parser buffer for escaped strings (lazy; null when no escapes are encountered).
+    private var strBuf: StringBuilder? = null
 
     fun parseRoot(): Any? {
         if (options.maxDepth < 0) fail("maxDepth must be non-negative: ${options.maxDepth}")
@@ -91,9 +96,9 @@ private class JsonParser(
             if (depth >= SHALLOW_PARSE_DEPTH) parseContainerIterative(depth) else parseArrayShallow(depth)
         }
         '"' -> parseString()
-        't' -> expectLiteral("true", true)
-        'f' -> expectLiteral("false", false)
-        'n' -> expectLiteral("null", null)
+        't' -> expectTrue()
+        'f' -> expectFalse()
+        'n' -> expectNull()
         '-', in '0'..'9' -> parseNumber()
         else -> fail("Unexpected character '$ch'")
     }
@@ -105,6 +110,7 @@ private class JsonParser(
             pos++
             return LinkedHashMap(0)
         }
+        objectsSeen++
         val map: JMMap = LinkedHashMap()
         val childDepth = depth + 1
 
@@ -188,6 +194,7 @@ private class JsonParser(
                         value = map
                         hasValue = true
                     } else {
+                        objectsSeen++
                         if (!peek('"')) fail("Expected string key")
                         val key = parseKey()
                         skipWhitespace()
@@ -215,15 +222,15 @@ private class JsonParser(
                     hasValue = true
                 }
                 't' -> {
-                    value = expectLiteral("true", true)
+                    value = expectTrue()
                     hasValue = true
                 }
                 'f' -> {
-                    value = expectLiteral("false", false)
+                    value = expectFalse()
                     hasValue = true
                 }
                 'n' -> {
-                    value = expectLiteral("null", null)
+                    value = expectNull()
                     hasValue = true
                 }
                 '-', in '0'..'9' -> {
@@ -288,6 +295,7 @@ private class JsonParser(
     private fun parseKey(): String {
         expect('"')
         val start = pos
+        val useCache = objectsSeen > 1
         var hash = 0
 
         while (pos < len) {
@@ -296,7 +304,7 @@ private class JsonParser(
                 val keyLen = pos - start
                 pos++
                 if (keyLen == 0) return ""
-                if (keyLen <= MAX_CACHED_KEY_LEN) {
+                if (useCache && keyLen <= MAX_CACHED_KEY_LEN) {
                     val cache = keyCache ?: arrayOfNulls<String>((KEY_BUCKET_MASK + 1) shl 1).also { keyCache = it }
                     val base = (hash and KEY_BUCKET_MASK) shl 1
                     val w0 = cache[base]
@@ -315,7 +323,7 @@ private class JsonParser(
                 return src.substring(start, start + keyLen)
             }
             if (ch == '\\') {
-                val sb = StringBuilder((pos - start) + 16)
+                val sb = acquireStrBuf((pos - start) + 16)
                 if (pos > start) sb.append(src, start, pos)
                 pos++ // consume '\'
                 appendEscape(sb)
@@ -327,7 +335,7 @@ private class JsonParser(
                     position = pos
                 )
             }
-            hash = 31 * hash + ch.code
+            if (useCache) hash = 31 * hash + ch.code
             pos++
         }
         fail("Unterminated JSON string")
@@ -356,7 +364,7 @@ private class JsonParser(
                 return res
             }
             if (ch == '\\') {
-                val sb = StringBuilder((pos - start) + 16)
+                val sb = acquireStrBuf((pos - start) + 16)
                 if (pos > start) sb.append(src, start, pos)
                 pos++ // consume '\'
                 appendEscape(sb)
@@ -372,6 +380,9 @@ private class JsonParser(
         }
         fail("Unterminated JSON string")
     }
+
+    private fun acquireStrBuf(minCap: Int): StringBuilder =
+        strBuf?.also { it.setLength(0) } ?: StringBuilder(maxOf(64, minCap)).also { strBuf = it }
 
     private fun parseEscapedTail(sb: StringBuilder): String {
         while (pos < len) {
@@ -674,10 +685,28 @@ private class JsonParser(
         return false
     }
 
-    private fun expectLiteral(literal: String, value: Any?): Any? {
-        if (!src.startsWith(literal, pos)) fail("Expected '$literal'")
-        pos += literal.length
-        return value
+    private fun expectTrue(): Boolean {
+        if (pos + 4 > len || src[pos + 1] != 'r' || src[pos + 2] != 'u' || src[pos + 3] != 'e') {
+            fail("Expected 'true'")
+        }
+        pos += 4
+        return true
+    }
+
+    private fun expectFalse(): Boolean {
+        if (pos + 5 > len || src[pos + 1] != 'a' || src[pos + 2] != 'l' || src[pos + 3] != 's' || src[pos + 4] != 'e') {
+            fail("Expected 'false'")
+        }
+        pos += 5
+        return false
+    }
+
+    private fun expectNull(): Any? {
+        if (pos + 4 > len || src[pos + 1] != 'u' || src[pos + 2] != 'l' || src[pos + 3] != 'l') {
+            fail("Expected 'null'")
+        }
+        pos += 4
+        return null
     }
 
     private fun expect(ch: Char) {

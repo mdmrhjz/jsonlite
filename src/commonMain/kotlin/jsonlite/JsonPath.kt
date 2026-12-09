@@ -17,6 +17,12 @@ class JsonPath private constructor(
     internal val steps: List<ReadStep>
 ) {
     private val singleKey: String? = (steps.singleOrNull() as? ReadStep.Key)?.name
+    private val linearSteps: Array<ReadStep>? =
+        if (singleKey == null && steps.all { it is ReadStep.Key || it is ReadStep.Index }) {
+            steps.toTypedArray()
+        } else {
+            null
+        }
 
     companion object {
         /**
@@ -30,12 +36,58 @@ class JsonPath private constructor(
                 ?: throw IllegalArgumentException("Invalid JSON path: '$path'")
             return JsonPath(path, parsed)
         }
+
+        /**
+         * Safely quotes and escapes a single object key for interpolation into a JSON path.
+         *
+         * Returns [key] unchanged with zero allocation when it contains no path-special characters
+         * (`.`, `[`, `]`, quotes, backslashes, or control characters) and is non-empty.
+         */
+        fun quote(key: String): String {
+            if (isSimpleKey(key)) return key
+            val sb = StringBuilder(key.length + 2)
+            appendQuotedKey(sb, key)
+            return sb.toString()
+        }
+
+        /**
+         * Builds an unambiguous, injection-safe JSON path string from runtime [String] keys
+         * and [Int] array indices (e.g., `JsonPath.of("hosts", "192.168.1.1", "ports", 0)`
+         * produces `hosts."192.168.1.1".ports[0]`).
+         *
+         * @throws IllegalArgumentException if [segments] is empty or contains any segment other than [String] or [Int].
+         */
+        fun of(vararg segments: Any): String {
+            require(segments.isNotEmpty()) { "JSON path must have at least one segment" }
+            if (segments.size == 1) {
+                return when (val seg = segments[0]) {
+                    is String -> quote(seg)
+                    is Int -> "[$seg]"
+                    else -> throw IllegalArgumentException(
+                        "Unsupported path segment type ${seg::class.simpleName}; expected String or Int"
+                    )
+                }
+            }
+            val sb = StringBuilder(segments.size * 12)
+            for (seg in segments) {
+                when (seg) {
+                    is String -> appendKeySegment(sb, seg)
+                    is Int -> sb.append('[').append(seg).append(']')
+                    else -> throw IllegalArgumentException(
+                        "Unsupported path segment type ${seg::class.simpleName}; expected String or Int"
+                    )
+                }
+            }
+            return sb.toString()
+        }
     }
 
     /** Evaluates this compiled path against [root], returning `null` if unresolved. */
     fun pick(root: Any?): Any? {
         if (root == null) return null
         singleKey?.let { return (root as? Map<*, *>)?.get(it) }
+        val linear = linearSteps
+        if (linear != null) return evalLinearSteps(root, linear)
         return evalSteps(root, steps)
     }
 
@@ -563,17 +615,32 @@ internal fun parseSimpleIntSlice(s: String, start: Int, end: Int): Int? {
     return if (neg) acc else if (acc == Int.MIN_VALUE) null else -acc
 }
 
+/**
+ * ASCII path-delimiter lookup table shared by [isSimpleKey] and [evalPick]:
+ * - `0`: ordinary simple-key character
+ * - `1`: nesting delimiter (`.` or `[`)
+ * - `2`: special/invalid simple-key character (`]`, `"`, `'`, `\`, or ASCII control `< 0x20`)
+ */
+internal val PATH_CHAR_CLASS: ByteArray = ByteArray(128).apply {
+    for (c in 0 until 0x20) this[c] = 2
+    this['.'.code] = 1
+    this['['.code] = 1
+    this[']'.code] = 2
+    this['"'.code] = 2
+    this['\''.code] = 2
+    this['\\'.code] = 2
+}
+
 /** Returns `true` if [key] is a non-empty single unquoted path segment needing no lexing or quoting. */
 internal fun isSimpleKey(key: String): Boolean {
-    if (key.isEmpty()) return false
-    for (ch in key) {
-        if (
-            ch == '.' || ch == '[' || ch == ']' ||
-            ch == '"' || ch == '\'' || ch == '\\' ||
-            ch.code < 0x20
-        ) {
-            return false
-        }
+    val len = key.length
+    if (len == 0) return false
+    val table = PATH_CHAR_CLASS
+    var i = 0
+    while (i < len) {
+        val code = key[i].code
+        if (code < 128 && table[code].toInt() != 0) return false
+        i++
     }
     return true
 }

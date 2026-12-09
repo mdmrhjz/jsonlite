@@ -698,6 +698,10 @@ private fun jsonMapsEqualShallow(
                 seenLeft.add(ck)
                 rv = canonRight[ck]
             }
+            if (childDepth == 2 && lAnc == null && ((lv is Map<*, *> && rv is Map<*, *>) || (lv is List<*> && rv is List<*>))) {
+                lAnc = arrayOfNulls<Any>(SHALLOW_EQ_DEPTH).also { it[0] = nextL0; it[1] = nextL1 }
+                rAnc = arrayOfNulls<Any>(SHALLOW_EQ_DEPTH).also { it[0] = nextR0; it[1] = nextR1 }
+            }
             if (!jsonValuesEqualShallow(lv, rv, childDepth, maxDepth, nextL0, nextR0, nextL1, nextR1, lAnc, rAnc)) {
                 return false
             }
@@ -757,8 +761,14 @@ private fun jsonListsEqualShallow(
             if (size != right.size) return false
             var i = 0
             while (i < size) {
+                val lv = left[i]
+                val rv = right[i]
+                if (childDepth == 2 && lAnc == null && ((lv is Map<*, *> && rv is Map<*, *>) || (lv is List<*> && rv is List<*>))) {
+                    lAnc = arrayOfNulls<Any>(SHALLOW_EQ_DEPTH).also { it[0] = nextL0; it[1] = nextL1 }
+                    rAnc = arrayOfNulls<Any>(SHALLOW_EQ_DEPTH).also { it[0] = nextR0; it[1] = nextR1 }
+                }
                 if (!jsonValuesEqualShallow(
-                        left[i], right[i], childDepth, maxDepth, nextL0, nextR0, nextL1, nextR1, lAnc, rAnc
+                        lv, rv, childDepth, maxDepth, nextL0, nextR0, nextL1, nextR1, lAnc, rAnc
                     )
                 ) {
                     return false
@@ -770,8 +780,14 @@ private fun jsonListsEqualShallow(
         val lIter = left.iterator()
         val rIter = right.iterator()
         while (lIter.hasNext() && rIter.hasNext()) {
+            val lv = lIter.next()
+            val rv = rIter.next()
+            if (childDepth == 2 && lAnc == null && ((lv is Map<*, *> && rv is Map<*, *>) || (lv is List<*> && rv is List<*>))) {
+                lAnc = arrayOfNulls<Any>(SHALLOW_EQ_DEPTH).also { it[0] = nextL0; it[1] = nextL1 }
+                rAnc = arrayOfNulls<Any>(SHALLOW_EQ_DEPTH).also { it[0] = nextR0; it[1] = nextR1 }
+            }
             if (!jsonValuesEqualShallow(
-                    lIter.next(), rIter.next(), childDepth, maxDepth, nextL0, nextR0, nextL1, nextR1, lAnc, rAnc
+                    lv, rv, childDepth, maxDepth, nextL0, nextR0, nextL1, nextR1, lAnc, rAnc
                 )
             ) {
                 return false
@@ -1352,6 +1368,242 @@ private fun addSignedIntStrings(aRaw: String, bRaw: String): String {
 }
 
 // -----------------------------------------------------------------------------
+// Mutable Exact Decimal Accumulator (Zero-Alloc Scaled-Long Fast Path + Spill)
+// -----------------------------------------------------------------------------
+
+private val POW10_LONG = longArrayOf(
+    1L, 10L, 100L, 1_000L, 10_000L, 100_000L, 1_000_000L,
+    10_000_000L, 100_000_000L, 1_000_000_000L, 10_000_000_000L,
+    100_000_000_000L, 1_000_000_000_000L, 10_000_000_000_000L,
+    100_000_000_000_000L, 1_000_000_000_000_000L, 10_000_000_000_000_000L,
+    100_000_000_000_000_000L, 1_000_000_000_000_000_000L
+)
+
+private const val ACC_LONG_MULT_MIN = Long.MIN_VALUE / 10L
+
+/**
+ * Mutable exact decimal accumulator eliminating per-row [JsonNumber] allocations and
+ * re-validations during `sum`, `sumExact`, and `sumExactOf`.
+ *
+ * Keeps ordinary integer and decimal sums in a single scaled `Long` `(unscaled * 10^-scale)`
+ * with exact scale preservation, spilling seamlessly to arbitrary-precision decimal strings
+ * only on 64-bit overflow, scale > 18, or extreme exponents.
+ */
+private class ExactDecimalAccumulator {
+    private var unscaled: Long = 0L
+    private var scale: Int = 0
+    private var bigRaw: String? = null
+
+    fun addAny(value: Any?) {
+        when (value) {
+            null -> return
+            is JsonNumber -> addValidRaw(value.raw)
+            is Long -> addLong(value)
+            // Double/Float MUST precede Int/Short/Byte for Kotlin/JS finite checks.
+            is Double -> if (value.isFinite()) addValidRaw(formatFiniteNumber(value))
+            is Float -> if (value.isFinite()) addValidRaw(formatFiniteNumber(value))
+            is Int -> addLong(value.toLong())
+            is Short -> addLong(value.toLong())
+            is Byte -> addLong(value.toLong())
+            is Number -> {
+                val raw = value.toString()
+                if (isValidJsonNumber(raw)) {
+                    addValidRaw(raw)
+                } else {
+                    val d = value.toDouble()
+                    if (d.isFinite()) addValidRaw(formatFiniteNumber(d))
+                }
+            }
+        }
+    }
+
+    fun addLong(v: Long) {
+        if (v == 0L) return
+        val big = bigRaw
+        if (big != null) {
+            bigRaw = addDecimalStrings(big, v.toString())
+            return
+        }
+        if (!tryAddScaled(v, 0)) {
+            spill(v.toString())
+        }
+    }
+
+    fun addValidRaw(raw: String) {
+        val big = bigRaw
+        if (big != null) {
+            bigRaw = addDecimalStrings(big, raw)
+            return
+        }
+        if (!tryParseAndAddFast(raw)) {
+            spill(raw)
+        }
+    }
+
+    fun toJsonNumber(): JsonNumber {
+        val big = bigRaw
+        if (big != null) return JsonNumber(big)
+        if (unscaled == 0L) return JsonNumber.ZERO
+        return JsonNumber(formatScaledLong(unscaled, scale))
+    }
+
+    private fun spill(raw: String) {
+        val cur = bigRaw ?: formatScaledLong(unscaled, scale)
+        bigRaw = addDecimalStrings(cur, raw)
+    }
+
+    private fun tryParseAndAddFast(raw: String): Boolean {
+        val n = raw.length
+        var i = 0
+        val neg = raw[0] == '-'
+        if (neg) i = 1
+
+        var acc = 0L // accumulate negatively to represent Long.MIN_VALUE cleanly
+        var overflow = false
+        var fracLen = 0
+        var hasDot = false
+        var eIdx = -1
+
+        while (i < n) {
+            val c = raw[i]
+            if (c == '.') {
+                hasDot = true
+                i++
+                continue
+            }
+            if (c == 'e' || c == 'E') {
+                eIdx = i
+                break
+            }
+            val d = (c.code - '0'.code).toLong()
+            if (hasDot) fracLen++
+            if (!overflow) {
+                if (acc < ACC_LONG_MULT_MIN || acc * 10L < Long.MIN_VALUE + d) {
+                    overflow = true
+                } else {
+                    acc = acc * 10L - d
+                }
+            }
+            i++
+        }
+
+        var expVal = 0
+        if (eIdx != -1) {
+            var j = eIdx + 1
+            var expNeg = false
+            if (raw[j] == '-') {
+                expNeg = true
+                j++
+            } else if (raw[j] == '+') {
+                j++
+            }
+            while (j < n && raw[j] == '0') j++
+            if (n - j > 9) return false
+            var ev = 0
+            while (j < n) {
+                ev = ev * 10 + (raw[j++].code - '0'.code)
+            }
+            expVal = if (expNeg) -ev else ev
+        }
+
+        if (!overflow && acc == 0L) return true
+        if (overflow) return false
+        if (!neg && acc == Long.MIN_VALUE) return false
+
+        val m = if (neg) acc else -acc
+        val netScale = fracLen - expVal
+        if (netScale < 0) {
+            val scaled = mulPow10Checked(m, -netScale)
+            if (scaled == Long.MIN_VALUE) return false
+            return tryAddScaled(scaled, 0)
+        }
+        if (netScale > 18) return false
+        return tryAddScaled(m, netScale)
+    }
+
+    private fun tryAddScaled(m: Long, s: Int): Boolean {
+        if (m == 0L) return true
+        val cur = unscaled
+        if (cur == 0L) {
+            unscaled = m
+            scale = s
+            return true
+        }
+        val curScale = scale
+        return when {
+            s == curScale -> {
+                val sum = cur + m
+                if (((cur xor sum) and (m xor sum)) < 0L) {
+                    false
+                } else {
+                    unscaled = sum
+                    if (sum == 0L) scale = 0
+                    true
+                }
+            }
+            s < curScale -> {
+                val aligned = mulPow10Checked(m, curScale - s)
+                if (aligned == Long.MIN_VALUE) return false
+                val sum = cur + aligned
+                if (((cur xor sum) and (aligned xor sum)) < 0L) {
+                    false
+                } else {
+                    unscaled = sum
+                    if (sum == 0L) scale = 0
+                    true
+                }
+            }
+            else -> {
+                val alignedCur = mulPow10Checked(cur, s - curScale)
+                if (alignedCur == Long.MIN_VALUE) return false
+                val sum = alignedCur + m
+                if (((alignedCur xor sum) and (m xor sum)) < 0L) {
+                    false
+                } else {
+                    unscaled = sum
+                    scale = if (sum == 0L) 0 else s
+                    true
+                }
+            }
+        }
+    }
+
+    private fun mulPow10Checked(v: Long, k: Int): Long {
+        if (k < 0 || k > 18) return Long.MIN_VALUE
+        if (v == 0L) return 0L
+        val p = POW10_LONG[k]
+        val maxAbs = Long.MAX_VALUE / p
+        if (v > maxAbs || v < -maxAbs) return Long.MIN_VALUE
+        return v * p
+    }
+
+    private fun formatScaledLong(value: Long, sc: Int): String {
+        if (value == 0L) return "0"
+        if (sc == 0) return value.toString()
+        val neg = value < 0L
+        val digits = if (neg) {
+            if (value == Long.MIN_VALUE) "9223372036854775808" else (-value).toString()
+        } else {
+            value.toString()
+        }
+        val dLen = digits.length
+        val sb = StringBuilder(maxOf(dLen, sc + 1) + 2)
+        if (neg) sb.append('-')
+        if (dLen <= sc) {
+            sb.append("0.")
+            repeat(sc - dLen) { sb.append('0') }
+            sb.append(digits)
+        } else {
+            val split = dLen - sc
+            sb.append(digits, 0, split)
+            sb.append('.')
+            sb.append(digits, split, dLen)
+        }
+        return sb.toString()
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Exact Decimal Summation Helpers (Strictly on JsonNumber & JMap collections)
 // -----------------------------------------------------------------------------
 
@@ -1364,9 +1616,9 @@ private fun addSignedIntStrings(aRaw: String, bRaw: String): String {
  * @throws IllegalArgumentException if any element's expanded digits exceed the 100,000-digit safety limit.
  */
 fun Iterable<JsonNumber>.sum(): JsonNumber {
-    var total = JsonNumber.ZERO
-    for (n in this) total += n
-    return total
+    val acc = ExactDecimalAccumulator()
+    for (n in this) acc.addValidRaw(n.raw)
+    return acc.toJsonNumber()
 }
 
 /**
@@ -1378,9 +1630,9 @@ fun Iterable<JsonNumber>.sum(): JsonNumber {
  * @throws IllegalArgumentException if any element's expanded digits exceed the 100,000-digit safety limit.
  */
 fun Sequence<JsonNumber>.sum(): JsonNumber {
-    var total = JsonNumber.ZERO
-    for (n in this) total += n
-    return total
+    val acc = ExactDecimalAccumulator()
+    for (n in this) acc.addValidRaw(n.raw)
+    return acc.toJsonNumber()
 }
 
 /**
@@ -1395,20 +1647,14 @@ fun Sequence<JsonNumber>.sum(): JsonNumber {
  */
 fun Iterable<JMap>.sumExact(path: String): JsonNumber {
     if (isSimpleKey(path)) {
-        var total = JsonNumber.ZERO
-        for (row in this) {
-            val n = evalNum(row[path])
-            if (n != null) total += n
-        }
-        return total
+        val acc = ExactDecimalAccumulator()
+        for (row in this) acc.addAny(row[path])
+        return acc.toJsonNumber()
     }
     val steps = parseReadPath(path) ?: return JsonNumber.ZERO
-    var total = JsonNumber.ZERO
-    for (row in this) {
-        val n = evalNum(evalSteps(row, steps))
-        if (n != null) total += n
-    }
-    return total
+    val acc = ExactDecimalAccumulator()
+    for (row in this) acc.addAny(evalSteps(row, steps))
+    return acc.toJsonNumber()
 }
 
 /**
@@ -1423,20 +1669,14 @@ fun Iterable<JMap>.sumExact(path: String): JsonNumber {
  */
 fun Sequence<JMap>.sumExact(path: String): JsonNumber {
     if (isSimpleKey(path)) {
-        var total = JsonNumber.ZERO
-        for (row in this) {
-            val n = evalNum(row[path])
-            if (n != null) total += n
-        }
-        return total
+        val acc = ExactDecimalAccumulator()
+        for (row in this) acc.addAny(row[path])
+        return acc.toJsonNumber()
     }
     val steps = parseReadPath(path) ?: return JsonNumber.ZERO
-    var total = JsonNumber.ZERO
-    for (row in this) {
-        val n = evalNum(evalSteps(row, steps))
-        if (n != null) total += n
-    }
-    return total
+    val acc = ExactDecimalAccumulator()
+    for (row in this) acc.addAny(evalSteps(row, steps))
+    return acc.toJsonNumber()
 }
 
 /**
@@ -1448,12 +1688,12 @@ fun Sequence<JMap>.sumExact(path: String): JsonNumber {
  * @throws IllegalArgumentException if any extracted value's expanded digits exceed the 100,000-digit safety limit.
  */
 fun Iterable<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNumber {
-    var total = JsonNumber.ZERO
+    val acc = ExactDecimalAccumulator()
     for (row in this) {
         val n = JsonScope.Default.selector(row)
-        if (n != null) total += n
+        if (n != null) acc.addValidRaw(n.raw)
     }
-    return total
+    return acc.toJsonNumber()
 }
 
 /**
@@ -1465,10 +1705,10 @@ fun Iterable<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNu
  * @throws IllegalArgumentException if any extracted value's expanded digits exceed the 100,000-digit safety limit.
  */
 fun Sequence<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNumber {
-    var total = JsonNumber.ZERO
+    val acc = ExactDecimalAccumulator()
     for (row in this) {
         val n = JsonScope.Default.selector(row)
-        if (n != null) total += n
+        if (n != null) acc.addValidRaw(n.raw)
     }
-    return total
+    return acc.toJsonNumber()
 }

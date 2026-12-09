@@ -72,15 +72,16 @@ internal fun deepCopyBounded(root: Any?, maxDepth: Int): Any? {
         else -> return root
     }
 
-    val ancestors = arrayOfNulls<Any>(SHALLOW_COPY_DEPTH)
-    return copyShallow(root, depth = 0, maxDepth = maxDepth, ancestors = ancestors)
+    return copyShallow(root, depth = 0, maxDepth = maxDepth, anc0 = null, anc1 = null, ancestors = null)
 }
 
 private fun copyShallow(
     value: Any?,
     depth: Int,
     maxDepth: Int,
-    ancestors: Array<Any?>
+    anc0: Any?,
+    anc1: Any?,
+    ancestors: Array<Any?>?
 ): Any? {
     if (value == null || value is String || value is Number || value is Boolean || value is JsonNumber) {
         return value
@@ -103,19 +104,46 @@ private fun copyShallow(
             "Maximum deepCopy nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
         )
     }
-    var a = 0
-    while (a < depth) {
-        if (ancestors[a] === value) {
+    if (ancestors != null) {
+        var a = 0
+        while (a < depth) {
+            if (ancestors[a] === value) {
+                throw IllegalArgumentException("Circular reference detected during deepCopy")
+            }
+            a++
+        }
+    } else {
+        if (depth >= 1 && anc0 === value) {
             throw IllegalArgumentException("Circular reference detected during deepCopy")
         }
-        a++
+        if (depth >= 2 && anc1 === value) {
+            throw IllegalArgumentException("Circular reference detected during deepCopy")
+        }
     }
 
     if (depth >= SHALLOW_COPY_DEPTH) {
-        return deepCopyIterative(value, maxDepth, ancestors, baseDepth = depth)
+        return deepCopyIterative(value, maxDepth, ancestors!!, baseDepth = depth)
     }
 
-    ancestors[depth] = value
+    var anc = ancestors
+    var nextAnc0 = anc0
+    var nextAnc1 = anc1
+    if (anc != null) {
+        anc[depth] = value
+    } else if (depth == 0) {
+        nextAnc0 = value
+    } else if (depth == 1) {
+        nextAnc1 = value
+    } else {
+        anc = arrayOfNulls<Any>(SHALLOW_COPY_DEPTH).also {
+            it[0] = anc0
+            it[1] = anc1
+            it[2] = value
+        }
+    }
+
+    // Allocate the shared 64-slot ancestor array lazily once at depth == 1 on the first nested
+    // container child so sibling subtrees at depth == 2 (e.g., 6,000 list items) reuse one array.
     val childDepth = depth + 1
     val copied: Any = when (value) {
         is Map<*, *> -> {
@@ -131,7 +159,10 @@ private fun copyShallow(
                 copy[k] = if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
                     v
                 } else {
-                    copyShallow(v, childDepth, maxDepth, ancestors)
+                    if (childDepth == 2 && anc == null && (v is Map<*, *> || v is Iterable<*> || v is Sequence<*> || v is Array<*>)) {
+                        anc = arrayOfNulls<Any>(SHALLOW_COPY_DEPTH).also { it[0] = nextAnc0; it[1] = nextAnc1 }
+                    }
+                    copyShallow(v, childDepth, maxDepth, nextAnc0, nextAnc1, anc)
                 }
             }
             copy
@@ -146,7 +177,10 @@ private fun copyShallow(
                     if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
                         v
                     } else {
-                        copyShallow(v, childDepth, maxDepth, ancestors)
+                        if (childDepth == 2 && anc == null && (v is Map<*, *> || v is Iterable<*> || v is Sequence<*> || v is Array<*>)) {
+                            anc = arrayOfNulls<Any>(SHALLOW_COPY_DEPTH).also { it[0] = nextAnc0; it[1] = nextAnc1 }
+                        }
+                        copyShallow(v, childDepth, maxDepth, nextAnc0, nextAnc1, anc)
                     }
                 )
             }
@@ -163,7 +197,10 @@ private fun copyShallow(
                         if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
                             v
                         } else {
-                            copyShallow(v, childDepth, maxDepth, ancestors)
+                            if (childDepth == 2 && anc == null && (v is Map<*, *> || v is Iterable<*> || v is Sequence<*> || v is Array<*>)) {
+                                anc = arrayOfNulls<Any>(SHALLOW_COPY_DEPTH).also { it[0] = nextAnc0; it[1] = nextAnc1 }
+                            }
+                            copyShallow(v, childDepth, maxDepth, nextAnc0, nextAnc1, anc)
                         }
                     )
                 }
@@ -175,7 +212,10 @@ private fun copyShallow(
                         if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
                             v
                         } else {
-                            copyShallow(v, childDepth, maxDepth, ancestors)
+                            if (childDepth == 2 && anc == null && (v is Map<*, *> || v is Iterable<*> || v is Sequence<*> || v is Array<*>)) {
+                                anc = arrayOfNulls<Any>(SHALLOW_COPY_DEPTH).also { it[0] = nextAnc0; it[1] = nextAnc1 }
+                            }
+                            copyShallow(v, childDepth, maxDepth, nextAnc0, nextAnc1, anc)
                         }
                     )
                 }
@@ -189,7 +229,10 @@ private fun copyShallow(
                     if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
                         v
                     } else {
-                        copyShallow(v, childDepth, maxDepth, ancestors)
+                        if (childDepth == 2 && anc == null && (v is Map<*, *> || v is Iterable<*> || v is Sequence<*> || v is Array<*>)) {
+                            anc = arrayOfNulls<Any>(SHALLOW_COPY_DEPTH).also { it[0] = nextAnc0; it[1] = nextAnc1 }
+                        }
+                        copyShallow(v, childDepth, maxDepth, nextAnc0, nextAnc1, anc)
                     }
                 )
             }
@@ -202,7 +245,10 @@ private fun copyShallow(
                     if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
                         v
                     } else {
-                        copyShallow(v, childDepth, maxDepth, ancestors)
+                        if (childDepth == 2 && anc == null && (v is Map<*, *> || v is Iterable<*> || v is Sequence<*> || v is Array<*>)) {
+                            anc = arrayOfNulls<Any>(SHALLOW_COPY_DEPTH).also { it[0] = nextAnc0; it[1] = nextAnc1 }
+                        }
+                        copyShallow(v, childDepth, maxDepth, nextAnc0, nextAnc1, anc)
                     }
                 )
             }
@@ -217,7 +263,10 @@ private fun copyShallow(
                 copy[i] = if (v == null || v is String || v is Number || v is Boolean || v is JsonNumber) {
                     v
                 } else {
-                    copyShallow(v, childDepth, maxDepth, ancestors)
+                    if (childDepth == 2 && anc == null && (v is Map<*, *> || v is Iterable<*> || v is Sequence<*> || v is Array<*>)) {
+                        anc = arrayOfNulls<Any>(SHALLOW_COPY_DEPTH).also { it[0] = nextAnc0; it[1] = nextAnc1 }
+                    }
+                    copyShallow(v, childDepth, maxDepth, nextAnc0, nextAnc1, anc)
                 }
                 i++
             }
@@ -225,7 +274,7 @@ private fun copyShallow(
         }
         else -> value
     }
-    ancestors[depth] = null
+    if (anc != null) anc[depth] = null
     return copied
 }
 
@@ -452,6 +501,37 @@ fun JMMap.putAt(path: String, value: Any?) {
     }
     val steps = parseWritePath(path, requireLeadingKey = true)
     putAtSteps(this, steps, value, allowListNullPadding = true)
+}
+
+/**
+ * Atomically writes [value] at the root-array [path] (e.g., `"[0].port"`, `"[-1].name"`, or `"[2]"`)
+ * on this mutable list of JSON objects.
+ *
+ * Every path must begin with an array index. Depth-0 replacements or appends (`"[i]"`) require
+ * [value] to be a JSON object (`Map`) and never pad `null` gaps at root level (`i > size` throws
+ * [IndexOutOfBoundsException]); nested lists inside elements may still auto-pad normally.
+ *
+ * @throws IllegalArgumentException if [path] is invalid or does not start with an index.
+ * @throws IllegalStateException if a depth-0 write supplies a non-object value, if an intermediate
+ * value conflicts with the required container type, or if this list is read-only.
+ * @throws IndexOutOfBoundsException if a root index would pad nulls or a negative index underflows.
+ */
+fun MutableList<JMMap>.putAt(path: String, value: Any?) {
+    val steps = parseWritePath(path, requireLeadingKey = false)
+    require(steps.first() is WriteStep.Index) {
+        "Write path on a JSON array must start with an index: '$path'"
+    }
+    val writeValue: Any? = if (steps.size == 1) {
+        if (value !is Map<*, *>) {
+            throw IllegalStateException(
+                "Cannot write non-object ${value?.let { it::class.simpleName } ?: "null"} into MutableList<JMMap> at '$path'"
+            )
+        }
+        if (value is MutableMap<*, *>) value else shallowCopyMap(value)
+    } else {
+        value
+    }
+    putAtSteps(this, steps, writeValue, allowListNullPadding = false)
 }
 
 /**
@@ -698,10 +778,30 @@ fun JMMap.removeAt(path: String) {
         return
     }
     val steps = parseWritePath(path, requireLeadingKey = true)
+    removeAtSteps(this, steps)
+}
+
+/**
+ * Removes the element or nested field at root-array [path] (e.g., `"[0]"`, `"[-1]"`, `"[0].debug"`)
+ * if it exists; otherwise does nothing.
+ *
+ * @throws IllegalArgumentException if [path] is empty, syntactically invalid, or does not start with an index.
+ * @throws IllegalStateException if the receiver list itself is read-only.
+ */
+fun MutableList<JMMap>.removeAt(path: String) {
+    val steps = parseWritePath(path, requireLeadingKey = false)
+    require(steps.first() is WriteStep.Index) {
+        "Remove path on a JSON array must start with an index: '$path'"
+    }
+    removeAtSteps(this, steps)
+}
+
+@Suppress("UNCHECKED_CAST")
+private fun removeAtSteps(root: Any, steps: List<WriteStep>) {
     val depthCount = steps.size
     val containers = arrayOfNulls<Any>(depthCount)
     val resolvedKeys = arrayOfNulls<Any>(depthCount)
-    var current: Any? = this
+    var current: Any? = root
 
     for (i in 0 until steps.lastIndex) {
         containers[i] = current ?: return
@@ -821,6 +921,8 @@ fun JMMap.removeAt(path: String) {
     }
 }
 
+private const val SHALLOW_MERGE_DEPTH = 64
+
 private class MergeFrame(
     val target: JMMap,
     val source: Map<*, *>,
@@ -828,12 +930,13 @@ private class MergeFrame(
 )
 
 /**
- * Iteratively performs a deep override merge of [override] onto this map with cycle and depth guards.
+ * Performs a deep override merge of [override] onto this map using hybrid shallow recursion (`< 64`)
+ * with heap-stack fallback, cycle detection, and [MAX_TRAVERSAL_DEPTH] enforcement.
  *
  * This is a deep override merge (not RFC 7396 JSON Merge Patch): when [ignoreNulls] is `false`,
  * `null` entries in [override] write explicit `null` values rather than deleting keys.
  *
- * - Nested maps present in both maps are merged recursively (iteratively on the heap).
+ * - Nested maps present in both maps are merged recursively.
  * - All other values (primitives, lists, and explicit `null`s when [ignoreNulls] is `false`)
  *   from [override] replace values in this map.
  * - Neither the receiver nor [override] is ever mutated.
@@ -856,8 +959,121 @@ fun JMap.mergeWith(
     val out: JMMap = if (deepCopy) deepCopy() else shallowCopyMap(this)
     if (override.isEmpty()) return out
 
+    mergeShallow(
+        target = out,
+        source = override,
+        depth = 0,
+        ignoreNulls = ignoreNulls,
+        deepCopy = deepCopy,
+        anc0 = null,
+        anc1 = null,
+        ancestors = null
+    )
+    return out
+}
+
+@Suppress("UNCHECKED_CAST")
+private fun mergeShallow(
+    target: JMMap,
+    source: Map<*, *>,
+    depth: Int,
+    ignoreNulls: Boolean,
+    deepCopy: Boolean,
+    anc0: Any?,
+    anc1: Any?,
+    ancestors: Array<Any?>?
+) {
+    var anc = ancestors
+    var nextAnc0 = anc0
+    var nextAnc1 = anc1
+    if (anc != null) {
+        anc[depth] = source
+    } else if (depth == 0) {
+        nextAnc0 = source
+    } else if (depth == 1) {
+        nextAnc1 = source
+    } else {
+        anc = arrayOfNulls<Any>(SHALLOW_MERGE_DEPTH).also {
+            it[0] = anc0
+            it[1] = anc1
+            it[2] = source
+        }
+    }
+
+    val childDepth = depth + 1
+    for (entry in source.entries) {
+        val rawKey = entry.key ?: continue
+        val key = if (rawKey is String) rawKey else rawKey.toString()
+        val v = entry.value
+
+        if (ignoreNulls && v == null) continue
+
+        val existing = target[key]
+
+        if (v is Map<*, *> && (existing is Map<*, *> || ignoreNulls)) {
+            if (childDepth >= MAX_TRAVERSAL_DEPTH) {
+                throw IllegalArgumentException(
+                    "Maximum mergeWith nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
+                )
+            }
+            if (anc != null) {
+                var i = 0
+                while (i < childDepth) {
+                    if (anc[i] === v) {
+                        throw IllegalArgumentException("Circular reference detected during mergeWith")
+                    }
+                    i++
+                }
+            } else {
+                if (nextAnc0 === v || (childDepth >= 2 && nextAnc1 === v)) {
+                    throw IllegalArgumentException("Circular reference detected during mergeWith")
+                }
+            }
+
+            val childTarget: JMMap = if (existing is Map<*, *>) {
+                if (v.isEmpty()) continue
+                if (deepCopy) {
+                    existing as JMMap
+                } else {
+                    shallowCopyMap(existing).also { target[key] = it }
+                }
+            } else {
+                val fresh: JMMap = LinkedHashMap(mapCapacity(v.size))
+                target[key] = fresh
+                if (v.isEmpty()) continue
+                fresh
+            }
+
+            if (childDepth >= SHALLOW_MERGE_DEPTH) {
+                mergeIterative(childTarget, v, ignoreNulls, deepCopy, anc!!, baseDepth = childDepth)
+            } else {
+                if (childDepth == 2 && anc == null) {
+                    anc = arrayOfNulls<Any>(SHALLOW_MERGE_DEPTH).also { it[0] = nextAnc0; it[1] = nextAnc1 }
+                }
+                mergeShallow(childTarget, v, childDepth, ignoreNulls, deepCopy, nextAnc0, nextAnc1, anc)
+            }
+        } else if (deepCopy) {
+            val remaining = (MAX_TRAVERSAL_DEPTH - childDepth).coerceAtLeast(0)
+            target[key] = deepCopyBounded(v, remaining)
+        } else {
+            target[key] = v
+        }
+    }
+    if (anc != null) anc[depth] = null
+}
+
+/** Explicit heap-stack merge engine invoked when map nesting reaches [SHALLOW_MERGE_DEPTH]. */
+@Suppress("UNCHECKED_CAST")
+private fun mergeIterative(
+    rootTarget: JMMap,
+    rootSource: Map<*, *>,
+    ignoreNulls: Boolean,
+    deepCopy: Boolean,
+    ancestors: Array<Any?>,
+    baseDepth: Int
+) {
     val stack = ArrayList<MergeFrame>()
-    stack += MergeFrame(out, override, override.entries.iterator())
+    stack += MergeFrame(rootTarget, rootSource, rootSource.entries.iterator())
 
     while (stack.isNotEmpty()) {
         val frame = stack.last()
@@ -876,12 +1092,19 @@ fun JMap.mergeWith(
         val existing = frame.target[key]
 
         if (v is Map<*, *> && (existing is Map<*, *> || ignoreNulls)) {
-            if (stack.size >= MAX_TRAVERSAL_DEPTH) {
+            if (baseDepth + stack.size >= MAX_TRAVERSAL_DEPTH) {
                 throw IllegalArgumentException(
                     "Maximum mergeWith nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
                 )
             }
             var i = 0
+            while (i < baseDepth) {
+                if (ancestors[i] === v) {
+                    throw IllegalArgumentException("Circular reference detected during mergeWith")
+                }
+                i++
+            }
+            i = 0
             val depth = stack.size
             while (i < depth) {
                 if (stack[i].source === v) {
@@ -892,7 +1115,6 @@ fun JMap.mergeWith(
 
             if (existing is Map<*, *>) {
                 if (v.isNotEmpty()) {
-                    @Suppress("UNCHECKED_CAST")
                     val childTarget: JMMap = if (deepCopy) {
                         existing as JMMap
                     } else {
@@ -908,14 +1130,12 @@ fun JMap.mergeWith(
                 }
             }
         } else if (deepCopy) {
-            val remaining = (MAX_TRAVERSAL_DEPTH - stack.size).coerceAtLeast(0)
+            val remaining = (MAX_TRAVERSAL_DEPTH - baseDepth - stack.size).coerceAtLeast(0)
             frame.target[key] = deepCopyBounded(v, remaining)
         } else {
             frame.target[key] = v
         }
     }
-
-    return out
 }
 
 private fun shallowCopyMap(source: Map<*, *>): JMMap {
