@@ -23,6 +23,15 @@ interface JsonScope {
      */
     fun Any?.pick(path: String): Any? = evalPick(this, path)
 
+    /**
+     * Returns `true` if [path] resolves to an existing map entry or in-bounds list slot in this
+     * value, even when the stored value is explicit JSON `null`.
+     *
+     * Distinguishes a missing property from an explicit `null`; returns `false` if the receiver
+     * is `null` or [path] is empty or syntactically invalid.
+     */
+    fun Any?.containsPath(path: String): Boolean = evalContainsPath(this, path)
+
     /** Returns the [String] at [path], or `null` if missing, `null`, or not a string. */
     fun Any?.str(path: String): String? = pick(path) as? String
 

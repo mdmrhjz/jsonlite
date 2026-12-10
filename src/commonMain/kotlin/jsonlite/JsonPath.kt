@@ -16,13 +16,40 @@ class JsonPath private constructor(
     val raw: String,
     internal val steps: List<ReadStep>
 ) {
-    private val singleKey: String? = (steps.singleOrNull() as? ReadStep.Key)?.name
+    internal val singleKey: String? = (steps.singleOrNull() as? ReadStep.Key)?.name
     private val linearSteps: Array<ReadStep>? =
         if (singleKey == null && steps.all { it is ReadStep.Key || it is ReadStep.Index }) {
             steps.toTypedArray()
         } else {
             null
         }
+    private val cachedWriteSteps: List<WriteStep>? by lazy {
+        val key = singleKey
+        if (key != null) {
+            listOf(WriteStep.Key(key))
+        } else {
+            val linear = linearSteps ?: return@lazy null
+            List(linear.size) { i ->
+                when (val s = linear[i]) {
+                    is ReadStep.Key -> WriteStep.Key(s.name)
+                    is ReadStep.Index -> WriteStep.Index(s.index)
+                    else -> error("Unexpected non-linear step")
+                }
+            }
+        }
+    }
+
+    internal fun requireWriteSteps(requireLeadingKey: Boolean, opName: String = "Write"): List<WriteStep> {
+        val ws = cachedWriteSteps ?: throw IllegalArgumentException(
+            "Wildcards, slices, and multi-indices are not allowed in write path: '$raw'"
+        )
+        if (requireLeadingKey) {
+            require(ws.first() is WriteStep.Key) {
+                "$opName path on a JSON object must start with a key: '$raw'"
+            }
+        }
+        return ws
+    }
 
     companion object {
         /**
@@ -89,6 +116,21 @@ class JsonPath private constructor(
         val linear = linearSteps
         if (linear != null) return evalLinearSteps(root, linear)
         return evalSteps(root, steps)
+    }
+
+    /**
+     * Returns `true` if this compiled path resolves to an existing map entry or in-bounds list slot
+     * in [root], even when the stored value is JSON `null`.
+     *
+     * For wildcard, slice, or multi-index paths, returns `true` if at least one matching element
+     * satisfies the remaining path.
+     */
+    fun exists(root: Any?): Boolean {
+        if (root == null) return false
+        singleKey?.let { return (root as? Map<*, *>)?.containsKey(it) == true }
+        val linear = linearSteps
+        if (linear != null) return evalLinearContainsPath(root, linear)
+        return evalStepsContainsPath(root, steps)
     }
 
     /** Returns the [String] at this path, or `null` if missing or not a string. */

@@ -45,6 +45,18 @@ class ShapeBuilder(private val deepCopy: Boolean = false) : JsonScope {
         }
     }
 
+    /** Assigns [value] at this pre-compiled [JsonPath] without re-lexing the path string. */
+    infix fun JsonPath.to(value: Any?) {
+        root.putAt(this, if (deepCopy) deepCopyBounded(value, MAX_TRAVERSAL_DEPTH) else value)
+    }
+
+    /** Conditionally assigns [value] at this pre-compiled [JsonPath] only if [value] is non-null. */
+    infix fun JsonPath.toIfNotNull(value: Any?) {
+        if (value != null) {
+            root.putAt(this, if (deepCopy) deepCopyBounded(value, MAX_TRAVERSAL_DEPTH) else value)
+        }
+    }
+
     /** Returns the constructed mutable map. */
     fun build(): JMMap = root
 }

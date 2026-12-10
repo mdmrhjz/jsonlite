@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "com.github.mdmrhjz"
-version = "0.9.3"
+version = "0.9.4"
 
 repositories {
     mavenCentral()
@@ -18,13 +18,23 @@ kotlin {
     iosSimulatorArm64()
     macosArm64()
     linuxX64()
-    js(IR) {
+    mingwX64()
+    js {
         browser()
         nodejs {
             testTask {
                 useMocha {
-                    timeout = "10s"
+                    timeout = "60s"
                 }
+            }
+        }
+    }
+    @OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
+    wasmJs {
+        browser()
+        nodejs {
+            testTask {
+                useMocha { timeout = "60s" }
             }
         }
     }

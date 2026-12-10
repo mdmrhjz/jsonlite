@@ -26,14 +26,43 @@ private val NATIVE_UTF8_PARSE_HANDLE: MethodHandle? = try {
     null
 }
 
+/**
+ * Auto-detects `Json.stringifyToBytes(Any?, Boolean, String, Boolean)` once at class load in a
+ * `static final` field so HotSpot C2 constant-folds `invokeExact` into a direct inlined call on
+ * v0.9.4+, while historical tags (v0.9.0–v0.9.3) fall back cleanly to `toJsonString().encodeToByteArray()`.
+ */
+private val NATIVE_UTF8_SERIALIZE_HANDLE: MethodHandle? = try {
+    val method = Json::class.java.getMethod(
+        "stringifyToBytes",
+        Any::class.java,
+        java.lang.Boolean.TYPE,
+        String::class.java,
+        java.lang.Boolean.TYPE
+    )
+    val mh = MethodHandles.publicLookup().unreflect(method)
+    MethodHandles.insertArguments(mh, 2, false, "  ", false)
+        .bindTo(Json)
+        .asType(MethodType.methodType(Any::class.java, Any::class.java))
+} catch (_: NoSuchMethodException) {
+    null
+}
+
+private fun invokeSerializeBytes(mh: MethodHandle, doc: Any): Any = mh.invokeExact(doc)
+
 class JsonliteTarget(override val name: String, payloads: BenchPayloads) : BenchTarget {
     override val supportsJsonliteOnly: Boolean = true
 
     val usesNativeUtf8Bytes: Boolean get() = NATIVE_UTF8_PARSE_HANDLE != null
+    val usesNativeUtf8SerializeBytes: Boolean get() = NATIVE_UTF8_SERIALIZE_HANDLE != null
 
     private fun parseUtf8(bytes: ByteArray): Any {
         val mh = NATIVE_UTF8_PARSE_HANDLE
         return if (mh != null) mh.invokeExact(bytes) else Json.parseObject(bytes.decodeToString())
+    }
+
+    private fun serializeUtf8Bytes(doc: JMap): ByteArray {
+        val mh = NATIVE_UTF8_SERIALIZE_HANDLE
+        return if (mh != null) invokeSerializeBytes(mh, doc) as ByteArray else doc.toJsonString().encodeToByteArray()
     }
 
     // Parsed documents across all 4 profiles
@@ -71,6 +100,7 @@ class JsonliteTarget(override val name: String, payloads: BenchPayloads) : Bench
     override fun parseTinyString(raw: String): Any = Json.parseObject(raw)
     override fun parseTinyBytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeTiny(): String = tinyDoc.toJsonString()
+    override fun serializeTinyBytes(): ByteArray = serializeUtf8Bytes(tinyDoc)
     override fun tinyDeepCopyAndMerge(): Any = tinyDoc.mergeWith(tinyPatch)
     override fun tinyDiff(): Int = tinyDoc.diff(tinyModDoc).size
 
@@ -78,16 +108,19 @@ class JsonliteTarget(override val name: String, payloads: BenchPayloads) : Bench
     override fun parseMediumString(raw: String): Any = Json.parseObject(raw)
     override fun parseMediumBytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeMedium(): String = mediumDoc.toJsonString()
+    override fun serializeMediumBytes(): ByteArray = serializeUtf8Bytes(mediumDoc)
 
     // --- UTF-8 ---
     override fun parseUtf8String(raw: String): Any = Json.parseObject(raw)
     override fun parseUtf8Bytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeUtf8(): String = utf8Doc.toJsonString()
+    override fun serializeUtf8Bytes(): ByteArray = serializeUtf8Bytes(utf8Doc)
 
     // --- LARGE ---
     override fun parseLargeString(raw: String): Any = Json.parseObject(raw)
     override fun parseLargeBytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeLarge(): String = largeDoc.toJsonString()
+    override fun serializeLargeBytes(): ByteArray = serializeUtf8Bytes(largeDoc)
 
     override fun streamLargeToAppendable(sink: StringBuilder): Int {
         sink.setLength(0)

@@ -71,7 +71,7 @@ tasks.register("benchAll") {
         val tagsToTest = if (tagsProp != null) {
             tagsProp.split(",").map { it.trim() }.filter { it.isNotEmpty() && it != "none" }
         } else {
-            listOf("v0.9.0", "v0.9.1", "v0.9.2")
+            listOf("v0.9.0", "v0.9.1", "v0.9.2", "v0.9.3")
         }
         val competitorsProp = findProperty("benchCompetitors") as String?
         val competitors = if (competitorsProp != null) {

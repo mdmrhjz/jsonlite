@@ -11,9 +11,11 @@ All copying, merging, and diffing engines use hybrid shallow recursion (`< 64`) 
 `shape(deepCopy = false) { ... }` creates a `JMMap` (`LinkedHashMap<String, Any?>`) using flat path assignments. `ShapeBuilder` implements `JsonScope`, so `Any?` accessors (`str`, `int`, `obj`, `list`, `objs`, `*List`, `*Map`) work inside `shape` without wrapping in `withJson`.
 
 ```kotlin
+val timeoutPath = JsonPath.compile("routes['/api/v1.0'].timeoutMs")
+
 val event = shape(deepCopy = true) {
     "id" to rawAny.str("event.id")
-    "routes['/api/v1.0'].timeoutMs" to 3000
+    timeoutPath to 3000                                      // compiled JsonPath works in shape, putAt & removeAt
     "routes['/api/v1.0'].methods[0]" to "GET"
     "optionalCoupon" toIfNotNull rawAny.str("discount.code") // omitted when null
 }
@@ -31,8 +33,8 @@ val event = shape(deepCopy = true) {
 ```kotlin
 val doc = shape { "tags[0]" to "edge"; "tags[1]" to "tls" }
 doc.putAt("tags[-1]", "mtls")        // overwrites "tls"
-doc.putAt("meta.retries", 3)         // auto-creates missing intermediate maps
-doc.removeAt("tags[0]")              // removes "edge"; missing paths are a safe no-op
+doc.putAt("meta.retries", 3)         // auto-creates missing intermediate maps (String or compiled JsonPath)
+doc.removeAt("tags[0]")              // removes "edge"; missing paths are a safe no-op (String or JsonPath)
 
 // Root-array mutation parity on MutableList<JMMap>
 val nodes = mutableListOf(shape { "id" to "n1"; "port" to 8080 })

@@ -24,4 +24,4 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run multiplatform tests
-        run: ./gradlew jvmTest linuxX64Test jsNodeTest
+        run: ./gradlew jvmTest linuxX64Test jsNodeTest wasmJsNodeTest compileKotlinMingwX64

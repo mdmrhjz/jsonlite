@@ -58,7 +58,9 @@ data class JsonParseOptions(
 class JsonParseException(
     message: String,
     val position: Int
-) : IllegalArgumentException("$message (at index $position)")
+) : IllegalArgumentException("$message (at index $position)") {
+    internal val rawMessage: String = message
+}
 
 /**
  * Canonical hashable key wrapper returned by [Json.key].
@@ -288,17 +290,113 @@ object Json {
     ): Any? = parseJsonAnyUtf8Impl(bytes, offset, length, options)
 
     /**
+     * Lazily parses a sequence of NDJSON / JSON Lines records, skipping blank lines.
+     *
+     * Each non-blank line is parsed lazily via [parseAny] as the returned [Sequence] is consumed,
+     * enabling streaming log/telemetry processing and early short-circuiting with `.take(n)`.
+     * Errors include the 1-based line number (counting blank lines) while preserving `position`
+     * as the zero-based character offset within that line.
+     *
+     * @throws JsonParseException when a consumed non-blank line is malformed or exceeds `maxDepth`.
+     */
+    fun parseLines(
+        lines: Sequence<String>,
+        options: JsonParseOptions = JsonParseOptions()
+    ): Sequence<Any?> = sequence {
+        var lineNumber = 0
+        for (line in lines) {
+            lineNumber++
+            if (line.isBlank()) continue
+            val value = try {
+                parseJsonAnyImpl(line, options)
+            } catch (e: JsonParseException) {
+                throw JsonParseException("Line $lineNumber: ${e.rawMessage}", e.position)
+            }
+            yield(value)
+        }
+    }
+
+    /** Lazily parses newline-delimited JSON (NDJSON / JSON Lines) text, skipping blank lines. */
+    fun parseLines(
+        ndjson: String,
+        options: JsonParseOptions = JsonParseOptions()
+    ): Sequence<Any?> = parseLines(ndjson.lineSequence(), options)
+
+    /**
+     * Lazily parses a sequence of NDJSON / JSON Lines records where every non-blank line must be
+     * a JSON object (`{ ... }`), skipping blank lines.
+     *
+     * Errors include the 1-based line number (counting blank lines) while preserving `position`
+     * as the zero-based character offset within that line.
+     *
+     * @throws JsonParseException when a consumed non-blank line is malformed, exceeds `maxDepth`,
+     * or is not a JSON object.
+     */
+    fun parseObjectLines(
+        lines: Sequence<String>,
+        options: JsonParseOptions = JsonParseOptions()
+    ): Sequence<JMMap> = sequence {
+        var lineNumber = 0
+        for (line in lines) {
+            lineNumber++
+            if (line.isBlank()) continue
+            val obj = try {
+                parseJsonObjectImpl(line, options)
+            } catch (e: JsonParseException) {
+                throw JsonParseException("Line $lineNumber: ${e.rawMessage}", e.position)
+            }
+            yield(obj)
+        }
+    }
+
+    /**
+     * Lazily parses newline-delimited JSON object (NDJSON / JSON Lines) text, skipping blank lines.
+     */
+    fun parseObjectLines(
+        ndjson: String,
+        options: JsonParseOptions = JsonParseOptions()
+    ): Sequence<JMMap> = parseObjectLines(ndjson.lineSequence(), options)
+
+    /**
      * Serializes any JSON-compatible value (maps, lists, sets, sequences, arrays, primitives,
-     * [JsonNumber], or `null`) into a JSON string using an iterative, cycle-safe traversal.
+     * [JsonNumber], or `null`) into a JSON string using a hybrid shallow/iterative, cycle-safe traversal.
      *
      * Unknown object types fall back to their [toString] representation as JSON strings.
      * Prefer [Double] or [JsonNumber] over [Float] for consistent text across JVM, Native, and JS.
      *
+     * @param pretty When `true`, formats output with newlines and indentation.
+     * @param indent Indentation unit used per nesting level when [pretty] is `true`.
+     * @param sortKeys When `true`, emits object keys in deterministic lexicographical order
+     * at every nesting depth (zero overhead when `false`).
      * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
      * or excessive nesting depth is encountered.
      */
-    fun stringify(value: Any?, pretty: Boolean = false, indent: String = "  "): String =
-        serializeJson(value, pretty, indent)
+    fun stringify(
+        value: Any?,
+        pretty: Boolean = false,
+        indent: String = "  ",
+        sortKeys: Boolean = false
+    ): String = serializeJson(value, pretty, indent, sortKeys)
+
+    /**
+     * Serializes any JSON-compatible value directly into UTF-8 JSON bytes without building an
+     * intermediate [String], eliminating JVM UTF-16 inflation on non-ASCII payloads.
+     *
+     * Produces output byte-for-byte identical to `Json.stringify(value, pretty, indent, sortKeys).encodeToByteArray()`.
+     *
+     * @param pretty When `true`, formats output with newlines and indentation.
+     * @param indent Indentation unit used per nesting level when [pretty] is `true`.
+     * @param sortKeys When `true`, emits object keys in deterministic lexicographical order
+     * at every nesting depth (zero overhead when `false`).
+     * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
+     * or excessive nesting depth is encountered.
+     */
+    fun stringifyToBytes(
+        value: Any?,
+        pretty: Boolean = false,
+        indent: String = "  ",
+        sortKeys: Boolean = false
+    ): ByteArray = serializeJsonToUtf8Bytes(value, pretty, indent, sortKeys)
 
     /**
      * Streams any JSON-compatible value directly into [out] without allocating an intermediate
@@ -307,6 +405,8 @@ object Json {
      * When targeting a [StringBuilder] for large payloads, pass an initial capacity when
      * constructing the builder to avoid buffer reallocations.
      *
+     * @param sortKeys When `true`, emits object keys in deterministic lexicographical order
+     * at every nesting depth (zero overhead when `false`).
      * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
      * or excessive nesting depth is encountered.
      */
@@ -314,10 +414,55 @@ object Json {
         value: Any?,
         out: Appendable,
         pretty: Boolean = false,
-        indent: String = "  "
+        indent: String = "  ",
+        sortKeys: Boolean = false
     ) {
-        writeJson(value, out, pretty, indent)
+        writeJson(value, out, pretty, indent, sortKeys)
     }
+
+    /**
+     * Serializes a sequence of arbitrary JSON values as compact NDJSON / JSON Lines separated by
+     * `'\n'` (without a trailing newline).
+     */
+    fun stringifyLines(values: Sequence<Any?>, sortKeys: Boolean = false): String =
+        serializeJsonLines(values.iterator(), sortKeys)
+
+    /**
+     * Serializes an iterable of arbitrary JSON values as compact NDJSON / JSON Lines separated by
+     * `'\n'` (without a trailing newline).
+     */
+    fun stringifyLines(values: Iterable<Any?>, sortKeys: Boolean = false): String =
+        serializeJsonLines(values.iterator(), sortKeys)
+
+    /**
+     * Streams a sequence of arbitrary JSON values directly into [out] as compact NDJSON / JSON Lines
+     * separated by `'\n'` (without a trailing newline), reusing a single internal buffer across all records.
+     */
+    fun writeLinesTo(values: Sequence<Any?>, out: Appendable, sortKeys: Boolean = false) {
+        writeJsonLines(values.iterator(), out, sortKeys)
+    }
+
+    /**
+     * Streams an iterable of arbitrary JSON values directly into [out] as compact NDJSON / JSON Lines
+     * separated by `'\n'` (without a trailing newline), reusing a single internal buffer across all records.
+     */
+    fun writeLinesTo(values: Iterable<Any?>, out: Appendable, sortKeys: Boolean = false) {
+        writeJsonLines(values.iterator(), out, sortKeys)
+    }
+
+    /**
+     * Serializes a sequence of arbitrary JSON values directly into UTF-8 NDJSON / JSON Lines bytes
+     * separated by `'\n'` (without a trailing newline) without building an intermediate [String].
+     */
+    fun stringifyLinesToBytes(values: Sequence<Any?>, sortKeys: Boolean = false): ByteArray =
+        serializeJsonLinesToUtf8Bytes(values.iterator(), sortKeys)
+
+    /**
+     * Serializes an iterable of arbitrary JSON values directly into UTF-8 NDJSON / JSON Lines bytes
+     * separated by `'\n'` (without a trailing newline) without building an intermediate [String].
+     */
+    fun stringifyLinesToBytes(values: Iterable<Any?>, sortKeys: Boolean = false): ByteArray =
+        serializeJsonLinesToUtf8Bytes(values.iterator(), sortKeys)
 
     /**
      * Returns an isolated deep mutable copy of any JSON-compatible value (maps, lists, sets,

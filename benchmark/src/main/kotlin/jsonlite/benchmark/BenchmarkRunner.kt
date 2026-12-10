@@ -90,23 +90,35 @@ fun main(args: Array<String>) {
     val verifySink = StringBuilder(payloads.largeJson.length + 64)
 
     for (t in targets) {
-        // Tiny parity (String, UTF-8 ByteArray, Serialize)
+        // Tiny parity (String, UTF-8 ByteArray parse & serialize)
         check(Json.equals(Json.parseAny(t.serializeTiny()), refTinyDoc)) { "${t.name} tiny serialize mismatch" }
+        check(Json.equals(Json.parseAny(t.serializeTinyBytes().decodeToString()), refTinyDoc)) {
+            "${t.name} tiny UTF-8 byte serialize mismatch"
+        }
         check(Json.equals(Json.parseAny(t.serializeParsed(t.parseTinyBytes(payloads.tinyBytes))), refTinyDoc)) {
             "${t.name} tiny UTF-8 byte parse mismatch"
         }
         // Medium parity
         check(Json.equals(Json.parseAny(t.serializeMedium()), refMediumDoc)) { "${t.name} medium serialize mismatch" }
+        check(Json.equals(Json.parseAny(t.serializeMediumBytes().decodeToString()), refMediumDoc)) {
+            "${t.name} medium UTF-8 byte serialize mismatch"
+        }
         check(Json.equals(Json.parseAny(t.serializeParsed(t.parseMediumBytes(payloads.mediumBytes))), refMediumDoc)) {
             "${t.name} medium UTF-8 byte parse mismatch"
         }
         // Multilingual UTF-8 + escapes parity
         check(Json.equals(Json.parseAny(t.serializeUtf8()), refUtf8Doc)) { "${t.name} utf8 serialize mismatch" }
+        check(Json.equals(Json.parseAny(t.serializeUtf8Bytes().decodeToString()), refUtf8Doc)) {
+            "${t.name} utf8 UTF-8 byte serialize mismatch"
+        }
         check(Json.equals(Json.parseAny(t.serializeParsed(t.parseUtf8Bytes(payloads.utf8Bytes))), refUtf8Doc)) {
             "${t.name} utf8 UTF-8 byte parse mismatch"
         }
         // Large parity (Serialize, UTF-8 bytes, Streaming, Queries, Views, Join)
         check(Json.equals(Json.parseAny(t.serializeLarge()), refLargeDoc)) { "${t.name} large serialize mismatch" }
+        check(Json.equals(Json.parseAny(t.serializeLargeBytes().decodeToString()), refLargeDoc)) {
+            "${t.name} large UTF-8 byte serialize mismatch"
+        }
         check(Json.equals(Json.parseAny(t.serializeParsed(t.parseLargeBytes(payloads.largeBytes))), refLargeDoc)) {
             "${t.name} large UTF-8 byte parse mismatch"
         }
@@ -242,8 +254,11 @@ fun main(args: Array<String>) {
     }
 
     val jsonliteTarget = targets.filterIsInstance<JsonliteTarget>().firstOrNull()
-    val utf8ModeLabel = jsonliteTarget?.let {
+    val utf8ParseModeLabel = jsonliteTarget?.let {
         if (it.usesNativeUtf8Bytes) "native UTF-8 ByteArray" else "fallback (decodeToString)"
+    }
+    val utf8SerializeModeLabel = jsonliteTarget?.let {
+        if (it.usesNativeUtf8SerializeBytes) "native UTF-8 ByteArray" else "fallback (toJsonString + encodeToByteArray)"
     }
 
     println("==========================================================================")
@@ -252,8 +267,9 @@ fun main(args: Array<String>) {
     println("  medium : ${payloads.mediumBytes.size / 1024} KB (${payloads.mediumBytes.size} B — 45 nested catalog items)")
     println("  utf8   : ${payloads.utf8Bytes.size / 1024} KB (${payloads.utf8Bytes.size} B — 75 Arabic/CJK/Cyrillic/emoji + escapes)")
     println("  large  : ${payloads.largeBytes.size / 1024} KB (6,000 wide 14-key telemetry events + 20k orders)")
-    if (utf8ModeLabel != null) {
-        println("  jsonlite byte parser: $utf8ModeLabel")
+    if (utf8ParseModeLabel != null) {
+        println("  jsonlite byte parser    : $utf8ParseModeLabel")
+        println("  jsonlite byte serializer: $utf8SerializeModeLabel")
     }
     println("==========================================================================")
 
@@ -269,79 +285,91 @@ fun main(args: Array<String>) {
     runObjSuite(3, "tiny", "Serialize to JSON String (${payloads.tinyBytes.size} B)", 20_000, payloads.tinyBytes.size) {
         it.serializeTiny()
     }
-    runObjSuite(4, "tiny", "DeepCopy + Merge (jsonlite-only)", 10_000) { it.tinyDeepCopyAndMerge() }
-    runLongSuite(5, "tiny", "Structural Diff (jsonlite-only)", 10_000, supported = { it.supportsJsonliteOnly }) {
+    runObjSuite(4, "tiny", "Serialize to UTF-8 ByteArray (${payloads.tinyBytes.size} B)", 20_000, payloads.tinyBytes.size) {
+        it.serializeTinyBytes()
+    }
+    runObjSuite(5, "tiny", "DeepCopy + Merge (jsonlite-only)", 10_000) { it.tinyDeepCopyAndMerge() }
+    runLongSuite(6, "tiny", "Structural Diff (jsonlite-only)", 10_000, supported = { it.supportsJsonliteOnly }) {
         (it.tinyDiff() ?: 0).toLong()
     }
 
     // -------------------------------------------------------------------------
     // Profile 2: MEDIUM (~14 KB nested REST API response)
     // -------------------------------------------------------------------------
-    runObjSuite(6, "medium", "Parse JSON String (${payloads.mediumBytes.size / 1024} KB)", 1_000, payloads.mediumBytes.size) {
+    runObjSuite(7, "medium", "Parse JSON String (${payloads.mediumBytes.size / 1024} KB)", 1_000, payloads.mediumBytes.size) {
         it.parseMediumString(payloads.mediumJson)
     }
-    runObjSuite(7, "medium", "Parse UTF-8 ByteArray (${payloads.mediumBytes.size / 1024} KB)", 1_000, payloads.mediumBytes.size) {
+    runObjSuite(8, "medium", "Parse UTF-8 ByteArray (${payloads.mediumBytes.size / 1024} KB)", 1_000, payloads.mediumBytes.size) {
         it.parseMediumBytes(payloads.mediumBytes)
     }
-    runObjSuite(8, "medium", "Serialize to JSON String (${payloads.mediumBytes.size / 1024} KB)", 1_000, payloads.mediumBytes.size) {
+    runObjSuite(9, "medium", "Serialize to JSON String (${payloads.mediumBytes.size / 1024} KB)", 1_000, payloads.mediumBytes.size) {
         it.serializeMedium()
+    }
+    runObjSuite(10, "medium", "Serialize to UTF-8 ByteArray (${payloads.mediumBytes.size / 1024} KB)", 1_000, payloads.mediumBytes.size) {
+        it.serializeMediumBytes()
     }
 
     // -------------------------------------------------------------------------
     // Profile 3: UTF-8 (~25 KB multilingual Arabic/CJK/emojis + escapes)
     // -------------------------------------------------------------------------
-    runObjSuite(9, "utf8", "Parse JSON String (${payloads.utf8Bytes.size / 1024} KB multilingual + escapes)", 800, payloads.utf8Bytes.size) {
+    runObjSuite(11, "utf8", "Parse JSON String (${payloads.utf8Bytes.size / 1024} KB multilingual + escapes)", 800, payloads.utf8Bytes.size) {
         it.parseUtf8String(payloads.utf8Json)
     }
-    runObjSuite(10, "utf8", "Parse UTF-8 ByteArray (${payloads.utf8Bytes.size / 1024} KB multilingual + escapes)", 800, payloads.utf8Bytes.size) {
+    runObjSuite(12, "utf8", "Parse UTF-8 ByteArray (${payloads.utf8Bytes.size / 1024} KB multilingual + escapes)", 800, payloads.utf8Bytes.size) {
         it.parseUtf8Bytes(payloads.utf8Bytes)
     }
-    runObjSuite(11, "utf8", "Serialize to JSON String (${payloads.utf8Bytes.size / 1024} KB multilingual + escapes)", 800, payloads.utf8Bytes.size) {
+    runObjSuite(13, "utf8", "Serialize to JSON String (${payloads.utf8Bytes.size / 1024} KB multilingual + escapes)", 800, payloads.utf8Bytes.size) {
         it.serializeUtf8()
+    }
+    runObjSuite(14, "utf8", "Serialize to UTF-8 ByteArray (${payloads.utf8Bytes.size / 1024} KB multilingual + escapes)", 800, payloads.utf8Bytes.size) {
+        it.serializeUtf8Bytes()
     }
 
     // -------------------------------------------------------------------------
     // Profile 4: LARGE (2.3 MB telemetry + 20k orders)
     // -------------------------------------------------------------------------
-    runObjSuite(12, "large", "Parse JSON String (2.3 MB, 6,000 events)", 50, payloads.largeBytes.size) {
+    runObjSuite(15, "large", "Parse JSON String (2.3 MB, 6,000 events)", 50, payloads.largeBytes.size) {
         it.parseLargeString(payloads.largeJson)
     }
-    runObjSuite(13, "large", "Parse UTF-8 ByteArray (2.3 MB, 6,000 events)", 50, payloads.largeBytes.size) {
+    runObjSuite(16, "large", "Parse UTF-8 ByteArray (2.3 MB, 6,000 events)", 50, payloads.largeBytes.size) {
         it.parseLargeBytes(payloads.largeBytes)
     }
-    runObjSuite(14, "large", "Serialize to JSON String (2.3 MB)", 50, payloads.largeBytes.size) {
+    runObjSuite(17, "large", "Serialize to JSON String (2.3 MB)", 50, payloads.largeBytes.size) {
         it.serializeLarge()
+    }
+    runObjSuite(18, "large", "Serialize to UTF-8 ByteArray (2.3 MB)", 50, payloads.largeBytes.size) {
+        it.serializeLargeBytes()
     }
     // Pre-allocated reusable Appendable isolates pure serializer streaming overhead
     val reusableSink = StringBuilder(payloads.largeJson.length + 64)
-    runLongSuite(15, "large", "Streaming Output into Reusable Appendable (2.3 MB)", 50, payloads.largeBytes.size) {
+    runLongSuite(19, "large", "Streaming Output into Reusable Appendable (2.3 MB)", 50, payloads.largeBytes.size) {
         it.streamLargeToAppendable(reusableSink).toLong()
     }
-    runObjSuite(16, "large", "Full Scan & Aggregation (6,000 events)", 200) {
+    runObjSuite(20, "large", "Full Scan & Aggregation (6,000 events)", 200) {
         it.fullScanAndAggregate()
     }
-    runLongSuite(17, "large", "Nested Paths + Wildcard Projection (`events[*].statusCode`)", 200) {
+    runLongSuite(21, "large", "Nested Paths + Wildcard Projection (`events[*].statusCode`)", 200) {
         it.nestedAndWildcardPaths()
     }
-    runLongSuite(18, "large", "Quoted Path in Hot Loop (`geo.\"region.code\"[0]`)", 200) {
+    runLongSuite(22, "large", "Quoted Path in Hot Loop (`geo.\"region.code\"[0]`)", 200) {
         it.quotedPathLoop()
     }
-    runLongSuite(19, "large", "Typed Scalar List View (`intList` over 6,000 mixed items)", 2_000) {
+    runLongSuite(23, "large", "Typed Scalar List View (`intList` over 6,000 mixed items)", 2_000) {
         it.typedScalarArraySum()
     }
-    runObjSuite(20, "large", "Lazy Inner Join + Filter + Top-5 Short-Circuit (20k orders)", 500) {
+    runObjSuite(24, "large", "Lazy Inner Join + Filter + Top-5 Short-Circuit (20k orders)", 500) {
         it.lazyJoinTop5()
     }
-    runLongSuite(21, "large", "EXACT Mode Numeric Reads (6,000 events, jsonlite-only)", 500, supported = { it.supportsJsonliteOnly }) {
+    runLongSuite(25, "large", "EXACT Mode Numeric Reads (6,000 events, jsonlite-only)", 500, supported = { it.supportsJsonliteOnly }) {
         it.exactModeReads()
     }
-    runObjSuite(22, "large", "EXACT Mode Decimal `sumExact` (6,000 decimals, jsonlite-only)", 50) {
+    runObjSuite(26, "large", "EXACT Mode Decimal `sumExact` (6,000 decimals, jsonlite-only)", 50) {
         it.exactDecimalSum()
     }
-    runObjSuite(23, "large", "DeepCopy + Merge (2.3 MB, jsonlite-only)", 80) {
+    runObjSuite(27, "large", "DeepCopy + Merge (2.3 MB, jsonlite-only)", 80) {
         it.largeDeepCopyAndMerge()
     }
-    runLongSuite(24, "large", "Linear Myers LCS Diff + matchBy (6,000 objects, jsonlite-only)", 60, supported = { it.supportsJsonliteOnly }) {
+    runLongSuite(28, "large", "Linear Myers LCS Diff + matchBy (6,000 objects, jsonlite-only)", 60, supported = { it.supportsJsonliteOnly }) {
         (it.largeLcsDiff() ?: 0).toLong()
     }
 }

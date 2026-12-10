@@ -21,6 +21,16 @@ package jsonlite
  */
 fun JMap.pick(path: String): Any? = evalPick(this, path)
 
+/**
+ * Returns `true` if [path] resolves to an existing map entry or in-bounds list slot in this
+ * JSON object, even when the stored value is explicit JSON `null`.
+ *
+ * Distinguishes a missing property (`{"a":{}}`) from an explicit `null` (`{"a":{"b":null}}`).
+ * Returns `false` for empty or syntactically invalid paths. For wildcard, slice, or multi-index
+ * paths, returns `true` if at least one matching element satisfies the remaining path.
+ */
+fun JMap.containsPath(path: String): Boolean = evalContainsPath(this, path)
+
 /** Returns the [String] at [path], or `null` if missing or not a string. */
 fun JMap.str(path: String): String? = evalPick(this, path) as? String
 
@@ -197,6 +207,126 @@ private fun evalPickNestedOrComplex(root: Any, path: String, firstDelimPos: Int)
 private fun evalPickComplex(root: Any, path: String): Any? {
     val steps = parseReadPath(path) ?: return null
     return evalSteps(root, steps)
+}
+
+/**
+ * Evaluates whether [path] resolves to an existing map key or in-bounds list slot in [root],
+ * returning `true` even when the leaf value is JSON `null` and `false` for empty/invalid paths.
+ */
+internal fun evalContainsPath(root: Any?, path: String): Boolean {
+    if (root == null) return false
+    val len = path.length
+    if (len == 0) return false
+    val table = PATH_CHAR_CLASS
+    var pos = 0
+    while (pos < len) {
+        val code = path[pos].code
+        if (code < 128) {
+            val cls = table[code].toInt()
+            if (cls != 0) {
+                return if (cls == 1) {
+                    evalContainsPathNestedOrComplex(root, path, pos)
+                } else {
+                    evalContainsPathComplex(root, path)
+                }
+            }
+        }
+        pos++
+    }
+    return (root as? Map<*, *>)?.containsKey(path) == true
+}
+
+private fun evalContainsPathNestedOrComplex(root: Any, path: String, firstDelimPos: Int): Boolean {
+    val fast = walkSimpleNestedExists(root, path, firstDelimPos)
+    if (fast >= 0) return fast == 1
+    return evalContainsPathComplex(root, path)
+}
+
+private fun evalContainsPathComplex(root: Any, path: String): Boolean {
+    val steps = parseReadPath(path) ?: return false
+    return evalStepsContainsPath(root, steps)
+}
+
+/**
+ * Single-pass zero-allocation existence walker for common unquoted nested paths.
+ * Returns `1` if the path exists, `0` if absent, or `-1` to fall back to [parseReadPath].
+ */
+private fun walkSimpleNestedExists(root: Any, path: String, firstDelimPos: Int): Int {
+    val len = path.length
+    var pos: Int
+    var current: Any?
+    var expectNext: Boolean
+
+    if (firstDelimPos > 0) {
+        val map = root as? Map<*, *> ?: return 0
+        current = map[path.substring(0, firstDelimPos)] ?: return 0
+        pos = firstDelimPos
+        expectNext = false
+    } else {
+        if (path[0] == '.') return -1
+        current = root
+        pos = 0
+        expectNext = true
+    }
+
+    while (pos < len) {
+        if (expectNext) {
+            when (path[pos]) {
+                '"', '\'', '\\', '.', ']' -> return -1
+                '[' -> {
+                    if (pos > 0) return -1
+                    val closeIdx = path.indexOf(']', startIndex = pos + 1)
+                    if (closeIdx <= pos + 1) return -1
+                    val idx = parseSimpleIntSlice(path, pos + 1, closeIdx) ?: return -1
+                    val list = current as? List<*> ?: return 0
+                    val resolved = resolveExistingIndex(list.size, idx) ?: return 0
+                    pos = closeIdx + 1
+                    if (pos == len) return 1
+                    current = list[resolved] ?: return 0
+                    expectNext = false
+                }
+                else -> {
+                    val keyStart = pos
+                    val table = PATH_CHAR_CLASS
+                    while (pos < len) {
+                        val code = path[pos].code
+                        if (code < 128) {
+                            val cls = table[code].toInt()
+                            if (cls == 1) break
+                            if (cls != 0) return -1
+                        }
+                        pos++
+                    }
+                    val map = current as? Map<*, *> ?: return 0
+                    val key = path.substring(keyStart, pos)
+                    if (pos == len) return if (map.containsKey(key)) 1 else 0
+                    current = map[key] ?: return 0
+                    expectNext = false
+                }
+            }
+        } else {
+            when (path[pos]) {
+                '.' -> {
+                    pos++
+                    expectNext = true
+                }
+                '[' -> {
+                    val closeIdx = path.indexOf(']', startIndex = pos + 1)
+                    if (closeIdx <= pos + 1) return -1
+                    val idx = parseSimpleIntSlice(path, pos + 1, closeIdx) ?: return -1
+                    val list = current as? List<*> ?: return 0
+                    val resolved = resolveExistingIndex(list.size, idx) ?: return 0
+                    pos = closeIdx + 1
+                    if (pos == len) return 1
+                    current = list[resolved] ?: return 0
+                    expectNext = false
+                }
+                else -> return -1
+            }
+        }
+    }
+
+    return -1
 }
 
 /**
@@ -389,6 +519,274 @@ private class FanOutFrame(
  * Tight zero-allocation evaluator for compiled linear [JsonPath]s containing only
  * [ReadStep.Key] and [ReadStep.Index] steps (small enough for direct JIT inlining).
  */
+/**
+ * Tight zero-allocation existence evaluator for compiled linear [JsonPath]s containing only
+ * [ReadStep.Key] and [ReadStep.Index] steps.
+ */
+internal fun evalLinearContainsPath(root: Any, steps: Array<ReadStep>): Boolean {
+    val lastIdx = steps.size - 1
+    var node: Any = root
+    var i = 0
+    while (i < lastIdx) {
+        val next = when (val step = steps[i++]) {
+            is ReadStep.Key -> (node as? Map<*, *>)?.get(step.name)
+            is ReadStep.Index -> {
+                val list = node as? List<*> ?: return false
+                val resolved = resolveExistingIndex(list.size, step.index) ?: return false
+                list[resolved]
+            }
+            else -> return false
+        } ?: return false
+        node = next
+    }
+    return when (val last = steps[lastIdx]) {
+        is ReadStep.Key -> (node as? Map<*, *>)?.containsKey(last.name) == true
+        is ReadStep.Index -> {
+            val list = node as? List<*> ?: return false
+            resolveExistingIndex(list.size, last.index) != null
+        }
+        else -> false
+    }
+}
+
+private class ExistsFanOutFrame(
+    val source: List<*>,
+    val iter: Iterator<*>?,
+    var index: Int,
+    val endExclusive: Int,
+    val nextStepIndex: Int
+) {
+    fun hasNext(): Boolean = if (iter != null) iter.hasNext() else index < endExclusive
+    fun next(): Any? = if (iter != null) iter.next() else source[index++]
+}
+
+private fun anyKeyInRange(list: List<*>, start: Int, endExclusive: Int, keyName: String): Boolean {
+    if (list is RandomAccess) {
+        var i = start
+        while (i < endExclusive) {
+            val item = list[i]
+            if (item is Map<*, *> && item.containsKey(keyName)) return true
+            i++
+        }
+        return false
+    }
+    var i = 0
+    for (item in list) {
+        if (i >= start) {
+            if (i >= endExclusive) break
+            if (item is Map<*, *> && item.containsKey(keyName)) return true
+        }
+        i++
+    }
+    return false
+}
+
+/**
+ * Iterative existence evaluator mirroring [evalSteps] semantics across keys, indices, wildcards,
+ * slices, and multi-indices, short-circuiting immediately on the first matching slot.
+ */
+internal fun evalStepsContainsPath(root: Any?, steps: List<ReadStep>): Boolean {
+    val totalSteps = steps.size
+    if (root == null || totalSteps == 0) return false
+    var node: Any? = root
+    var stepIndex = 0
+    var stack: ArrayList<ExistsFanOutFrame>? = null
+
+    while (true) {
+        var deadEnd = false
+        while (stepIndex < totalSteps) {
+            val current = node
+            if (current == null) {
+                deadEnd = true
+                break
+            }
+            val isLast = stepIndex == totalSteps - 1
+            when (val step = steps[stepIndex]) {
+                is ReadStep.Key -> {
+                    val map = current as? Map<*, *>
+                    if (map == null) {
+                        deadEnd = true
+                        break
+                    }
+                    if (isLast) {
+                        if (map.containsKey(step.name)) return true
+                        deadEnd = true
+                        break
+                    }
+                    node = map[step.name]
+                    stepIndex++
+                }
+                is ReadStep.Index -> {
+                    val list = current as? List<*>
+                    if (list == null) {
+                        deadEnd = true
+                        break
+                    }
+                    val resolved = resolveExistingIndex(list.size, step.index)
+                    if (resolved == null) {
+                        deadEnd = true
+                        break
+                    }
+                    if (isLast) return true
+                    node = list[resolved]
+                    stepIndex++
+                }
+                is ReadStep.Wildcard -> {
+                    val list = current as? List<*>
+                    if (list == null) {
+                        deadEnd = true
+                        break
+                    }
+                    val nextIdx = stepIndex + 1
+                    if (nextIdx == totalSteps) {
+                        if (list.isNotEmpty()) return true
+                        deadEnd = true
+                        break
+                    }
+                    val nextStep = steps[nextIdx]
+                    if (nextStep is ReadStep.Key) {
+                        if (list.isEmpty()) {
+                            deadEnd = true
+                            break
+                        }
+                        if (nextIdx + 1 == totalSteps) {
+                            if (anyKeyInRange(list, 0, list.size, nextStep.name)) return true
+                            deadEnd = true
+                            break
+                        }
+                        val frame = if (list is RandomAccess) {
+                            ExistsFanOutFrame(list, null, 0, list.size, nextIdx)
+                        } else {
+                            ExistsFanOutFrame(list, list.iterator(), 0, 0, nextIdx)
+                        }
+                        val s = stack ?: ArrayList<ExistsFanOutFrame>(4).also { stack = it }
+                        s += frame
+                        break
+                    }
+                    node = list
+                    stepIndex = nextIdx
+                }
+                is ReadStep.Slice -> {
+                    val list = current as? List<*>
+                    if (list == null) {
+                        deadEnd = true
+                        break
+                    }
+                    val size = list.size
+                    val rawStart = step.start
+                    val rawEnd = step.end
+                    val start = if (size == 0) 0 else {
+                        (if (rawStart == null) 0 else if (rawStart < 0) size + rawStart else rawStart)
+                            .coerceAtLeast(0)
+                    }
+                    val end = if (size == 0) -1 else {
+                        (if (rawEnd == null) size - 1 else if (rawEnd < 0) size + rawEnd else rawEnd)
+                            .coerceAtMost(size - 1)
+                    }
+                    val nextIdx = stepIndex + 1
+                    if (nextIdx == totalSteps) {
+                        if (start <= end) return true
+                        deadEnd = true
+                        break
+                    }
+                    val nextStep = steps[nextIdx]
+                    if (nextStep is ReadStep.Key) {
+                        if (start > end) {
+                            deadEnd = true
+                            break
+                        }
+                        if (nextIdx + 1 == totalSteps) {
+                            if (anyKeyInRange(list, start, end + 1, nextStep.name)) return true
+                            deadEnd = true
+                            break
+                        }
+                        val frame = if (list is RandomAccess) {
+                            ExistsFanOutFrame(list, null, start, end + 1, nextIdx)
+                        } else {
+                            val sliced = copyRange(list, start, end)
+                            ExistsFanOutFrame(sliced, null, 0, sliced.size, nextIdx)
+                        }
+                        val s = stack ?: ArrayList<ExistsFanOutFrame>(4).also { stack = it }
+                        s += frame
+                        break
+                    }
+                    node = if (start > end) emptyList<Any?>() else sliceView(list, start, end)
+                    stepIndex = nextIdx
+                }
+                is ReadStep.MultiIndex -> {
+                    val list = current as? List<*>
+                    if (list == null) {
+                        deadEnd = true
+                        break
+                    }
+                    val indices = step.indices
+                    val source = if (list is RandomAccess || indices.size <= 1) list else ArrayList(list)
+                    val listSize = source.size
+                    val nextIdx = stepIndex + 1
+                    if (nextIdx == totalSteps) {
+                        for (k in indices.indices) {
+                            val raw = indices[k]
+                            val resolved = if (raw < 0) listSize + raw else raw
+                            if (resolved in 0 until listSize) return true
+                        }
+                        deadEnd = true
+                        break
+                    }
+                    val nextStep = steps[nextIdx]
+                    if (nextStep is ReadStep.Key) {
+                        if (nextIdx + 1 == totalSteps) {
+                            val keyName = nextStep.name
+                            for (k in indices.indices) {
+                                val raw = indices[k]
+                                val resolved = if (raw < 0) listSize + raw else raw
+                                if (resolved in 0 until listSize) {
+                                    val item = source[resolved]
+                                    if (item is Map<*, *> && item.containsKey(keyName)) return true
+                                }
+                            }
+                            deadEnd = true
+                            break
+                        }
+                        val selected = ArrayList<Any?>(indices.size)
+                        for (k in indices.indices) {
+                            val raw = indices[k]
+                            val resolved = if (raw < 0) listSize + raw else raw
+                            if (resolved in 0 until listSize) selected.add(source[resolved])
+                        }
+                        if (selected.isEmpty()) {
+                            deadEnd = true
+                            break
+                        }
+                        val s = stack ?: ArrayList<ExistsFanOutFrame>(4).also { stack = it }
+                        s += ExistsFanOutFrame(selected, null, 0, selected.size, nextIdx)
+                        break
+                    }
+                    val selected = ArrayList<Any?>(indices.size)
+                    for (k in indices.indices) {
+                        val raw = indices[k]
+                        val resolved = if (raw < 0) listSize + raw else raw
+                        if (resolved in 0 until listSize) selected.add(source[resolved])
+                    }
+                    node = selected
+                    stepIndex = nextIdx
+                }
+            }
+        }
+
+        val s = stack
+        if (s == null || s.isEmpty()) return false
+        if (deadEnd) {
+            while (s.isNotEmpty() && !s.last().hasNext()) {
+                s.removeAt(s.lastIndex)
+            }
+            if (s.isEmpty()) return false
+        }
+        val top = s.last()
+        node = top.next()
+        stepIndex = top.nextStepIndex
+    }
+}
+
 internal fun evalLinearSteps(root: Any, steps: Array<ReadStep>): Any? {
     var node: Any = root
     var i = 0

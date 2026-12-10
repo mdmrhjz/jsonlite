@@ -15,6 +15,7 @@ interface BenchTarget {
     fun parseTinyString(raw: String): Any
     fun parseTinyBytes(bytes: ByteArray): Any
     fun serializeTiny(): String
+    fun serializeTinyBytes(): ByteArray
     fun tinyDeepCopyAndMerge(): Any? = null
     fun tinyDiff(): Int? = null
 
@@ -22,16 +23,19 @@ interface BenchTarget {
     fun parseMediumString(raw: String): Any
     fun parseMediumBytes(bytes: ByteArray): Any
     fun serializeMedium(): String
+    fun serializeMediumBytes(): ByteArray
 
     // --- UTF-8 MULTILINGUAL + ESCAPES (~25 KB) ---
     fun parseUtf8String(raw: String): Any
     fun parseUtf8Bytes(bytes: ByteArray): Any
     fun serializeUtf8(): String
+    fun serializeUtf8Bytes(): ByteArray
 
     // --- LARGE (2.3 MB + 20k orders) ---
     fun parseLargeString(raw: String): Any
     fun parseLargeBytes(bytes: ByteArray): Any
     fun serializeLarge(): String
+    fun serializeLargeBytes(): ByteArray
     fun streamLargeToAppendable(sink: StringBuilder): Int
     fun fullScanAndAggregate(): Any
     fun nestedAndWildcardPaths(): Long

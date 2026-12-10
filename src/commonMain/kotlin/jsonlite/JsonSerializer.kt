@@ -13,22 +13,33 @@ package jsonlite
  *
  * @param pretty When `true`, formats output with newlines and indentation.
  * @param indent Indentation unit used per nesting level when [pretty] is `true`.
+ * @param sortKeys When `true`, emits object keys in deterministic lexicographical order at
+ * every nesting depth (zero overhead when `false`).
  * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
  * or excessive nesting depth is encountered.
  */
-fun JMap.toJsonString(pretty: Boolean = false, indent: String = "  "): String =
-    serializeJson(this, pretty, indent)
+fun JMap.toJsonString(
+    pretty: Boolean = false,
+    indent: String = "  ",
+    sortKeys: Boolean = false
+): String = serializeJson(this, pretty, indent, sortKeys)
 
 /** Serializes this list of JSON objects into a JSON array string. */
-fun List<JMap>.toJsonString(pretty: Boolean = false, indent: String = "  "): String =
-    serializeJson(this, pretty, indent)
+fun List<JMap>.toJsonString(
+    pretty: Boolean = false,
+    indent: String = "  ",
+    sortKeys: Boolean = false
+): String = serializeJson(this, pretty, indent, sortKeys)
 
 /**
  * Streams this sequence of JSON objects directly into a JSON array string without allocating
  * an intermediate list or calling `deepCopy()`.
  */
-fun Sequence<JMap>.toJsonString(pretty: Boolean = false, indent: String = "  "): String =
-    serializeJson(this, pretty, indent)
+fun Sequence<JMap>.toJsonString(
+    pretty: Boolean = false,
+    indent: String = "  ",
+    sortKeys: Boolean = false
+): String = serializeJson(this, pretty, indent, sortKeys)
 
 /**
  * Streams this JSON object directly into [out] without allocating an intermediate JSON [String].
@@ -36,23 +47,68 @@ fun Sequence<JMap>.toJsonString(pretty: Boolean = false, indent: String = "  "):
  * When targeting a [StringBuilder] for large payloads, pass an initial capacity when constructing
  * the builder to avoid buffer reallocations.
  */
-fun JMap.writeJsonTo(out: Appendable, pretty: Boolean = false, indent: String = "  ") {
-    writeJson(this, out, pretty, indent)
+fun JMap.writeJsonTo(
+    out: Appendable,
+    pretty: Boolean = false,
+    indent: String = "  ",
+    sortKeys: Boolean = false
+) {
+    writeJson(this, out, pretty, indent, sortKeys)
 }
 
 /**
  * Streams this list of JSON objects directly into [out] without allocating an intermediate JSON [String].
  */
-fun List<JMap>.writeJsonTo(out: Appendable, pretty: Boolean = false, indent: String = "  ") {
-    writeJson(this, out, pretty, indent)
+fun List<JMap>.writeJsonTo(
+    out: Appendable,
+    pretty: Boolean = false,
+    indent: String = "  ",
+    sortKeys: Boolean = false
+) {
+    writeJson(this, out, pretty, indent, sortKeys)
 }
 
 /**
  * Streams this sequence of JSON objects directly into [out] without allocating an intermediate
  * list, deep-copying rows, or buffering a full JSON [String].
  */
-fun Sequence<JMap>.writeJsonTo(out: Appendable, pretty: Boolean = false, indent: String = "  ") {
-    writeJson(this, out, pretty, indent)
+fun Sequence<JMap>.writeJsonTo(
+    out: Appendable,
+    pretty: Boolean = false,
+    indent: String = "  ",
+    sortKeys: Boolean = false
+) {
+    writeJson(this, out, pretty, indent, sortKeys)
+}
+
+/**
+ * Serializes this iterable of JSON objects as compact NDJSON / JSON Lines separated by `'\n'`
+ * (without a trailing newline).
+ */
+fun Iterable<JMap>.toJsonLines(sortKeys: Boolean = false): String =
+    serializeJsonLines(iterator(), sortKeys)
+
+/**
+ * Streams this sequence of JSON objects directly into a compact NDJSON / JSON Lines string
+ * separated by `'\n'` (without a trailing newline) without allocating an intermediate list.
+ */
+fun Sequence<JMap>.toJsonLines(sortKeys: Boolean = false): String =
+    serializeJsonLines(iterator(), sortKeys)
+
+/**
+ * Streams this iterable of JSON objects directly into [out] as compact NDJSON / JSON Lines
+ * separated by `'\n'` (without a trailing newline), reusing a single internal buffer across all records.
+ */
+fun Iterable<JMap>.writeJsonLinesTo(out: Appendable, sortKeys: Boolean = false) {
+    writeJsonLines(iterator(), out, sortKeys)
+}
+
+/**
+ * Streams this sequence of JSON objects directly into [out] as compact NDJSON / JSON Lines
+ * separated by `'\n'` (without a trailing newline), reusing a single internal buffer without materializing a list.
+ */
+fun Sequence<JMap>.writeJsonLinesTo(out: Appendable, sortKeys: Boolean = false) {
+    writeJsonLines(iterator(), out, sortKeys)
 }
 
 // -----------------------------------------------------------------------------
@@ -66,7 +122,7 @@ private const val MAX_CACHED_INDENT_LEN = 16
 private const val MAX_INITIAL_CAPACITY = 8_388_608L // 8 MB
 private const val MAX_SAMPLE_ELEM_BYTES = 512L
 
-private sealed interface SerializeFrame {
+internal sealed interface SerializeFrame {
     val container: Any
 
     class ObjectFrame(
@@ -153,7 +209,7 @@ private fun estimateArrayCapacity(arr: Array<*>): Long {
  * Estimates an initial [StringBuilder] capacity in O(1) using 3-point median sampling on arrays
  * (resistant to skewed first-element outliers) without triggering lazy view sizing.
  */
-private fun estimateInitialCapacity(root: Any?, pretty: Boolean): Int {
+internal fun estimateInitialCapacity(root: Any?, pretty: Boolean): Int {
     var est: Long = when (root) {
         is HashMap<*, *> -> {
             var acc = root.size * 24L + 4L
@@ -178,10 +234,15 @@ private fun estimateInitialCapacity(root: Any?, pretty: Boolean): Int {
     return est.coerceIn(64L, MAX_INITIAL_CAPACITY).toInt()
 }
 
-internal fun serializeJson(root: Any?, pretty: Boolean = false, indent: String = "  "): String {
+internal fun serializeJson(
+    root: Any?,
+    pretty: Boolean = false,
+    indent: String = "  ",
+    sortKeys: Boolean = false
+): String {
     val sb = StringBuilder(estimateInitialCapacity(root, pretty))
     if (!tryAppendScalarFast(root, sb)) {
-        ShallowSerializer(sb, pretty, indent, flushTarget = null).writeContainer(root!!, depth = 0)
+        ShallowSerializer(sb, pretty, indent, flushTarget = null, sortKeys = sortKeys).writeContainer(root!!, depth = 0)
     }
     return sb.toString()
 }
@@ -190,22 +251,83 @@ internal fun writeJson(
     root: Any?,
     out: Appendable,
     pretty: Boolean = false,
-    indent: String = "  "
+    indent: String = "  ",
+    sortKeys: Boolean = false
 ) {
     if (out is StringBuilder) {
         if (!tryAppendScalarFast(root, out)) {
-            ShallowSerializer(out, pretty, indent, flushTarget = null).writeContainer(root!!, depth = 0)
+            ShallowSerializer(out, pretty, indent, flushTarget = null, sortKeys = sortKeys).writeContainer(root!!, depth = 0)
         }
     } else {
         val scratch = StringBuilder(STREAM_FLUSH_THRESHOLD + 256)
         if (!tryAppendScalar(root, scratch, out)) {
-            ShallowSerializer(scratch, pretty, indent, flushTarget = out).writeContainer(root!!, depth = 0)
+            ShallowSerializer(scratch, pretty, indent, flushTarget = out, sortKeys = sortKeys).writeContainer(root!!, depth = 0)
         }
         if (scratch.isNotEmpty()) {
             out.append(scratch)
             scratch.clear()
         }
     }
+}
+
+internal fun serializeJsonLines(iter: Iterator<*>, sortKeys: Boolean = false): String {
+    if (!iter.hasNext()) return ""
+    val sb = StringBuilder(256)
+    writeJsonLines(iter, sb, sortKeys)
+    return sb.toString()
+}
+
+internal fun writeJsonLines(
+    iter: Iterator<*>,
+    out: Appendable,
+    sortKeys: Boolean = false
+) {
+    if (!iter.hasNext()) return
+    if (out is StringBuilder) {
+        val serializer = ShallowSerializer(out, pretty = false, indent = "", flushTarget = null, sortKeys = sortKeys)
+        var first = true
+        while (iter.hasNext()) {
+            if (first) first = false else out.append('\n')
+            val item = iter.next()
+            if (!tryAppendScalarFast(item, out)) {
+                serializer.writeContainer(item!!, depth = 0)
+            }
+        }
+    } else {
+        val scratch = StringBuilder(STREAM_FLUSH_THRESHOLD + 256)
+        val serializer = ShallowSerializer(scratch, pretty = false, indent = "", flushTarget = out, sortKeys = sortKeys)
+        var first = true
+        while (iter.hasNext()) {
+            if (first) first = false else scratch.append('\n')
+            val item = iter.next()
+            if (!tryAppendScalar(item, scratch, out)) {
+                serializer.writeContainer(item!!, depth = 0)
+            }
+            if (scratch.length >= STREAM_FLUSH_THRESHOLD) {
+                out.append(scratch)
+                scratch.clear()
+            }
+        }
+        if (scratch.isNotEmpty()) {
+            out.append(scratch)
+            scratch.clear()
+        }
+    }
+}
+
+internal fun sortedMapEntries(map: Map<*, *>): ArrayList<Map.Entry<*, *>> {
+    val entries = ArrayList<Map.Entry<*, *>>(map.size)
+    for (entry in map.entries) {
+        if (entry.key != null) entries.add(entry)
+    }
+    entries.sortWith { a, b ->
+        val ka = a.key
+        val kb = b.key
+        val sa = if (ka is String) ka else ka.toString()
+        val sb = if (kb is String) kb else kb.toString()
+        sa.compareTo(sb)
+    }
+    return entries
 }
 
 /**
@@ -217,7 +339,8 @@ private class ShallowSerializer(
     private val sb: StringBuilder,
     private val pretty: Boolean,
     private val indent: String,
-    private val flushTarget: Appendable?
+    private val flushTarget: Appendable?,
+    private val sortKeys: Boolean
 ) {
     // Track depths 0 and 1 in scalar fields; allocate the 64-slot ancestor array lazily at depth == 2
     // so flat and shallow objects pay zero ancestor-array allocation.
@@ -322,11 +445,11 @@ private class ShallowSerializer(
 
     fun writeContainer(value: Any, depth: Int) {
         if (depth >= SHALLOW_SERIALIZE_DEPTH) {
-            writeJsonIterative(value, sb, pretty, indent, flushTarget, ancestors!!, baseDepth = depth)
+            writeJsonIterative(value, sb, pretty, indent, flushTarget, sortKeys, ancestors!!, baseDepth = depth)
             return
         }
         when (value) {
-            is Map<*, *> -> writeMap(value, depth)
+            is Map<*, *> -> if (sortKeys && value.size > 1) writeMapSorted(value, depth) else writeMap(value, depth)
             is List<*> -> writeList(value, depth)
             is Sequence<*> -> writeIterableLike(value, value.iterator(), depth)
             is Iterable<*> -> writeIterableLike(value, value.iterator(), depth)
@@ -336,12 +459,12 @@ private class ShallowSerializer(
             is DoubleArray -> writePrimitiveArray(value.size, depth) {
                 val d = value[it]
                 require(d.isFinite()) { "Cannot serialize non-finite Double: $d" }
-                if (d == 0.0 && 1.0 / d < 0.0) sb.append("-0.0") else sb.append(d)
+                appendFiniteDouble(d, sb)
             }
             is FloatArray -> writePrimitiveArray(value.size, depth) {
                 val f = value[it]
                 require(f.isFinite()) { "Cannot serialize non-finite Float: $f" }
-                if (f == 0.0f && 1.0f / f < 0.0f) sb.append("-0.0") else sb.append(f)
+                appendFiniteFloat(f, sb)
             }
             is BooleanArray -> writePrimitiveArray(value.size, depth) { sb.append(value[it]) }
             is ByteArray -> writePrimitiveArray(value.size, depth) { sb.append(value[it].toInt()) }
@@ -361,6 +484,44 @@ private class ShallowSerializer(
         val hasFlush = flushTarget != null
 
         for (entry in map.entries) {
+            val rawKey = entry.key ?: continue
+            if (count == 0) out.append('{') else out.append(',')
+            count++
+            if (isPretty) appendNewlineIndent(childDepth)
+            val keyStr = if (rawKey is String) rawKey else rawKey.toString()
+            if (!hasFlush) appendEscapedString(keyStr, out) else appendEscapedStringStreaming(keyStr, out, flushTarget!!)
+            if (isPretty) out.append(": ") else out.append(':')
+            val v = entry.value
+            if (!hasFlush) {
+                if (!tryAppendScalarFast(v, out)) writeContainer(v!!, childDepth)
+            } else {
+                if (!tryAppendScalar(v, out, flushTarget!!)) writeContainer(v!!, childDepth)
+                flushIfNeeded()
+            }
+        }
+        popAncestor(depth)
+        if (count == 0) {
+            out.append("{}")
+        } else {
+            if (isPretty) appendNewlineIndent(depth)
+            out.append('}')
+        }
+    }
+
+    private fun writeMapSorted(map: Map<*, *>, depth: Int) {
+        checkCycle(map, depth)
+        pushAncestor(map, depth)
+        val sorted = sortedMapEntries(map)
+        var count = 0
+        val childDepth = depth + 1
+        val out = sb
+        val isPretty = pretty
+        val hasFlush = flushTarget != null
+
+        var i = 0
+        val n = sorted.size
+        while (i < n) {
+            val entry = sorted[i++]
             val rawKey = entry.key ?: continue
             if (count == 0) out.append('{') else out.append(',')
             count++
@@ -511,11 +672,11 @@ private fun tryAppendScalarFast(value: Any?, sb: StringBuilder): Boolean {
         // MUST precede Int (otherwise NaN/Infinity/-0.0 hit `is Int` on JS).
         is Double -> {
             require(value.isFinite()) { "Cannot serialize non-finite Double: $value" }
-            if (value == 0.0 && 1.0 / value < 0.0) sb.append("-0.0") else sb.append(value)
+            appendFiniteDouble(value, sb)
         }
         is Float -> {
             require(value.isFinite()) { "Cannot serialize non-finite Float: $value" }
-            if (value == 0.0f && 1.0f / value < 0.0f) sb.append("-0.0") else sb.append(value)
+            appendFiniteFloat(value, sb)
         }
         is Int -> sb.append(value)
         is Short -> sb.append(value.toInt())
@@ -527,7 +688,7 @@ private fun tryAppendScalarFast(value: Any?, sb: StringBuilder): Boolean {
             } else {
                 val d = value.toDouble()
                 require(d.isFinite()) { "Cannot serialize non-finite Number: $value" }
-                if (d == 0.0 && 1.0 / d < 0.0) sb.append("-0.0") else sb.append(d)
+                appendFiniteDouble(d, sb)
             }
         }
         is Map<*, *>, is Iterable<*>, is Sequence<*>, is Array<*>,
@@ -536,6 +697,59 @@ private fun tryAppendScalarFast(value: Any?, sb: StringBuilder): Boolean {
         else -> appendEscapedString(value.toString(), sb)
     }
     return true
+}
+
+/**
+ * Appends a finite [Double] directly into [sb] while preserving `-0.0` across JVM, Native, JS,
+ * and WasmJS, and repairing Kotlin/Wasm 2.1.0 `Double.toString()`'s corrupted `±1e±k` literals
+ * (e.g., `"0e-308"`, `".e-7"`, `"/e-320"`, `"0e+52"`, `"\u001Be+31"`) in place with zero allocation.
+ */
+private fun appendFiniteDouble(value: Double, sb: StringBuilder) {
+    if (value == 0.0 && 1.0 / value < 0.0) {
+        sb.append("-0.0")
+        return
+    }
+    val start = sb.length
+    sb.append(value)
+    fixMalformedWasmFloatInPlace(sb, start)
+}
+
+/**
+ * Appends a finite [Float] directly into [sb] while preserving `-0.0` and guarding against
+ * Kotlin/Wasm 2.1.0 malformed scientific lead characters.
+ */
+private fun appendFiniteFloat(value: Float, sb: StringBuilder) {
+    if (value == 0.0f && 1.0f / value < 0.0f) {
+        sb.append("-0.0")
+        return
+    }
+    val start = sb.length
+    sb.append(value)
+    fixMalformedWasmFloatInPlace(sb, start)
+}
+
+/**
+ * Workaround for Kotlin/Wasm 2.1.0 `Double.toString()` emitting a corrupted lead character
+ * (`'0'`, `'/'`, `'.'`, `'\''`, `'\u001B'`) before `'e'` for powers of ten (`±1e±k`, 280 cases
+ * across `-323..308`, both negative and positive exponents).
+ *
+ * Because valid finite `Double.toString()` output never uses scientific notation with a leading
+ * `'0'` or non-digit (`0.0` formats as `"0.0"` or `"0"`), checking `ch !in '1'..'9'` before
+ * `'e'`/`'E'` repairs every corrupted literal in place with zero allocation (`sb[idx] = '1'`).
+ * Safe to remove once the minimum supported Kotlin toolchain fixes Wasm `Double.toString()`.
+ */
+private fun fixMalformedWasmFloatInPlace(sb: StringBuilder, start: Int) {
+    val end = sb.length
+    if (start + 1 >= end) return
+    val first = sb[start]
+    if (first in '1'..'9') return
+    if (first == '-') {
+        if (start + 2 < end && sb[start + 1] !in '1'..'9' && (sb[start + 2] == 'e' || sb[start + 2] == 'E')) {
+            sb[start + 1] = '1'
+        }
+    } else if (sb[start + 1] == 'e' || sb[start + 1] == 'E') {
+        sb[start] = '1'
+    }
 }
 
 /**
@@ -559,6 +773,7 @@ private fun writeJsonIterative(
     pretty: Boolean,
     indent: String,
     flushTarget: Appendable?,
+    sortKeys: Boolean,
     ancestors: Array<Any?>,
     baseDepth: Int
 ) {
@@ -631,7 +846,11 @@ private fun writeJsonIterative(
         when (value) {
             is Map<*, *> -> {
                 checkEnterContainer(value)
-                val iter = value.entries.iterator()
+                val iter = if (sortKeys && value.size > 1) {
+                    sortedMapEntries(value).iterator()
+                } else {
+                    value.entries.iterator()
+                }
                 var firstEntry: Map.Entry<*, *>? = null
                 while (iter.hasNext()) {
                     val candidate = iter.next()
@@ -709,12 +928,12 @@ private fun writeJsonIterative(
             is DoubleArray -> writeIterativePrimitiveArray(value.size, baseDepth + stack.size, sb, pretty, indent, flushTarget) {
                 val d = value[it]
                 require(d.isFinite()) { "Cannot serialize non-finite Double: $d" }
-                if (d == 0.0 && 1.0 / d < 0.0) sb.append("-0.0") else sb.append(d)
+                appendFiniteDouble(d, sb)
             }
             is FloatArray -> writeIterativePrimitiveArray(value.size, baseDepth + stack.size, sb, pretty, indent, flushTarget) {
                 val f = value[it]
                 require(f.isFinite()) { "Cannot serialize non-finite Float: $f" }
-                if (f == 0.0f && 1.0f / f < 0.0f) sb.append("-0.0") else sb.append(f)
+                appendFiniteFloat(f, sb)
             }
             is BooleanArray -> writeIterativePrimitiveArray(value.size, baseDepth + stack.size, sb, pretty, indent, flushTarget) {
                 sb.append(value[it])

@@ -103,18 +103,47 @@ val allPorts = dump.findAll("port").mapNotNull(Json::int)
 
 ---
 
-## 4. Streaming Output (`writeJsonTo`, `Json.writeTo`, `toJsonString`)
+## 4. Streaming Output, Direct UTF-8 Bytes & Deterministic Keys
 
-- Calling `.toJsonString()` on a `Sequence<JMap>` writes elements straight into a `StringBuilder` without allocating an intermediate `List` or deep-copying rows.
+- Calling `.toJsonString()` or `.toJsonBytes()` on a `Sequence<JMap>` writes elements directly without allocating an intermediate `List` or deep-copying rows.
+- **`toJsonBytes` / `Json.stringifyToBytes`:** Encodes JSON directly into a UTF-8 `ByteArray` without building an intermediate `String` (avoiding JVM UTF-16 buffer inflation on multilingual payloads) and produces bytes identical to `toJsonString(...).encodeToByteArray()`.
+- **`sortKeys = true`:** Available on `toJsonString`, `toJsonBytes`, `writeJsonTo`, `Json.stringify`, `Json.stringifyToBytes`, `Json.writeTo`, and all NDJSON writers to emit object keys in deterministic lexicographical order at every nesting depth (zero overhead when `false`).
 - For large payloads, stream directly into any `Appendable` (`Writer`, file buffer, HTTP stream, or `StringBuilder`) without buffering a full JSON `String`:
 
 ```kotlin
+// Direct UTF-8 wire bytes (ideal for HTTP responses, Kafka, or Redis)
+val utf8Payload: ByteArray = doc.toJsonBytes(sortKeys = true)
+
+// Stream directly to an Appendable without buffering a String
 db.objs("orders").asSequence()
     .filter { it.str("status") == "paid" }
     .writeJsonTo(writer)
 
-Json.writeTo(anyPayload, writer, pretty = true)
+Json.writeTo(anyPayload, writer, pretty = true, sortKeys = true)
 ```
+
+---
+
+## 5. NDJSON / JSON Lines (`parseLines`, `parseObjectLines`, `toJsonLines`)
+
+Read and write newline-delimited JSON logs, exports, and streaming telemetry lazily:
+
+```kotlin
+// Lazy Sequence parsing: skips blank lines and short-circuits before reading the rest of the stream
+val firstTenErrors = Json.parseObjectLines(logLines)
+    .filter { it.str("level") == "ERROR" }
+    .take(10)
+    .toList()
+
+// Serialize compact NDJSON separated by '\n' (without a trailing newline)
+val ndjsonText: String = firstTenErrors.toJsonLines(sortKeys = true)
+val ndjsonBytes: ByteArray = firstTenErrors.asSequence().toJsonLinesBytes()
+firstTenErrors.asSequence().writeJsonLinesTo(writer)
+```
+
+- `Json.parseLines` accepts arbitrary JSON values per line; `Json.parseObjectLines` enforces JSON objects (`JMMap`). Both accept either a `Sequence<String>` or an NDJSON `String`.
+- Parse errors include the 1-based line number (counting blank lines so it matches your file/editor line number, e.g., `Line 1500: ...`) while keeping `JsonParseException.position` as the zero-based character offset within that line.
+- Use `Json.stringifyLines`, `Json.writeLinesTo`, and `Json.stringifyLinesToBytes` for arbitrary `Any?` record streams.
 
 ---
 

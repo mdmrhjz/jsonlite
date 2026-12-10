@@ -31,25 +31,30 @@ class GsonMapTarget(payloads: BenchPayloads) : BenchTarget {
             gson.fromJson(reader, mapType)
         }
 
+    // Gson has no native UTF-8 ByteArray serializer; fall back to String -> UTF-8 bytes
     // --- TINY ---
     override fun parseTinyString(raw: String): Any = gson.fromJson(raw, mapType)
     override fun parseTinyBytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeTiny(): String = gson.toJson(tinyDoc)
+    override fun serializeTinyBytes(): ByteArray = gson.toJson(tinyDoc).toByteArray(StandardCharsets.UTF_8)
 
     // --- MEDIUM ---
     override fun parseMediumString(raw: String): Any = gson.fromJson(raw, mapType)
     override fun parseMediumBytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeMedium(): String = gson.toJson(mediumDoc)
+    override fun serializeMediumBytes(): ByteArray = gson.toJson(mediumDoc).toByteArray(StandardCharsets.UTF_8)
 
     // --- UTF-8 ---
     override fun parseUtf8String(raw: String): Any = gson.fromJson(raw, mapType)
     override fun parseUtf8Bytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeUtf8(): String = gson.toJson(utf8Doc)
+    override fun serializeUtf8Bytes(): ByteArray = gson.toJson(utf8Doc).toByteArray(StandardCharsets.UTF_8)
 
     // --- LARGE ---
     override fun parseLargeString(raw: String): Any = gson.fromJson(raw, mapType)
     override fun parseLargeBytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeLarge(): String = gson.toJson(largeDoc)
+    override fun serializeLargeBytes(): ByteArray = gson.toJson(largeDoc).toByteArray(StandardCharsets.UTF_8)
 
     override fun streamLargeToAppendable(sink: StringBuilder): Int {
         sink.setLength(0)
@@ -135,25 +140,30 @@ class OrgJsonTarget(payloads: BenchPayloads) : BenchTarget {
             JSONObject(JSONTokener(reader))
         }
 
+    // org.json has no native UTF-8 ByteArray serializer; fall back to String -> UTF-8 bytes
     // --- TINY ---
     override fun parseTinyString(raw: String): Any = JSONObject(raw)
     override fun parseTinyBytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeTiny(): String = tinyDoc.toString()
+    override fun serializeTinyBytes(): ByteArray = tinyDoc.toString().toByteArray(StandardCharsets.UTF_8)
 
     // --- MEDIUM ---
     override fun parseMediumString(raw: String): Any = JSONObject(raw)
     override fun parseMediumBytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeMedium(): String = mediumDoc.toString()
+    override fun serializeMediumBytes(): ByteArray = mediumDoc.toString().toByteArray(StandardCharsets.UTF_8)
 
     // --- UTF-8 ---
     override fun parseUtf8String(raw: String): Any = JSONObject(raw)
     override fun parseUtf8Bytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeUtf8(): String = utf8Doc.toString()
+    override fun serializeUtf8Bytes(): ByteArray = utf8Doc.toString().toByteArray(StandardCharsets.UTF_8)
 
     // --- LARGE ---
     override fun parseLargeString(raw: String): Any = JSONObject(raw)
     override fun parseLargeBytes(bytes: ByteArray): Any = parseUtf8(bytes)
     override fun serializeLarge(): String = largeDoc.toString()
+    override fun serializeLargeBytes(): ByteArray = largeDoc.toString().toByteArray(StandardCharsets.UTF_8)
 
     override fun streamLargeToAppendable(sink: StringBuilder): Int {
         sink.setLength(0)

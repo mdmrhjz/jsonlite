@@ -1,8 +1,10 @@
 package jsonlite.benchmark
 
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerializationStrategy
 import kotlinx.serialization.json.*
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 
 @OptIn(ExperimentalSerializationApi::class)
 class KotlinxElementTarget(payloads: BenchPayloads) : BenchTarget {
@@ -15,29 +17,40 @@ class KotlinxElementTarget(payloads: BenchPayloads) : BenchTarget {
     private val largeDoc: JsonObject = json.parseToJsonElement(payloads.largeJson).jsonObject
     private val joinDb: JsonObject = json.parseToJsonElement(payloads.joinJson).jsonObject
 
+    // Uses kotlinx.serialization's native UTF-8 encodeToStream API
+    private fun encodeBytes(value: JsonElement): ByteArray {
+        val out = ByteArrayOutputStream()
+        json.encodeToStream(JsonElement.serializer(), value, out)
+        return out.toByteArray()
+    }
+
     // --- TINY ---
     override fun parseTinyString(raw: String): Any = json.parseToJsonElement(raw)
     override fun parseTinyBytes(bytes: ByteArray): Any =
         json.decodeFromStream(JsonElement.serializer(), ByteArrayInputStream(bytes))
     override fun serializeTiny(): String = json.encodeToString(JsonElement.serializer(), tinyDoc)
+    override fun serializeTinyBytes(): ByteArray = encodeBytes(tinyDoc)
 
     // --- MEDIUM ---
     override fun parseMediumString(raw: String): Any = json.parseToJsonElement(raw)
     override fun parseMediumBytes(bytes: ByteArray): Any =
         json.decodeFromStream(JsonElement.serializer(), ByteArrayInputStream(bytes))
     override fun serializeMedium(): String = json.encodeToString(JsonElement.serializer(), mediumDoc)
+    override fun serializeMediumBytes(): ByteArray = encodeBytes(mediumDoc)
 
     // --- UTF-8 ---
     override fun parseUtf8String(raw: String): Any = json.parseToJsonElement(raw)
     override fun parseUtf8Bytes(bytes: ByteArray): Any =
         json.decodeFromStream(JsonElement.serializer(), ByteArrayInputStream(bytes))
     override fun serializeUtf8(): String = json.encodeToString(JsonElement.serializer(), utf8Doc)
+    override fun serializeUtf8Bytes(): ByteArray = encodeBytes(utf8Doc)
 
     // --- LARGE ---
     override fun parseLargeString(raw: String): Any = json.parseToJsonElement(raw)
     override fun parseLargeBytes(bytes: ByteArray): Any =
         json.decodeFromStream(JsonElement.serializer(), ByteArrayInputStream(bytes))
     override fun serializeLarge(): String = json.encodeToString(JsonElement.serializer(), largeDoc)
+    override fun serializeLargeBytes(): ByteArray = encodeBytes(largeDoc)
 
     override fun streamLargeToAppendable(sink: StringBuilder): Int {
         sink.setLength(0)
@@ -120,29 +133,40 @@ class KotlinxDtoTarget(payloads: BenchPayloads) : BenchTarget {
     private val largeDoc: TelemetryPayloadDto = json.decodeFromString(TelemetryPayloadDto.serializer(), payloads.largeJson)
     private val joinDb: JoinDbDto = json.decodeFromString(JoinDbDto.serializer(), payloads.joinJson)
 
+    // Uses kotlinx.serialization's native UTF-8 encodeToStream API
+    private fun <T> encodeBytes(serializer: SerializationStrategy<T>, value: T): ByteArray {
+        val out = ByteArrayOutputStream()
+        json.encodeToStream(serializer, value, out)
+        return out.toByteArray()
+    }
+
     // --- TINY ---
     override fun parseTinyString(raw: String): Any = json.decodeFromString(TinyWebhookDto.serializer(), raw)
     override fun parseTinyBytes(bytes: ByteArray): Any =
         json.decodeFromStream(TinyWebhookDto.serializer(), ByteArrayInputStream(bytes))
     override fun serializeTiny(): String = json.encodeToString(TinyWebhookDto.serializer(), tinyDoc)
+    override fun serializeTinyBytes(): ByteArray = encodeBytes(TinyWebhookDto.serializer(), tinyDoc)
 
     // --- MEDIUM ---
     override fun parseMediumString(raw: String): Any = json.decodeFromString(MediumApiResponseDto.serializer(), raw)
     override fun parseMediumBytes(bytes: ByteArray): Any =
         json.decodeFromStream(MediumApiResponseDto.serializer(), ByteArrayInputStream(bytes))
     override fun serializeMedium(): String = json.encodeToString(MediumApiResponseDto.serializer(), mediumDoc)
+    override fun serializeMediumBytes(): ByteArray = encodeBytes(MediumApiResponseDto.serializer(), mediumDoc)
 
     // --- UTF-8 ---
     override fun parseUtf8String(raw: String): Any = json.decodeFromString(Utf8MultilingualDto.serializer(), raw)
     override fun parseUtf8Bytes(bytes: ByteArray): Any =
         json.decodeFromStream(Utf8MultilingualDto.serializer(), ByteArrayInputStream(bytes))
     override fun serializeUtf8(): String = json.encodeToString(Utf8MultilingualDto.serializer(), utf8Doc)
+    override fun serializeUtf8Bytes(): ByteArray = encodeBytes(Utf8MultilingualDto.serializer(), utf8Doc)
 
     // --- LARGE ---
     override fun parseLargeString(raw: String): Any = json.decodeFromString(TelemetryPayloadDto.serializer(), raw)
     override fun parseLargeBytes(bytes: ByteArray): Any =
         json.decodeFromStream(TelemetryPayloadDto.serializer(), ByteArrayInputStream(bytes))
     override fun serializeLarge(): String = json.encodeToString(TelemetryPayloadDto.serializer(), largeDoc)
+    override fun serializeLargeBytes(): ByteArray = encodeBytes(TelemetryPayloadDto.serializer(), largeDoc)
 
     override fun streamLargeToAppendable(sink: StringBuilder): Int {
         sink.setLength(0)

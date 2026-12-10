@@ -20,21 +20,25 @@ class JacksonMapTarget(payloads: BenchPayloads) : BenchTarget {
     override fun parseTinyString(raw: String): Any = mapper.readValue(raw, mapType)
     override fun parseTinyBytes(bytes: ByteArray): Any = mapper.readValue(bytes, mapType)
     override fun serializeTiny(): String = mapper.writeValueAsString(tinyDoc)
+    override fun serializeTinyBytes(): ByteArray = mapper.writeValueAsBytes(tinyDoc)
 
     // --- MEDIUM ---
     override fun parseMediumString(raw: String): Any = mapper.readValue(raw, mapType)
     override fun parseMediumBytes(bytes: ByteArray): Any = mapper.readValue(bytes, mapType)
     override fun serializeMedium(): String = mapper.writeValueAsString(mediumDoc)
+    override fun serializeMediumBytes(): ByteArray = mapper.writeValueAsBytes(mediumDoc)
 
     // --- UTF-8 ---
     override fun parseUtf8String(raw: String): Any = mapper.readValue(raw, mapType)
     override fun parseUtf8Bytes(bytes: ByteArray): Any = mapper.readValue(bytes, mapType)
     override fun serializeUtf8(): String = mapper.writeValueAsString(utf8Doc)
+    override fun serializeUtf8Bytes(): ByteArray = mapper.writeValueAsBytes(utf8Doc)
 
     // --- LARGE ---
     override fun parseLargeString(raw: String): Any = mapper.readValue(raw, mapType)
     override fun parseLargeBytes(bytes: ByteArray): Any = mapper.readValue(bytes, mapType)
     override fun serializeLarge(): String = mapper.writeValueAsString(largeDoc)
+    override fun serializeLargeBytes(): ByteArray = mapper.writeValueAsBytes(largeDoc)
 
     override fun streamLargeToAppendable(sink: StringBuilder): Int {
         sink.setLength(0)
@@ -121,21 +125,25 @@ class JacksonDtoTarget(payloads: BenchPayloads) : BenchTarget {
     override fun parseTinyString(raw: String): Any = mapper.readValue(raw, TinyWebhookDto::class.java)
     override fun parseTinyBytes(bytes: ByteArray): Any = mapper.readValue(bytes, TinyWebhookDto::class.java)
     override fun serializeTiny(): String = mapper.writeValueAsString(tinyDoc)
+    override fun serializeTinyBytes(): ByteArray = mapper.writeValueAsBytes(tinyDoc)
 
     // --- MEDIUM ---
     override fun parseMediumString(raw: String): Any = mapper.readValue(raw, MediumApiResponseDto::class.java)
     override fun parseMediumBytes(bytes: ByteArray): Any = mapper.readValue(bytes, MediumApiResponseDto::class.java)
     override fun serializeMedium(): String = mapper.writeValueAsString(mediumDoc)
+    override fun serializeMediumBytes(): ByteArray = mapper.writeValueAsBytes(mediumDoc)
 
     // --- UTF-8 ---
     override fun parseUtf8String(raw: String): Any = mapper.readValue(raw, Utf8MultilingualDto::class.java)
     override fun parseUtf8Bytes(bytes: ByteArray): Any = mapper.readValue(bytes, Utf8MultilingualDto::class.java)
     override fun serializeUtf8(): String = mapper.writeValueAsString(utf8Doc)
+    override fun serializeUtf8Bytes(): ByteArray = mapper.writeValueAsBytes(utf8Doc)
 
     // --- LARGE ---
     override fun parseLargeString(raw: String): Any = mapper.readValue(raw, TelemetryPayloadDto::class.java)
     override fun parseLargeBytes(bytes: ByteArray): Any = mapper.readValue(bytes, TelemetryPayloadDto::class.java)
     override fun serializeLarge(): String = mapper.writeValueAsString(largeDoc)
+    override fun serializeLargeBytes(): ByteArray = mapper.writeValueAsBytes(largeDoc)
 
     override fun streamLargeToAppendable(sink: StringBuilder): Int {
         sink.setLength(0)

@@ -504,6 +504,36 @@ fun JMMap.putAt(path: String, value: Any?) {
 }
 
 /**
+ * Atomically writes [value] at the pre-compiled [path] without re-lexing the path string.
+ *
+ * Mirrors `JMMap.putAt(String, Any?)` semantics identically: rejects read-only wildcard, slice,
+ * and multi-index paths, requires a leading map key, validates the full path upfront, and
+ * transparently promotes nested read-only containers on write.
+ *
+ * @throws IllegalArgumentException if [path] contains wildcards/slices/multi-indices, does not
+ * start with a map key, or list padding exceeds the safety limit.
+ * @throws IllegalStateException if an intermediate non-null value conflicts with the required
+ * container type or if the receiver map itself is read-only.
+ * @throws IndexOutOfBoundsException if a negative list index underflows below `0`.
+ */
+fun JMMap.putAt(path: JsonPath, value: Any?) {
+    val key = path.singleKey
+    if (key != null) {
+        try {
+            this[key] = value
+        } catch (e: UnsupportedOperationException) {
+            throw IllegalStateException(
+                "Target JSON object is read-only; call deepCopy() before mutating",
+                e
+            )
+        }
+        return
+    }
+    val steps = path.requireWriteSteps(requireLeadingKey = true, opName = "Write")
+    putAtSteps(this, steps, value, allowListNullPadding = true)
+}
+
+/**
  * Atomically writes [value] at the root-array [path] (e.g., `"[0].port"`, `"[-1].name"`, or `"[2]"`)
  * on this mutable list of JSON objects.
  *
@@ -525,6 +555,35 @@ fun MutableList<JMMap>.putAt(path: String, value: Any?) {
         if (value !is Map<*, *>) {
             throw IllegalStateException(
                 "Cannot write non-object ${value?.let { it::class.simpleName } ?: "null"} into MutableList<JMMap> at '$path'"
+            )
+        }
+        if (value is MutableMap<*, *>) value else shallowCopyMap(value)
+    } else {
+        value
+    }
+    putAtSteps(this, steps, writeValue, allowListNullPadding = false)
+}
+
+/**
+ * Atomically writes [value] at the pre-compiled root-array [path] without re-lexing the path string.
+ *
+ * Mirrors `MutableList<JMMap>.putAt(String, Any?)` semantics identically.
+ *
+ * @throws IllegalArgumentException if [path] contains wildcards/slices/multi-indices or does not
+ * start with an index.
+ * @throws IllegalStateException if a depth-0 write supplies a non-object value, if an intermediate
+ * value conflicts with the required container type, or if this list is read-only.
+ * @throws IndexOutOfBoundsException if a root index would pad nulls or a negative index underflows.
+ */
+fun MutableList<JMMap>.putAt(path: JsonPath, value: Any?) {
+    val steps = path.requireWriteSteps(requireLeadingKey = false, opName = "Write")
+    require(steps.first() is WriteStep.Index) {
+        "Write path on a JSON array must start with an index: '${path.raw}'"
+    }
+    val writeValue: Any? = if (steps.size == 1) {
+        if (value !is Map<*, *>) {
+            throw IllegalStateException(
+                "Cannot write non-object ${value?.let { it::class.simpleName } ?: "null"} into MutableList<JMMap> at '${path.raw}'"
             )
         }
         if (value is MutableMap<*, *>) value else shallowCopyMap(value)
@@ -782,6 +841,32 @@ fun JMMap.removeAt(path: String) {
 }
 
 /**
+ * Removes the key or list element at the pre-compiled [path] if it exists without re-lexing;
+ * otherwise does nothing. Mirrors `JMMap.removeAt(String)` semantics identically.
+ *
+ * @throws IllegalArgumentException if [path] contains wildcards/slices/multi-indices or does not
+ * start with a map key.
+ * @throws IllegalStateException if the receiver map itself is read-only.
+ */
+fun JMMap.removeAt(path: JsonPath) {
+    val key = path.singleKey
+    if (key != null) {
+        if (!containsKey(key)) return
+        try {
+            remove(key)
+        } catch (e: UnsupportedOperationException) {
+            throw IllegalStateException(
+                "Target JSON object is read-only; call deepCopy() before mutating",
+                e
+            )
+        }
+        return
+    }
+    val steps = path.requireWriteSteps(requireLeadingKey = true, opName = "Remove")
+    removeAtSteps(this, steps)
+}
+
+/**
  * Removes the element or nested field at root-array [path] (e.g., `"[0]"`, `"[-1]"`, `"[0].debug"`)
  * if it exists; otherwise does nothing.
  *
@@ -792,6 +877,22 @@ fun MutableList<JMMap>.removeAt(path: String) {
     val steps = parseWritePath(path, requireLeadingKey = false)
     require(steps.first() is WriteStep.Index) {
         "Remove path on a JSON array must start with an index: '$path'"
+    }
+    removeAtSteps(this, steps)
+}
+
+/**
+ * Removes the element or nested field at the pre-compiled root-array [path] if it exists without
+ * re-lexing; otherwise does nothing. Mirrors `MutableList<JMMap>.removeAt(String)` semantics identically.
+ *
+ * @throws IllegalArgumentException if [path] contains wildcards/slices/multi-indices or does not
+ * start with an index.
+ * @throws IllegalStateException if the receiver list itself is read-only.
+ */
+fun MutableList<JMMap>.removeAt(path: JsonPath) {
+    val steps = path.requireWriteSteps(requireLeadingKey = false, opName = "Remove")
+    require(steps.first() is WriteStep.Index) {
+        "Remove path on a JSON array must start with an index: '${path.raw}'"
     }
     removeAtSteps(this, steps)
 }

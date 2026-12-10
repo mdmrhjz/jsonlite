@@ -2,7 +2,7 @@
 
 # Path Syntax & Typed Readers
 
-All path-accepting APIs (`pick`, typed readers, `list`, `obj`, `objs`, `*List`, `*Map`, `JsonPath.compile`, `putAt`, `removeAt`, `shape`, and `applyDiff`) share a single character-level lexer with $O(1)$ simple-key lookups, single-pass walking for unquoted nested paths, and an iterative evaluator for complex/wildcard paths.
+All path-accepting APIs (`pick`, `containsPath`, typed readers, `list`, `obj`, `objs`, `*List`, `*Map`, `JsonPath.compile`, `putAt`, `removeAt`, `shape`, and `applyDiff`) share a single character-level lexer with $O(1)$ simple-key lookups, single-pass walking for unquoted nested paths, and an iterative evaluator for complex/wildcard paths.
 
 ---
 
@@ -30,6 +30,7 @@ All path-accepting APIs (`pick`, typed readers, `list`, `obj`, `objs`, `*List`, 
 | Accessor                         | Return Type      | Behavior                                                                                                                                                |
 |:---------------------------------|:-----------------|:--------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `pick(path)`                     | `Any?`           | Raw value at `path`, or `null` if missing or syntactically invalid.                                                                                     |
+| `containsPath(path)`             | `Boolean`        | `true` if `path` resolves to an existing map key or in-bounds list slot (even when explicit JSON `null`); `false` if missing or invalid.                |
 | `str(path)`                      | `String?`        | String value, or `null`.                                                                                                                                |
 | `int(path)`                      | `Int?`           | Exact `Int` (never wraps or saturates; accepts integral decimals like `5.00` or `1e2`).                                                                 |
 | `long(path)`                     | `Long?`          | Exact `Long` (never wraps or saturates; accepts integral decimals in `Long.MIN_VALUE..MAX_VALUE`).                                                      |
@@ -69,6 +70,7 @@ Given these two root inputs:
 | Method                                                                                  | On `mapDoc` (`Map`)                                                   | On `listDoc` (`List`)                                                                |
 |:----------------------------------------------------------------------------------------|:----------------------------------------------------------------------|:-------------------------------------------------------------------------------------|
 | **`pick("")`**                                                                          | `null`                                                                | `null`                                                                               |
+| **`containsPath("")`**                                                                  | `false` *(use `"\"\""` to check a literal `""` key)*                  | `false`                                                                              |
 | **`list("")`**                                                                          | `null`                                                                | `null`                                                                               |
 | **`obj("")` / `str("")` / `int("")` / `long("")` / `dbl("")` / `num("")` / `bool("")`** | `null`                                                                | `null`                                                                               |
 | **`objs()` / `objs("")`**                                                               | `[]` *(not a root `List`)*                                            | `[{"id": 1}]` *(filters root `List` for `JMap`s; skips `"x"`)*                       |
@@ -246,7 +248,7 @@ val port     = doc.int(hostPath)
 val escaped  = "hosts.${JsonPath.quote(runtimeHostIp)}.port"
 ```
 
-`JsonPath` is immutable and thread-safe, throws `IllegalArgumentException` on empty or malformed paths, and exposes `pick`, `str`..`obj`, `objs`, `*List`, and `*Map` directly. `JsonPath.quote` returns simple keys unchanged with zero allocation.
+`JsonPath` is immutable and thread-safe, throws `IllegalArgumentException` on empty or malformed paths, and exposes `pick`, `exists`, `str`..`obj`, `objs`, `*List`, and `*Map` directly. Compiled paths are also accepted by `putAt`, `removeAt`, and `shape` (`path to value` / `path toIfNotNull value`) without re-lexing (lazily caching write steps and rejecting read-only wildcard/slice/multi-index paths). `JsonPath.quote` returns simple keys unchanged with zero allocation.
 
 ---
 

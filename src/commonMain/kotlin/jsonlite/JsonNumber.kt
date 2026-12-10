@@ -132,11 +132,53 @@ internal data class NormalizedSci(
     val exp10: String // signed base-10 integer string so arbitrarily huge exponents never overflow
 )
 
+/**
+ * Workaround for a Kotlin/Wasm 2.1.0 `Double.toString()` stdlib bug where powers of ten (`±1e±k`,
+ * 280 cases across `-323..308`, including both negative and positive exponents such as `±1e-320`,
+ * `±1e-308`, `±1e-7`, `±1e31`, `±1e52`) emit a corrupted lead character (`'0'`, `'/'`, `'.'`,
+ * `'\''`, `'\u001B'`) immediately before `'e'` instead of `'1'` (producing `"0e-308"`, `".e-7"`,
+ * `"/e-320"`, `"0e+52"`, `"\u001Be+31"`).
+ *
+ * Because valid finite `Double.toString()` output never uses scientific notation with a leading
+ * `'0'` or non-digit (`0.0` formats as `"0.0"` or `"0"`), checking `ch !in '1'..'9'` before
+ * `'e'`/`'E'` repairs all corrupted cases with zero allocation on valid literals. Safe to remove
+ * once the minimum supported Kotlin toolchain includes the fixed Wasm `Double.toString()`.
+ */
+internal fun sanitizeFloatString(s: String): String {
+    val len = s.length
+    if (len < 2) return s
+    val first = s[0]
+    if (first in '1'..'9') return s
+    if (first == '-') {
+        if (len >= 3 && s[1] !in '1'..'9' && (s[2] == 'e' || s[2] == 'E')) {
+            return "-1" + s.substring(2)
+        }
+    } else if (s[1] == 'e' || s[1] == 'E') {
+        return "1" + s.substring(1)
+    }
+    return s
+}
+
+private const val CANON_DOUBLE_MAX_SAFE_INT = 9007199254740992.0 // 2^53
+
 internal fun formatFiniteNumber(value: Number): String = when (value) {
     is Long -> value.toString()
+    is Double -> {
+        when {
+            value == 0.0 && 1.0 / value < 0.0 -> "-0.0"
+            // IEEE 754 binary64 precision fix: every finite Double in [-2^63, 2^63) with |d| > 2^53
+            // is an exact integer (ULP >= 2), whereas Double.toString() emits a shorter rounded decimal
+            // (e.g., "1.23456789012345011E18" for 1234567890123450112L, or "-9.223372036854776E18"
+            // for Long.MIN_VALUE). Emitting value.toLong().toString() keeps Json.num(d) aligned with
+            // Json.long(d), Json.equals(d, Json.num(d)), Json.key(d), and sumExact.
+            value >= CANON_LONG_MIN_DBL && value < CANON_LONG_MAX_PLUS_ONE_DBL &&
+                (value > CANON_DOUBLE_MAX_SAFE_INT || value < -CANON_DOUBLE_MAX_SAFE_INT) -> value.toLong().toString()
+            else -> sanitizeFloatString(value.toString())
+        }
+    }
     else -> {
         val d = value.toDouble()
-        if (d == 0.0 && 1.0 / d < 0.0) "-0.0" else value.toString()
+        if (d == 0.0 && 1.0 / d < 0.0) "-0.0" else sanitizeFloatString(value.toString())
     }
 }
 
@@ -221,7 +263,7 @@ internal fun canonicalizeValidJsonNumber(raw: String): Any {
     exactLongFromValidJsonNumber(raw)?.let { return it }
     val d = raw.toDoubleOrNull()
     if (d != null && d.isFinite() && d != 0.0) {
-        val dStr = d.toString()
+        val dStr = sanitizeFloatString(d.toString())
         if (isValidJsonNumber(dStr) && compareDecimalStrings(dStr, raw) == 0) {
             return d
         }
