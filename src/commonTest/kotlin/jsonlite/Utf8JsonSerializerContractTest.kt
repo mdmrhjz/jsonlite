@@ -262,4 +262,109 @@ class Utf8JsonSerializerContractTest {
         assertContentEquals(ByteArray(0), Json.stringifyLinesToBytes(emptyList<Any?>()))
         assertContentEquals(ByteArray(0), Json.stringifyLinesToBytes(emptySequence<Any?>()))
     }
+
+    @Test
+    fun streamingUtf8SinkMatchesBytesAndCapsChunkSizeAt4KB() {
+        class RecordingSink {
+            private val chunks = ArrayList<ByteArray>()
+            var calls = 0
+            var maxChunkLen = 0
+            var maxBackingSize = 0
+
+            fun accept(bytes: ByteArray, offset: Int, length: Int) {
+                assertTrue(offset == 0 && length > 0 && offset + length <= bytes.size)
+                calls++
+                if (length > maxChunkLen) maxChunkLen = length
+                if (bytes.size > maxBackingSize) maxBackingSize = bytes.size
+                chunks.add(bytes.copyOfRange(offset, offset + length))
+            }
+
+            fun toByteArray(): ByteArray {
+                val total = chunks.sumOf { it.size }
+                val out = ByteArray(total)
+                var pos = 0
+                for (c in chunks) {
+                    c.copyInto(out, destinationOffset = pos)
+                    pos += c.size
+                }
+                return out
+            }
+        }
+
+        // 1. Multi-chunk document with huge ASCII string, huge multilingual/escaped string, and huge JsonNumber
+        val hugeAscii = "abcdefghij".repeat(1200) // 12 KB > 4 KB buffer
+        val hugeUtf8 = "مرحبا \"世界\" \n 🚀 ".repeat(600)
+        val hugeNum = JsonNumber("9".repeat(6000))
+        val bigDoc: JMMap = linkedMapOf(
+            "z" to hugeAscii,
+            "a" to hugeUtf8,
+            "n" to hugeNum,
+            "nums" to (1..500).toList()
+        )
+
+        val sink1 = RecordingSink()
+        bigDoc.writeJsonBytesTo(pretty = true, indent = "  ", sortKeys = true, out = sink1::accept)
+        assertContentEquals(bigDoc.toJsonBytes(pretty = true, indent = "  ", sortKeys = true), sink1.toByteArray())
+        assertTrue(sink1.calls > 4, "Expected multiple 4 KB flushes, got ${sink1.calls}")
+        assertTrue(sink1.maxChunkLen <= 4096, "Chunk exceeded 4 KB: ${sink1.maxChunkLen}")
+        assertEquals(4096, sink1.maxBackingSize, "Scratch buffer must stay fixed at 4 KB")
+
+        // 2. Oversized >4 KB indent still stays bounded at 4 KB chunks
+        val giantIndent = " ".repeat(5000)
+        val smallObj: JMap = linkedMapOf("k" to 1)
+        val indentSink = RecordingSink()
+        smallObj.writeJsonBytesTo(pretty = true, indent = giantIndent, out = indentSink::accept)
+        assertContentEquals(smallObj.toJsonBytes(pretty = true, indent = giantIndent), indentSink.toByteArray())
+        assertEquals(4096, indentSink.maxBackingSize)
+
+        // 3. List<JMap>, Sequence<JMap>, and Json.writeBytesTo parity (including deep nesting >= 70)
+        var deep: JMMap = linkedMapOf("z" to hugeUtf8.take(500), "a" to 1)
+        repeat(70) { deep = linkedMapOf("z" to deep, "a" to it) }
+        val deepSink = RecordingSink()
+        Json.writeBytesTo(deep, sortKeys = true) { b, o, l -> deepSink.accept(b, o, l) }
+        assertContentEquals(Json.stringifyToBytes(deep, sortKeys = true), deepSink.toByteArray())
+        assertEquals(4096, deepSink.maxBackingSize)
+
+        val rows: List<JMap> = List(300) { i ->
+            linkedMapOf("z" to i, "msg" to "row-$i-日本語-🚀")
+        }
+        val listSink = RecordingSink()
+        rows.writeJsonBytesTo(sortKeys = true, out = listSink::accept)
+        assertContentEquals(rows.toJsonBytes(sortKeys = true), listSink.toByteArray())
+
+        val seqSink = RecordingSink()
+        rows.asSequence().writeJsonBytesTo(out = seqSink::accept)
+        assertContentEquals(rows.asSequence().toJsonBytes(), seqSink.toByteArray())
+
+        // 4. Multi-record NDJSON streaming via writeJsonLinesBytesTo and Json.writeLinesBytesTo
+        val ndjsonSink = RecordingSink()
+        rows.asSequence().writeJsonLinesBytesTo(sortKeys = true, out = ndjsonSink::accept)
+        assertContentEquals(rows.asSequence().toJsonLinesBytes(sortKeys = true), ndjsonSink.toByteArray())
+        assertTrue(ndjsonSink.calls >= 2)
+        assertEquals(4096, ndjsonSink.maxBackingSize)
+
+        val iterNdjsonSink = RecordingSink()
+        rows.writeJsonLinesBytesTo(out = iterNdjsonSink::accept)
+        assertContentEquals(rows.toJsonLinesBytes(), iterNdjsonSink.toByteArray())
+
+        val anyLines: List<Any?> = listOf(rows[0], listOf(1, 2), "text 🚀", 42, null, true)
+        val anySeqSink = RecordingSink()
+        Json.writeLinesBytesTo(anyLines.asSequence(), sortKeys = true, out = anySeqSink::accept)
+        assertContentEquals(Json.stringifyLinesToBytes(anyLines, sortKeys = true), anySeqSink.toByteArray())
+
+        val anyIterSink = RecordingSink()
+        Json.writeLinesBytesTo(anyLines, out = anyIterSink::accept)
+        assertContentEquals(Json.stringifyLinesToBytes(anyLines), anyIterSink.toByteArray())
+
+        // 5. Empty NDJSON streams emit zero callbacks; scalar null emits one callback
+        val emptySink = RecordingSink()
+        emptySequence<JMap>().writeJsonLinesBytesTo(out = emptySink::accept)
+        Json.writeLinesBytesTo(emptyList<Any?>(), out = emptySink::accept)
+        assertEquals(0, emptySink.calls)
+
+        val nullSink = RecordingSink()
+        Json.writeBytesTo(null, out = nullSink::accept)
+        assertContentEquals("null".encodeToByteArray(), nullSink.toByteArray())
+        assertEquals(1, nullSink.calls)
+    }
 }

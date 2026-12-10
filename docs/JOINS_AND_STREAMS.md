@@ -114,6 +114,11 @@ val allPorts = dump.findAll("port").mapNotNull(Json::int)
 // Direct UTF-8 wire bytes (ideal for HTTP responses, Kafka, or Redis)
 val utf8Payload: ByteArray = doc.toJsonBytes(sortKeys = true)
 
+// Stream UTF-8 bytes in constant 4 KB chunks to any sink (OutputStream, okio, kotlinx-io, Ktor)
+doc.writeJsonBytesTo(sortKeys = true) { bytes, offset, length ->
+    outputStream.write(bytes, offset, length)
+}
+
 // Stream directly to an Appendable without buffering a String
 db.objs("orders").asSequence()
     .filter { it.str("status") == "paid" }
@@ -139,11 +144,15 @@ val firstTenErrors = Json.parseObjectLines(logLines)
 val ndjsonText: String = firstTenErrors.toJsonLines(sortKeys = true)
 val ndjsonBytes: ByteArray = firstTenErrors.asSequence().toJsonLinesBytes()
 firstTenErrors.asSequence().writeJsonLinesTo(writer)
+firstTenErrors.asSequence().writeJsonLinesBytesTo { bytes, off, len ->
+    outputStream.write(bytes, off, len) // constant 4 KB memory even for multi-GB NDJSON
+}
 ```
 
-- `Json.parseLines` accepts arbitrary JSON values per line; `Json.parseObjectLines` enforces JSON objects (`JMMap`). Both accept either a `Sequence<String>` or an NDJSON `String`.
-- Parse errors include the 1-based line number (counting blank lines so it matches your file/editor line number, e.g., `Line 1500: ...`) while keeping `JsonParseException.position` as the zero-based character offset within that line.
-- Use `Json.stringifyLines`, `Json.writeLinesTo`, and `Json.stringifyLinesToBytes` for arbitrary `Any?` record streams.
+- `Json.parseLines` accepts arbitrary JSON values per line; `Json.parseObjectLines` enforces JSON objects (`JMMap`). Both accept `Sequence<String>`, `String`, UTF-8 `ByteArray`, or pooled-buffer `(bytes, offset, length)` slices (zero full-payload `String` decode).
+- Parse errors include the 1-based line number (counting blank lines so it matches your file/editor line number, e.g., `Line 1500: ...`) while keeping `JsonParseException.position` as the zero-based character (`String`) or byte (`ByteArray`) offset within that line.
+- Use `Json.stringifyLines`, `Json.writeLinesTo`, `Json.stringifyLinesToBytes`, and `Json.writeLinesBytesTo` for arbitrary `Any?` record streams.
+- **Scratch-buffer contract (`writeJsonBytesTo` / `writeJsonLinesBytesTo`):** The `ByteArray` passed to `out(bytes, offset, length)` is a single reused 4 KB buffer; consume or copy the slice synchronously and do not retain a reference to `bytes`.
 
 ---
 

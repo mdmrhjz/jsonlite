@@ -41,7 +41,7 @@ val listTotal = invoice.numList("prices").sum()              // JsonNumber("30.0
 // Loose Any? values from walk() or findAllSeq() convert cleanly via Json.int / Json.long / Json.dbl / Json.num
 val maxPort = dump.findAllSeq("port").mapNotNull(Json::int).maxOrNull()
 
-// Collection / Sequence exact summation (missing, null, and non-finite entries are skipped)
+// Collection / Sequence exact summation (accepts String or compiled JsonPath; skips missing/null/non-finite)
 val orderTotal = orders.sumExact("amount")
 val customTotal = orders.asSequence().sumExactOf { it.num("net") }
 ```

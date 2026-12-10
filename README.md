@@ -37,9 +37,9 @@ val names = Json.parseObject(rawJson).pick("""users[*]."first.name"""")
 - **Pure KMP `commonMain`:** No external dependencies or `java.*` imports; verified on JVM, Linux/Windows Native, Kotlin/JS, and WasmJS.
 - **Stack-Safe & Cycle-Safe:** Every engine (parse, stringify, `toJsonBytes`, `writeTo`, `pick`, `containsPath`, `deepCopy`, `mergeWith`, `diff`, `walk`, `Json.equals`, `Json.key`) is hybrid shallow/iterative with cycle detection and a unified `4096` depth ceiling.
 - **Clean Autocomplete:** Top-level extensions attach strictly to JSON types (`JMap`, `JMMap`, `List<JMap>`, `MutableList<JMMap>`, `Iterable<JMap>`, `Sequence<JMap>`), universal `Any?` operations live under `Json.*`, and `withJson { ... }` unlocks opt-in read-only `Any?` navigation.
-- **Direct UTF-8 `ByteArray` I/O & Non-Throwing Parsers:** Parse `String`, UTF-8 `ByteArray`, or pooled-buffer `(bytes, offset, length)` slices directly (`parseObjectOrNull` / `parseArrayOrNull`), and serialize straight to UTF-8 `ByteArray` (`toJsonBytes` / `Json.stringifyToBytes`) with zero intermediate `String` or JVM UTF-16 inflation.
+- **Direct UTF-8 `ByteArray` I/O & Non-Throwing Parsers:** Parse `String`, UTF-8 `ByteArray`, or pooled-buffer `(bytes, offset, length)` slices directly (`parseObjectOrNull` / `parseArrayOrNull`), and serialize or stream straight to UTF-8 bytes (`toJsonBytes`, `writeJsonBytesTo`, `Json.stringifyToBytes`, `Json.writeBytesTo`) with zero intermediate `String` or JVM UTF-16 inflation.
 - **Expressive Paths & Strict Readers:** Quoted/escaped keys, negative indices, slices, wildcards, `containsPath` / `JsonPath.exists` (missing vs. explicit `null`), safe dynamic builders (`JsonPath.quote`, `JsonPath.of`), and reusable `JsonPath.compile(...)` (supported in reads, `putAt`, `removeAt`, and `shape`) paired with non-wrapping `int()`/`long()`, `obj()`, `list()`, live `*List` views (`objs`, `strList`..`boolList`), and `*Map` dictionary views (`objMap`..`listMap`).
-- **Lazy `Sequence` Pipelines, NDJSON, Deterministic Output & Exact Math:** Lazy `innerJoin`/`leftJoin`, DFS `walk()`, streaming NDJSON / JSON Lines (`Json.parseLines`, `Json.parseObjectLines`, `toJsonLines`, `writeJsonLinesTo`, `toJsonLinesBytes`), deterministic `sortKeys = true`, direct `Appendable` streaming (`Json.writeTo` / `writeJsonTo`), `JsonKey` canonical grouping, and lossless `JsonNumber` decimal arithmetic (`sumExact`).
+- **Lazy `Sequence` Pipelines, NDJSON, Deterministic Output & Exact Math:** Lazy `innerJoin`/`leftJoin`, DFS `walk()`, streaming NDJSON / JSON Lines (`Json.parseLines`, `Json.parseObjectLines`, `toJsonLines`, `writeJsonLinesTo`, `toJsonLinesBytes`, `writeJsonLinesBytesTo`), deterministic `sortKeys = true`, direct `Appendable` streaming (`Json.writeTo` / `writeJsonTo`), `JsonKey` canonical grouping, and lossless `JsonNumber` decimal arithmetic (`sumExact`).
 - **Atomic Mutation & Myers LCS Diff:** Pre-validated `putAt`, deep override `mergeWith`, linear-space Myers `LCS` `JsonDiff` across objects, root arrays, and scalars (`Json.diff`, `JMap.diff`, `List<JMap>.diff`), and atomic `applyDiff`.
 
 ---
@@ -79,14 +79,14 @@ Add the dependency in `build.gradle.kts`:
 ```kotlin
 // JVM / Android
 dependencies {
-    implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.4")
+    implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.5")
 }
 
 // Kotlin Multiplatform (commonMain)
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.4")
+            implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.5")
         }
     }
 }

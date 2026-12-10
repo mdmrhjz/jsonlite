@@ -59,12 +59,86 @@ fun Iterable<JMap>.toJsonLinesBytes(sortKeys: Boolean = false): ByteArray =
 fun Sequence<JMap>.toJsonLinesBytes(sortKeys: Boolean = false): ByteArray =
     serializeJsonLinesToUtf8Bytes(iterator(), sortKeys)
 
+/**
+ * Streams this JSON object directly into [out] as UTF-8 chunks (up to 4 KB per callback) using a
+ * single reused scratch buffer, without buffering the full payload in memory.
+ *
+ * **Buffer ownership:** The [ByteArray] passed to [out] is reused across flushes; consume or copy
+ * `bytes[offset until offset + length]` synchronously and do not retain a reference to `bytes`.
+ *
+ * @param pretty When `true`, formats output with newlines and indentation.
+ * @param indent Indentation unit used per nesting level when [pretty] is `true`.
+ * @param sortKeys When `true`, emits object keys in deterministic lexicographical order at
+ * every nesting depth (zero overhead when `false`).
+ * @param out Sink callback receiving `(bytes, offset, length)` UTF-8 chunks.
+ * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
+ * or excessive nesting depth is encountered.
+ */
+fun JMap.writeJsonBytesTo(
+    pretty: Boolean = false,
+    indent: String = "  ",
+    sortKeys: Boolean = false,
+    out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
+) {
+    writeJsonToUtf8Sink(this, pretty, indent, sortKeys, out)
+}
+
+/**
+ * Streams this list of JSON objects directly into [out] as UTF-8 JSON array chunks using a
+ * single reused 4 KB scratch buffer.
+ */
+fun List<JMap>.writeJsonBytesTo(
+    pretty: Boolean = false,
+    indent: String = "  ",
+    sortKeys: Boolean = false,
+    out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
+) {
+    writeJsonToUtf8Sink(this, pretty, indent, sortKeys, out)
+}
+
+/**
+ * Streams this sequence of JSON objects directly into [out] as UTF-8 JSON array chunks without
+ * materializing an intermediate list or buffering the full output in memory.
+ */
+fun Sequence<JMap>.writeJsonBytesTo(
+    pretty: Boolean = false,
+    indent: String = "  ",
+    sortKeys: Boolean = false,
+    out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
+) {
+    writeJsonToUtf8Sink(this, pretty, indent, sortKeys, out)
+}
+
+/**
+ * Streams this iterable of JSON objects directly into [out] as compact UTF-8 NDJSON / JSON Lines
+ * separated by `'\n'` (without a trailing newline) using a single reused 4 KB scratch buffer.
+ */
+fun Iterable<JMap>.writeJsonLinesBytesTo(
+    sortKeys: Boolean = false,
+    out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
+) {
+    writeJsonLinesToUtf8Sink(iterator(), sortKeys, out)
+}
+
+/**
+ * Streams this sequence of JSON objects directly into [out] as compact UTF-8 NDJSON / JSON Lines
+ * separated by `'\n'` (without a trailing newline) using a single reused 4 KB scratch buffer,
+ * enabling multi-GB NDJSON wire streaming with constant memory.
+ */
+fun Sequence<JMap>.writeJsonLinesBytesTo(
+    sortKeys: Boolean = false,
+    out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
+) {
+    writeJsonLinesToUtf8Sink(iterator(), sortKeys, out)
+}
+
 // -----------------------------------------------------------------------------
 // Direct UTF-8 ByteArray Engine (Zero Intermediate String, Zero UTF-16 Inflation)
 // -----------------------------------------------------------------------------
 
 private const val UTF8_SHALLOW_SERIALIZE_DEPTH = 64
 private const val UTF8_MAX_CACHED_INDENT_BYTES = 32
+private const val UTF8_STREAM_BUFFER_SIZE = 4096
 
 private val UTF8_HEX_BYTES = byteArrayOf(
     '0'.code.toByte(), '1'.code.toByte(), '2'.code.toByte(), '3'.code.toByte(),
@@ -118,16 +192,72 @@ internal fun serializeJsonLinesToUtf8Bytes(
     return out.toByteArray()
 }
 
+internal fun writeJsonToUtf8Sink(
+    root: Any?,
+    pretty: Boolean = false,
+    indent: String = "  ",
+    sortKeys: Boolean = false,
+    sink: (ByteArray, Int, Int) -> Unit
+) {
+    val out = Utf8ByteBuffer(UTF8_STREAM_BUFFER_SIZE, flushTarget = sink)
+    if (!tryAppendScalarUtf8(root, out)) {
+        ShallowUtf8Serializer(out, pretty, indent, sortKeys).writeContainer(root!!, depth = 0)
+    }
+    out.finish()
+}
+
+internal fun writeJsonLinesToUtf8Sink(
+    iter: Iterator<*>,
+    sortKeys: Boolean = false,
+    sink: (ByteArray, Int, Int) -> Unit
+) {
+    if (!iter.hasNext()) return
+    val out = Utf8ByteBuffer(UTF8_STREAM_BUFFER_SIZE, flushTarget = sink)
+    val serializer = ShallowUtf8Serializer(out, pretty = false, indent = "", sortKeys = sortKeys)
+    var first = true
+    while (iter.hasNext()) {
+        if (first) first = false else out.appendByte('\n'.code.toByte())
+        val item = iter.next()
+        if (!tryAppendScalarUtf8(item, out)) {
+            serializer.writeContainer(item!!, depth = 0)
+        }
+    }
+    out.finish()
+}
+
 /**
  * Growable UTF-8 output buffer with direct zero-allocation writers for ASCII tokens,
  * 32/64-bit integers, finite floats, and RFC 8259 escaped UTF-8 strings.
  */
-private class Utf8ByteBuffer(initialCapacity: Int) {
+private class Utf8ByteBuffer(
+    initialCapacity: Int,
+    private val flushTarget: ((ByteArray, Int, Int) -> Unit)? = null
+) {
     var buf: ByteArray = ByteArray(initialCapacity.coerceAtLeast(32))
     var pos: Int = 0
 
+    private fun flushBuffer() {
+        val n = pos
+        if (n > 0) {
+            pos = 0
+            flushTarget!!.invoke(buf, 0, n)
+        }
+    }
+
+    fun finish() {
+        if (flushTarget != null) flushBuffer()
+    }
+
     fun ensureCapacity(needed: Int) {
-        if (needed > buf.size - pos) grow(needed)
+        if (needed > buf.size - pos) growOrFlush(needed)
+    }
+
+    private fun growOrFlush(needed: Int) {
+        if (flushTarget != null) {
+            flushBuffer()
+            if (needed <= buf.size) return
+        }
+        grow(needed)
     }
 
     private fun grow(needed: Int) {
@@ -144,8 +274,8 @@ private class Utf8ByteBuffer(initialCapacity: Int) {
     fun toByteArray(): ByteArray = if (pos == buf.size) buf else buf.copyOf(pos)
 
     fun appendByte(b: Byte) {
+        if (pos >= buf.size) growOrFlush(1)
         val p = pos
-        if (p >= buf.size) grow(1)
         buf[p] = b
         pos = p + 1
     }
@@ -153,23 +283,68 @@ private class Utf8ByteBuffer(initialCapacity: Int) {
     fun appendBytes(src: ByteArray) {
         val n = src.size
         if (n == 0) return
+        if (n > buf.size - pos) {
+            if (flushTarget != null && n > buf.size) {
+                appendBytesChunked(src)
+                return
+            }
+            growOrFlush(n)
+        }
         val p = pos
-        if (n > buf.size - p) grow(n)
         src.copyInto(buf, destinationOffset = p)
         pos = p + n
+    }
+
+    private fun appendBytesChunked(src: ByteArray) {
+        var off = 0
+        val total = src.size
+        while (off < total) {
+            val avail = buf.size - pos
+            if (avail == 0) {
+                flushBuffer()
+                continue
+            }
+            val take = minOf(avail, total - off)
+            src.copyInto(buf, destinationOffset = pos, startIndex = off, endIndex = off + take)
+            pos += take
+            off += take
+            if (pos >= buf.size) flushBuffer()
+        }
     }
 
     fun appendAsciiString(s: String) {
         val len = s.length
         if (len == 0) return
+        if (len > buf.size - pos) {
+            if (flushTarget != null && len > buf.size) {
+                appendAsciiStringChunked(s)
+                return
+            }
+            growOrFlush(len)
+        }
         var p = pos
-        if (len > buf.size - p) grow(len)
         val b = buf
         var i = 0
         while (i < len) {
             b[p++] = s[i++].code.toByte()
         }
         pos = p
+    }
+
+    private fun appendAsciiStringChunked(s: String) {
+        var i = 0
+        val len = s.length
+        val b = buf
+        val cap = b.size
+        while (i < len) {
+            if (pos >= cap) flushBuffer()
+            var p = pos
+            val end = minOf(len, i + (cap - p))
+            while (i < end) {
+                b[p++] = s[i++].code.toByte()
+            }
+            pos = p
+        }
     }
 
     fun appendInt(value: Int) {
@@ -293,7 +468,14 @@ private class Utf8ByteBuffer(initialCapacity: Int) {
      */
     fun appendEscapedString(s: String) {
         val len = s.length
-        ensureCapacity(len + 2)
+        if (len > buf.size - pos - 2) {
+            if (flushTarget != null && len > buf.size - 2) {
+                appendByte('"'.code.toByte())
+                appendEscapedStringSlow(s, 0, len)
+                return
+            }
+            growOrFlush(len + 2)
+        }
         val b = buf
         var p = pos
         b[p++] = '"'.code.toByte()
@@ -323,10 +505,15 @@ private class Utf8ByteBuffer(initialCapacity: Int) {
         while (i < len) {
             if (p > limit) {
                 pos = p
-                val rem = minOf(len - i, 4_194_304)
-                ensureCapacity(rem + (rem ushr 1) + 7)
-                b = buf
-                limit = b.size - 7
+                if (flushTarget != null) {
+                    flushBuffer()
+                    p = 0
+                } else {
+                    val rem = minOf(len - i, 4_194_304)
+                    grow(rem + (rem ushr 1) + 7)
+                    b = buf
+                    limit = b.size - 7
+                }
             }
             val c = s[i].code
             when {
@@ -399,8 +586,9 @@ private class Utf8ByteBuffer(initialCapacity: Int) {
 
         if (p >= b.size) {
             pos = p
-            ensureCapacity(1)
+            growOrFlush(1)
             b = buf
+            p = pos
         }
         b[p++] = '"'.code.toByte()
         pos = p

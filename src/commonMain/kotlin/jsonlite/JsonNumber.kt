@@ -1722,6 +1722,48 @@ fun Sequence<JMap>.sumExact(path: String): JsonNumber {
 }
 
 /**
+ * Losslessly sums finite numeric values at the pre-compiled [path] across all JSON objects in
+ * this collection without re-lexing the path string (missing, `null`, and non-finite entries are skipped).
+ *
+ * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
+ * [JsonNumber.numericallyEquals] or [Json.equals].
+ *
+ * @throws IllegalArgumentException if any single value's expanded digits exceed the 100,000-digit safety limit
+ * (aborting the sum).
+ */
+fun Iterable<JMap>.sumExact(path: JsonPath): JsonNumber {
+    val acc = ExactDecimalAccumulator()
+    val key = path.singleKey
+    if (key != null) {
+        for (row in this) acc.addAny(row[key])
+    } else {
+        for (row in this) acc.addAny(path.pick(row))
+    }
+    return acc.toJsonNumber()
+}
+
+/**
+ * Losslessly sums finite numeric values at the pre-compiled [path] across all JSON objects in
+ * this sequence without re-lexing the path string (missing, `null`, and non-finite entries are skipped).
+ *
+ * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
+ * [JsonNumber.numericallyEquals] or [Json.equals].
+ *
+ * @throws IllegalArgumentException if any single value's expanded digits exceed the 100,000-digit safety limit
+ * (aborting the sum).
+ */
+fun Sequence<JMap>.sumExact(path: JsonPath): JsonNumber {
+    val acc = ExactDecimalAccumulator()
+    val key = path.singleKey
+    if (key != null) {
+        for (row in this) acc.addAny(row[key])
+    } else {
+        for (row in this) acc.addAny(path.pick(row))
+    }
+    return acc.toJsonNumber()
+}
+
+/**
  * Losslessly sums [JsonNumber] values extracted by [selector] across this collection (nulls count as `0`).
  *
  * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with

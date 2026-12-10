@@ -323,6 +323,68 @@ object Json {
     ): Sequence<Any?> = parseLines(ndjson.lineSequence(), options)
 
     /**
+     * Lazily parses UTF-8 NDJSON / JSON Lines bytes directly without decoding the entire payload
+     * into an intermediate [String], skipping blank lines.
+     *
+     * Handles `'\n'`, `'\r\n'`, and `'\r'` line endings and an optional leading UTF-8 BOM on line 1.
+     * Errors include the 1-based line number (counting blank lines) while preserving `position` as
+     * the zero-based byte offset within that line.
+     *
+     * @throws JsonParseException when a consumed non-blank line is malformed, contains invalid UTF-8,
+     * or exceeds `maxDepth`.
+     */
+    fun parseLines(
+        bytes: ByteArray,
+        options: JsonParseOptions = JsonParseOptions()
+    ): Sequence<Any?> = parseLines(bytes, 0, bytes.size, options)
+
+    /**
+     * Lazily parses a UTF-8 NDJSON / JSON Lines [ByteArray] slice `[offset, offset + length)`
+     * directly without copying or decoding the full payload, skipping blank lines.
+     *
+     * @throws IndexOutOfBoundsException eagerly if [offset] or [length] are out of range for [bytes].
+     * @throws JsonParseException when a consumed non-blank line is malformed, contains invalid UTF-8,
+     * or exceeds `maxDepth`.
+     */
+    fun parseLines(
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        options: JsonParseOptions = JsonParseOptions()
+    ): Sequence<Any?> {
+        checkByteSliceBounds(bytes, offset, length)
+        val end = offset + length
+        return sequence {
+            var lineNumber = 0
+            var pos = offset
+            while (pos < end) {
+                val lineStart = pos
+                while (pos < end) {
+                    val b = bytes[pos].toInt()
+                    if (b == 0x0A || b == 0x0D) break
+                    pos++
+                }
+                val lineEnd = pos
+                if (pos < end) {
+                    val delim = bytes[pos].toInt()
+                    pos++
+                    if (delim == 0x0D && pos < end && bytes[pos].toInt() == 0x0A) {
+                        pos++
+                    }
+                }
+                lineNumber++
+                if (isBlankUtf8Line(bytes, lineStart, lineEnd)) continue
+                val value = try {
+                    parseJsonAnyUtf8Impl(bytes, lineStart, lineEnd - lineStart, options)
+                } catch (e: JsonParseException) {
+                    throw JsonParseException("Line $lineNumber: ${e.rawMessage}", e.position)
+                }
+                yield(value)
+            }
+        }
+    }
+
+    /**
      * Lazily parses a sequence of NDJSON / JSON Lines records where every non-blank line must be
      * a JSON object (`{ ... }`), skipping blank lines.
      *
@@ -356,6 +418,64 @@ object Json {
         ndjson: String,
         options: JsonParseOptions = JsonParseOptions()
     ): Sequence<JMMap> = parseObjectLines(ndjson.lineSequence(), options)
+
+    /**
+     * Lazily parses UTF-8 NDJSON / JSON Lines bytes where every non-blank line must be a JSON
+     * object (`{ ... }`), directly without decoding the entire payload into a [String].
+     *
+     * @throws JsonParseException when a consumed non-blank line is malformed, contains invalid UTF-8,
+     * exceeds `maxDepth`, or is not a JSON object.
+     */
+    fun parseObjectLines(
+        bytes: ByteArray,
+        options: JsonParseOptions = JsonParseOptions()
+    ): Sequence<JMMap> = parseObjectLines(bytes, 0, bytes.size, options)
+
+    /**
+     * Lazily parses a UTF-8 NDJSON / JSON Lines [ByteArray] slice `[offset, offset + length)`
+     * where every non-blank line must be a JSON object (`{ ... }`), skipping blank lines.
+     *
+     * @throws IndexOutOfBoundsException eagerly if [offset] or [length] are out of range for [bytes].
+     * @throws JsonParseException when a consumed non-blank line is malformed, contains invalid UTF-8,
+     * exceeds `maxDepth`, or is not a JSON object.
+     */
+    fun parseObjectLines(
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        options: JsonParseOptions = JsonParseOptions()
+    ): Sequence<JMMap> {
+        checkByteSliceBounds(bytes, offset, length)
+        val end = offset + length
+        return sequence {
+            var lineNumber = 0
+            var pos = offset
+            while (pos < end) {
+                val lineStart = pos
+                while (pos < end) {
+                    val b = bytes[pos].toInt()
+                    if (b == 0x0A || b == 0x0D) break
+                    pos++
+                }
+                val lineEnd = pos
+                if (pos < end) {
+                    val delim = bytes[pos].toInt()
+                    pos++
+                    if (delim == 0x0D && pos < end && bytes[pos].toInt() == 0x0A) {
+                        pos++
+                    }
+                }
+                lineNumber++
+                if (isBlankUtf8Line(bytes, lineStart, lineEnd)) continue
+                val obj = try {
+                    parseJsonObjectUtf8Impl(bytes, lineStart, lineEnd - lineStart, options)
+                } catch (e: JsonParseException) {
+                    throw JsonParseException("Line $lineNumber: ${e.rawMessage}", e.position)
+                }
+                yield(obj)
+            }
+        }
+    }
 
     /**
      * Serializes any JSON-compatible value (maps, lists, sets, sequences, arrays, primitives,
@@ -397,6 +517,31 @@ object Json {
         indent: String = "  ",
         sortKeys: Boolean = false
     ): ByteArray = serializeJsonToUtf8Bytes(value, pretty, indent, sortKeys)
+
+    /**
+     * Streams any JSON-compatible value directly into [out] as UTF-8 chunks (up to 4 KB per callback)
+     * using a single reused scratch buffer, without buffering the full payload in memory.
+     *
+     * **Buffer ownership:** The [ByteArray] passed to [out] is reused across flushes; consume or copy
+     * `bytes[offset until offset + length]` synchronously and do not retain a reference to `bytes`.
+     *
+     * @param pretty When `true`, formats output with newlines and indentation.
+     * @param indent Indentation unit used per nesting level when [pretty] is `true`.
+     * @param sortKeys When `true`, emits object keys in deterministic lexicographical order
+     * at every nesting depth (zero overhead when `false`).
+     * @param out Sink callback receiving `(bytes, offset, length)` UTF-8 chunks.
+     * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
+     * or excessive nesting depth is encountered.
+     */
+    fun writeBytesTo(
+        value: Any?,
+        pretty: Boolean = false,
+        indent: String = "  ",
+        sortKeys: Boolean = false,
+        out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
+    ) {
+        writeJsonToUtf8Sink(value, pretty, indent, sortKeys, out)
+    }
 
     /**
      * Streams any JSON-compatible value directly into [out] without allocating an intermediate
@@ -463,6 +608,30 @@ object Json {
      */
     fun stringifyLinesToBytes(values: Iterable<Any?>, sortKeys: Boolean = false): ByteArray =
         serializeJsonLinesToUtf8Bytes(values.iterator(), sortKeys)
+
+    /**
+     * Streams a sequence of arbitrary JSON values directly into [out] as compact UTF-8 NDJSON /
+     * JSON Lines separated by `'\n'` (without a trailing newline) using a single reused 4 KB buffer.
+     */
+    fun writeLinesBytesTo(
+        values: Sequence<Any?>,
+        sortKeys: Boolean = false,
+        out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
+    ) {
+        writeJsonLinesToUtf8Sink(values.iterator(), sortKeys, out)
+    }
+
+    /**
+     * Streams an iterable of arbitrary JSON values directly into [out] as compact UTF-8 NDJSON /
+     * JSON Lines separated by `'\n'` (without a trailing newline) using a single reused 4 KB buffer.
+     */
+    fun writeLinesBytesTo(
+        values: Iterable<Any?>,
+        sortKeys: Boolean = false,
+        out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
+    ) {
+        writeJsonLinesToUtf8Sink(values.iterator(), sortKeys, out)
+    }
 
     /**
      * Returns an isolated deep mutable copy of any JSON-compatible value (maps, lists, sets,
@@ -543,4 +712,22 @@ object Json {
 
     /** Returns [value] as a [Boolean], or `null` if not a boolean. */
     fun bool(value: Any?): Boolean? = value as? Boolean
+}
+
+private fun checkByteSliceBounds(bytes: ByteArray, offset: Int, length: Int) {
+    if (offset < 0 || length < 0 || offset > bytes.size - length) {
+        throw IndexOutOfBoundsException(
+            "Invalid ByteArray slice: offset=$offset, length=$length for size=${bytes.size}"
+        )
+    }
+}
+
+private fun isBlankUtf8Line(bytes: ByteArray, start: Int, end: Int): Boolean {
+    var i = start
+    while (i < end) {
+        val b = bytes[i].toInt()
+        if (b != 0x20 && b != 0x09) return false
+        i++
+    }
+    return true
 }

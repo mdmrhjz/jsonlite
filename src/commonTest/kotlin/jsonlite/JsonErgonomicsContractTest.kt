@@ -330,4 +330,75 @@ class JsonErgonomicsContractTest {
         Json.writeLinesTo(emptyList<Any?>(), emptySink)
         assertEquals("", emptySink.toString())
     }
+
+    @Test
+    fun ndjsonUtf8BytesAndSlicesParseLazilyWithBomCrlfAndLineNumbers() {
+        // 1. UTF-8 BOM + CRLF + blank lines + multilingual + trailing newline
+        val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+        val body = "{\"id\":1,\"msg\":\"مرحبا 🚀\"}\r\n\r\n  \t \n{\"id\":2,\"msg\":\"日本語\"}\r\n"
+        val bytesWithBom = bom + body.encodeToByteArray()
+        val parsedObjs = Json.parseObjectLines(bytesWithBom).toList()
+        assertEquals(2, parsedObjs.size)
+        assertEquals("مرحبا 🚀", parsedObjs[0].str("msg"))
+        assertEquals("日本語", parsedObjs[1].str("msg"))
+
+        // 2. Pooled-buffer slice [offset, offset + length) with arbitrary values and standalone CR
+        val inner = "1\r\r[2,3]\n\"ok 🚀\""
+        val framed = ("NOISE" + inner + "TAIL").encodeToByteArray()
+        val sliceSeq = Json.parseLines(framed, offset = 5, length = inner.encodeToByteArray().size)
+        assertEquals(listOf<Any?>(1, listOf<Any?>(2, 3), "ok 🚀"), sliceSeq.toList())
+        // Re-iterable Sequence check
+        assertEquals(3, sliceSeq.count())
+
+        // 3. Lazy short-circuiting before a broken line + 1-based line number & byte column on failure
+        val badNdjson = "{\"id\":1}\r\n\r\n{\"id\":2}\n   {BROKEN".encodeToByteArray()
+        val firstTwo = Json.parseObjectLines(badNdjson).take(2).toList()
+        assertEquals(listOf(1, 2), firstTwo.map { it.int("id") })
+
+        val objErr = assertFailsWith<JsonParseException> { Json.parseObjectLines(badNdjson).toList() }
+        assertTrue(objErr.message!!.startsWith("Line 4: "), "Got: ${objErr.message}")
+        assertEquals(4, objErr.position)
+
+        val anyErr = assertFailsWith<JsonParseException> {
+            Json.parseLines("1\n\n  \n   @bad".encodeToByteArray()).toList()
+        }
+        assertTrue(anyErr.message!!.startsWith("Line 4: "), "Got: ${anyErr.message}")
+        assertEquals(3, anyErr.position)
+
+        // Rejects non-object line in parseObjectLines(ByteArray) with 1-based line number
+        val nonObjErr = assertFailsWith<JsonParseException> {
+            Json.parseObjectLines("\n[1,2]".encodeToByteArray()).toList()
+        }
+        assertTrue(nonObjErr.message!!.startsWith("Line 2: "), "Got: ${nonObjErr.message}")
+        assertEquals(0, nonObjErr.position)
+
+        // 4. Eager IndexOutOfBoundsException on invalid slice bounds (before iterating)
+        assertFailsWith<IndexOutOfBoundsException> { Json.parseLines(framed, -1, 2) }
+        assertFailsWith<IndexOutOfBoundsException> { Json.parseLines(framed, 0, framed.size + 1) }
+        assertFailsWith<IndexOutOfBoundsException> { Json.parseObjectLines(framed, framed.size, 1) }
+
+        // 5. Empty bytes & NumberMode.EXACT + round-trip with toJsonLinesBytes()
+        assertEquals(emptyList(), Json.parseLines(ByteArray(0)).toList())
+        assertEquals(emptyList(), Json.parseObjectLines(ByteArray(0)).toList())
+        val wireLines = parsedObjs.toJsonLinesBytes(sortKeys = true)
+        assertEquals(parsedObjs, Json.parseObjectLines(wireLines).toList())
+    }
+
+    @Test
+    fun sumExactSupportsCompiledJsonPathOnIterableAndSequence() {
+        val rows = Json.parseObjectLines(
+            "{\"price\":19.95,\"meta\":{\"tax.usd\":1.05}}\n" +
+                "{\"price\":0.05,\"meta\":{\"tax.usd\":0.95}}\n" +
+                "{\"price\":null,\"meta\":{}}",
+            JsonParseOptions(numberMode = NumberMode.EXACT)
+        ).toList()
+
+        val simplePath = JsonPath.compile("price")
+        val quotedPath = JsonPath.compile("""meta."tax.usd"""")
+
+        assertEquals(JsonNumber("20.00"), rows.sumExact(simplePath))
+        assertEquals(JsonNumber("20.00"), rows.asSequence().sumExact(simplePath))
+        assertEquals(JsonNumber("2.00"), rows.sumExact(quotedPath))
+        assertEquals(JsonNumber("2.00"), rows.asSequence().sumExact(quotedPath))
+    }
 }
