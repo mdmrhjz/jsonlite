@@ -982,6 +982,7 @@ private fun writeJsonIterative(
                     writeKey(if (rawKey is String) rawKey else rawKey.toString())
                     sb.append(if (pretty) ": " else ":")
                     if (writeScalarOrPush(nextEntry.value)) {
+                        if (flushTarget != null) flushIfNeeded()
                         pushed = true
                         break
                     }
@@ -1003,6 +1004,7 @@ private fun writeJsonIterative(
                     if (idx > 0) sb.append(',')
                     if (pretty) appendDeepIndent(totalDepth)
                     if (writeScalarOrPush(items[idx])) {
+                        if (flushTarget != null) flushIfNeeded()
                         pushed = true
                         break
                     }
@@ -1024,6 +1026,7 @@ private fun writeJsonIterative(
                     frame.count++
                     if (pretty) appendDeepIndent(totalDepth)
                     if (writeScalarOrPush(item)) {
+                        if (flushTarget != null) flushIfNeeded()
                         pushed = true
                         break
                     }

@@ -42,11 +42,15 @@ enum class NumberMode {
  * @property numberMode Precision mode used when parsing JSON numbers.
  * @property strictSurrogates When `true`, rejects unpaired UTF-16 surrogate escapes (`\uD800`..`\uDFFF`);
  * when `false`, replaces unpaired surrogates with U+FFFD (`\uFFFD`).
+ * @property allowDuplicateKeys When `true` (default), later duplicate keys in the same JSON object
+ * overwrite earlier ones (last-wins); when `false`, throws [JsonParseException] on duplicate keys
+ * within the same object (including escaped equivalents like `"a"` and `"\u0061"` or keys mapped to `null`).
  */
 data class JsonParseOptions(
     val maxDepth: Int = 512,
     val numberMode: NumberMode = NumberMode.STANDARD,
-    val strictSurrogates: Boolean = true
+    val strictSurrogates: Boolean = true,
+    val allowDuplicateKeys: Boolean = true
 )
 
 /**
@@ -306,7 +310,7 @@ object Json {
         var lineNumber = 0
         for (line in lines) {
             lineNumber++
-            if (line.isBlank()) continue
+            if (isBlankJsonLine(line, allowLeadingBom = lineNumber == 1)) continue
             val value = try {
                 parseJsonAnyImpl(line, options)
             } catch (e: JsonParseException) {
@@ -373,7 +377,7 @@ object Json {
                     }
                 }
                 lineNumber++
-                if (isBlankUtf8Line(bytes, lineStart, lineEnd)) continue
+                if (isBlankUtf8Line(bytes, lineStart, lineEnd, allowLeadingBom = lineNumber == 1)) continue
                 val value = try {
                     parseJsonAnyUtf8Impl(bytes, lineStart, lineEnd - lineStart, options)
                 } catch (e: JsonParseException) {
@@ -401,7 +405,7 @@ object Json {
         var lineNumber = 0
         for (line in lines) {
             lineNumber++
-            if (line.isBlank()) continue
+            if (isBlankJsonLine(line, allowLeadingBom = lineNumber == 1)) continue
             val obj = try {
                 parseJsonObjectImpl(line, options)
             } catch (e: JsonParseException) {
@@ -466,7 +470,7 @@ object Json {
                     }
                 }
                 lineNumber++
-                if (isBlankUtf8Line(bytes, lineStart, lineEnd)) continue
+                if (isBlankUtf8Line(bytes, lineStart, lineEnd, allowLeadingBom = lineNumber == 1)) continue
                 val obj = try {
                     parseJsonObjectUtf8Impl(bytes, lineStart, lineEnd - lineStart, options)
                 } catch (e: JsonParseException) {
@@ -722,11 +726,37 @@ private fun checkByteSliceBounds(bytes: ByteArray, offset: Int, length: Int) {
     }
 }
 
-private fun isBlankUtf8Line(bytes: ByteArray, start: Int, end: Int): Boolean {
-    var i = start
+private fun isBlankJsonLine(line: String, allowLeadingBom: Boolean): Boolean {
+    var i = if (allowLeadingBom && line.isNotEmpty() && line[0] == '\uFEFF') 1 else 0
+    val len = line.length
+    while (i < len) {
+        val ch = line[i]
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') return false
+        i++
+    }
+    return true
+}
+
+private fun isBlankUtf8Line(
+    bytes: ByteArray,
+    start: Int,
+    end: Int,
+    allowLeadingBom: Boolean
+): Boolean {
+    var i = if (
+        allowLeadingBom &&
+        start + 3 <= end &&
+        bytes[start] == 0xEF.toByte() &&
+        bytes[start + 1] == 0xBB.toByte() &&
+        bytes[start + 2] == 0xBF.toByte()
+    ) {
+        start + 3
+    } else {
+        start
+    }
     while (i < end) {
         val b = bytes[i].toInt()
-        if (b != 0x20 && b != 0x09) return false
+        if (b != 0x20 && b != 0x09 && b != 0x0D && b != 0x0A) return false
         i++
     }
     return true

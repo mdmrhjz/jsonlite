@@ -79,14 +79,14 @@ Add the dependency in `build.gradle.kts`:
 ```kotlin
 // JVM / Android
 dependencies {
-    implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.5")
+    implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.6")
 }
 
 // Kotlin Multiplatform (commonMain)
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.5")
+            implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.6")
         }
     }
 }

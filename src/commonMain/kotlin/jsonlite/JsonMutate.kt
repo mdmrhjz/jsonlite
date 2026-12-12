@@ -645,16 +645,12 @@ internal fun putAtSteps(
             } else {
                 val idx = key as Int
                 if (container is ArrayList<*>) {
-                    val list = container as MutableList<Any?>
-                    list.ensureSize(idx + 1)
-                    list[idx] = v
+                    (container as MutableList<Any?>).writeAtIndex(idx, v)
                     return
                 }
                 if (container is MutableList<*>) {
                     try {
-                        val list = container as MutableList<Any?>
-                        list.ensureSize(idx + 1)
-                        list[idx] = v
+                        (container as MutableList<Any?>).writeAtIndex(idx, v)
                         return
                     } catch (_: UnsupportedOperationException) {
                         // Fall through to copy-on-write promotion
@@ -666,8 +662,7 @@ internal fun putAtSteps(
                     )
                 }
                 val promoted = ArrayList<Any?>(container as List<*>)
-                promoted.ensureSize(idx + 1)
-                promoted[idx] = v
+                promoted.writeAtIndex(idx, v)
                 containers[d] = promoted
                 v = promoted
                 d--
@@ -1362,6 +1357,11 @@ internal fun resolveListParentOrThrowWithKey(
     return ResolvedListParent(keyParts ?: singleParentKey, list, last.index)
 }
 
-private fun MutableList<Any?>.ensureSize(minSize: Int) {
-    while (size < minSize) add(null)
+private fun MutableList<Any?>.writeAtIndex(idx: Int, value: Any?) {
+    if (idx < size) {
+        this[idx] = value
+    } else {
+        while (size < idx) add(null)
+        add(value)
+    }
 }

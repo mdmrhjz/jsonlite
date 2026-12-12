@@ -4,7 +4,6 @@ on:
   push:
     branches: [ main, master ]
   pull_request:
-    branches: [ main, master ]
 
 jobs:
   build-and-test:
@@ -23,5 +22,5 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run multiplatform tests
-        run: ./gradlew jvmTest linuxX64Test jsNodeTest wasmJsNodeTest compileKotlinMingwX64
+      - name: Run multiplatform and conformance tests
+        run: ./gradlew jvmTest linuxX64Test jsNodeTest wasmJsNodeTest compileKotlinMingwX64 :conformance:test

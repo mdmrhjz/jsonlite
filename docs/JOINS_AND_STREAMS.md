@@ -149,7 +149,7 @@ firstTenErrors.asSequence().writeJsonLinesBytesTo { bytes, off, len ->
 }
 ```
 
-- `Json.parseLines` accepts arbitrary JSON values per line; `Json.parseObjectLines` enforces JSON objects (`JMMap`). Both accept `Sequence<String>`, `String`, UTF-8 `ByteArray`, or pooled-buffer `(bytes, offset, length)` slices (zero full-payload `String` decode).
+- `Json.parseLines` accepts arbitrary JSON values per line; `Json.parseObjectLines` enforces JSON objects (`JMMap`). Both accept `Sequence<String>`, `String`, UTF-8 `ByteArray`, or pooled-buffer `(bytes, offset, length)` slices (zero full-payload `String` decode), skipping RFC 8259 blank lines (and an optional BOM-only line 1) identically across `String` and `ByteArray`.
 - Parse errors include the 1-based line number (counting blank lines so it matches your file/editor line number, e.g., `Line 1500: ...`) while keeping `JsonParseException.position` as the zero-based character (`String`) or byte (`ByteArray`) offset within that line.
 - Use `Json.stringifyLines`, `Json.writeLinesTo`, `Json.stringifyLinesToBytes`, and `Json.writeLinesBytesTo` for arbitrary `Any?` record streams.
 - **Scratch-buffer contract (`writeJsonBytesTo` / `writeJsonLinesBytesTo`):** The `ByteArray` passed to `out(bytes, offset, length)` is a single reused 4 KB buffer; consume or copy the slice synchronously and do not retain a reference to `bytes`.

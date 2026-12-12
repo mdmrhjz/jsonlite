@@ -446,7 +446,9 @@ private fun readUnquotedKey(path: String, startPos: Int): Pair<String, Int>? {
 
     // Scan-first fast path: avoids StringBuilder when no backslash escape is present
     while (pos < len) {
-        when (path[pos]) {
+        val ch = path[pos]
+        if (ch.code < 0x20) return null
+        when (ch) {
             '.', '[' -> return path.substring(startPos, pos) to pos
             ']', '"', '\'' -> return null
             '\\' -> {
@@ -454,19 +456,24 @@ private fun readUnquotedKey(path: String, startPos: Int): Pair<String, Int>? {
                 if (pos > startPos) sb.append(path, startPos, pos)
                 pos++
                 if (pos >= len) return null
-                sb.append(path[pos++])
+                val esc = path[pos++]
+                if (esc.code < 0x20) return null
+                sb.append(esc)
                 while (pos < len) {
-                    val ch = path[pos]
-                    when (ch) {
+                    val c = path[pos]
+                    if (c.code < 0x20) return null
+                    when (c) {
                         '.', '[' -> return sb.toString() to pos
                         ']', '"', '\'' -> return null
                         '\\' -> {
                             pos++
                             if (pos >= len) return null
-                            sb.append(path[pos++])
+                            val nextEsc = path[pos++]
+                            if (nextEsc.code < 0x20) return null
+                            sb.append(nextEsc)
                         }
                         else -> {
-                            sb.append(ch)
+                            sb.append(c)
                             pos++
                         }
                     }

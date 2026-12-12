@@ -53,6 +53,7 @@ private class JsonParser(
     private val options: JsonParseOptions
 ) {
     private val effectiveMaxDepth = options.maxDepth.coerceAtMost(MAX_TRAVERSAL_DEPTH)
+    private val rejectDuplicateKeys = !options.allowDuplicateKeys
     private val len = src.length
     private var pos = 0
 
@@ -116,7 +117,11 @@ private class JsonParser(
 
         while (true) {
             if (pos >= len || src[pos] != '"') fail("Expected string key")
+            val keyStart = pos
             val key = parseKey()
+            if (rejectDuplicateKeys && map.containsKey(key)) {
+                fail("Duplicate JSON object key '$key'", position = keyStart)
+            }
             skipWhitespace()
             expect(':')
             skipWhitespace()
@@ -252,7 +257,12 @@ private class JsonParser(
                                 pos++
                                 skipWhitespace()
                                 if (!peek('"')) fail("Expected string key")
-                                top.pendingKey = parseKey()
+                                val keyStart = pos
+                                val nextKey = parseKey()
+                                if (rejectDuplicateKeys && top.map.containsKey(nextKey)) {
+                                    fail("Duplicate JSON object key '$nextKey'", position = keyStart)
+                                }
+                                top.pendingKey = nextKey
                                 skipWhitespace()
                                 expect(':')
                                 break
