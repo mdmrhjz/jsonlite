@@ -1,67 +1,54 @@
 # jsonlite
 
 [![CI](https://github.com/mdmrhjz/jsonlite/actions/workflows/ci.yml/badge.svg)](https://github.com/mdmrhjz/jsonlite/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/io.github.mdmrhjz/jsonlite.svg)](https://central.sonatype.com/artifact/io.github.mdmrhjz/jsonlite)
 [![JitPack](https://jitpack.io/v/mdmrhjz/jsonlite.svg)](https://jitpack.io/#mdmrhjz/jsonlite)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-7F52FF.svg?logo=kotlin)](https://kotlinlang.org)
-[![KMP](https://img.shields.io/badge/Kotlin%20Multiplatform-commonMain-blue.svg)](https://kotlinlang.org/docs/multiplatform.html)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-A lean, **zero-dependency Kotlin Multiplatform** JSON toolkit for parsing, navigating, joining, shaping, mutating, streaming, and structurally diffing schemaless JSON—built directly on standard Kotlin `Map`, `List`, and `Sequence` collections.
+**Zero-dependency Kotlin Multiplatform JSON toolkit** built directly on standard `Map`, `List`, and `Sequence`.
 
-Designed for **Android, JVM, iOS, macOS, Linux, JS, and Wasm** with no reflection, code generation, or schema boilerplate.
-
----
-
-## Why `jsonlite`?
-
-When an API has a fixed, static contract, `kotlinx.serialization` is the right tool. When you are inspecting third-party webhooks, merging layered configs, redacting telemetry logs, joining dynamic JSON arrays, traversing dictionary-shaped configs, writing test fixtures, or diffing runtime state, maintaining dozens of `@Serializable` data classes gets in the way.
-
-`jsonlite` handles the JSON-specific problems Kotlin's standard library does not solve—RFC 8259 parsing, path navigation, deep mutation, exact decimal math, hash joins, streaming output, and Myers LCS diffing—and hands plain `Map`, `List`, and `Sequence` straight back to Kotlin's own `filter`, `map`, `groupBy`, `sortedBy`, and `take`.
+Parse, query, reshape, merge, stream, join, and diff schemaless JSON across **JVM, Android, iOS, macOS, Linux, Windows, JS, and Wasm** — with no reflection, code generation, or `@Serializable` boilerplate.
 
 ```kotlin
-// Before (manual JSONObject / casting)
-val root = JSONObject(rawJson)
-val users = root.getJSONArray("users")
-val names = (0 until users.length()).map { i ->
-    users.getJSONObject(i).getString("first.name")
-}
+val doc = Json.parseObject(
+    """{"hosts": {"10.0.0.1": {"port": 8080}}, "users": [{"id": 1, "name": "Ada", "active": true}]}"""
+)
 
-// After (jsonlite)
-val names = Json.parseObject(rawJson).pick("""users[*]."first.name"""")
+val port  = doc.int("""hosts."10.0.0.1".port""")          // 8080
+val names = doc.objs("users")
+    .filter { it.bool("active") == true }
+    .mapNotNull { it.str("name") }                        // ["Ada"]
+
+val updated = doc.mergeWith(shape { "hosts['10.0.0.1'].port" to 8443 })
+val diffs   = doc.diff(updated, ListDiffMode.LCS) { it["id"] }
+val bytes   = updated.toJsonBytes(sortKeys = true)
 ```
 
 ---
 
-## Highlights
+## Install
 
-- **Pure KMP `commonMain`:** No external dependencies or `java.*` imports; verified on JVM, Linux/Windows Native, Kotlin/JS, and WasmJS.
-- **Stack-Safe & Cycle-Safe:** Every engine (parse, stringify, `toJsonBytes`, `writeTo`, `pick`, `containsPath`, `deepCopy`, `mergeWith`, `diff`, `walk`, `Json.equals`, `Json.key`) is hybrid shallow/iterative with cycle detection and a unified `4096` depth ceiling.
-- **Clean Autocomplete:** Top-level extensions attach strictly to JSON types (`JMap`, `JMMap`, `List<JMap>`, `MutableList<JMMap>`, `Iterable<JMap>`, `Sequence<JMap>`), universal `Any?` operations live under `Json.*`, and `withJson { ... }` unlocks opt-in read-only `Any?` navigation.
-- **Direct UTF-8 `ByteArray` I/O & Non-Throwing Parsers:** Parse `String`, UTF-8 `ByteArray`, or pooled-buffer `(bytes, offset, length)` slices directly (`parseObjectOrNull` / `parseArrayOrNull`), and serialize or stream straight to UTF-8 bytes (`toJsonBytes`, `writeJsonBytesTo`, `Json.stringifyToBytes`, `Json.writeBytesTo`) with zero intermediate `String` or JVM UTF-16 inflation.
-- **Expressive Paths & Strict Readers:** Quoted/escaped keys, negative indices, slices, wildcards, `containsPath` / `JsonPath.exists` (missing vs. explicit `null`), safe dynamic builders (`JsonPath.quote`, `JsonPath.of`), and reusable `JsonPath.compile(...)` (supported in reads, `putAt`, `removeAt`, and `shape`) paired with non-wrapping `int()`/`long()`, `obj()`, `list()`, live `*List` views (`objs`, `strList`..`boolList`), and `*Map` dictionary views (`objMap`..`listMap`).
-- **Lazy `Sequence` Pipelines, NDJSON, Deterministic Output & Exact Math:** Lazy `innerJoin`/`leftJoin`, DFS `walk()`, streaming NDJSON / JSON Lines (`Json.parseLines`, `Json.parseObjectLines`, `toJsonLines`, `writeJsonLinesTo`, `toJsonLinesBytes`, `writeJsonLinesBytesTo`), deterministic `sortKeys = true`, direct `Appendable` streaming (`Json.writeTo` / `writeJsonTo`), `JsonKey` canonical grouping, and lossless `JsonNumber` decimal arithmetic (`sumExact`).
-- **Atomic Mutation & Myers LCS Diff:** Pre-validated `putAt`, deep override `mergeWith`, linear-space Myers `LCS` `JsonDiff` across objects, root arrays, and scalars (`Json.diff`, `JMap.diff`, `List<JMap>.diff`), and atomic `applyDiff`.
+`jsonlite` is published on Maven Central with zero transitive dependencies.
 
----
+```kotlin
+// Kotlin Multiplatform (commonMain)
+kotlin {
+    sourceSets {
+        commonMain.dependencies {
+            implementation("io.github.mdmrhjz:jsonlite:0.9.6")
+        }
+    }
+}
 
-## When to Use `jsonlite` vs. `kotlinx.serialization`
+// JVM / Android
+dependencies {
+    implementation("io.github.mdmrhjz:jsonlite:0.9.6")
+}
+```
 
-| Use Case                                                                 |         `jsonlite`          |     `kotlinx.serialization`     |
-|:-------------------------------------------------------------------------|:---------------------------:|:-------------------------------:|
-| Schemaless, dynamic, or evolving JSON                                    |        **Best fit**         | Verbose (`JsonObject` wrappers) |
-| Deep paths, quoted keys, wildcards, slices & compiled `JsonPath`         |        **Built-in**         |        Manual traversal         |
-| Typed scalar list & dictionary views (`*List`, `*Map`)                   |        **Built-in**         |         Manual casting          |
-| Native lazy `Sequence` extraction, tree walks, joins & `Appendable` out  |        **Built-in**         |          Not included           |
-| Structural diffing & atomic patching on objects & root arrays (`LCS`)    |        **Built-in**         |          Not included           |
-| Layered config merging with isolated deep copies                         |        **Built-in**         |             Manual              |
-| Strictly typed DTOs & compile-time schema enforcement                    | Use `kotlinx.serialization` |          **Best fit**           |
-| Zero dependencies / no compiler plugin required                          |           **Yes**           |     Requires Gradle plugin      |
-
-> See **[docs/COMPARISON.md](docs/COMPARISON.md)** for side-by-side code against Pure Kotlin, `kotlinx.serialization`, and Jackson.
-
----
-
-## Installation
+<details>
+<summary>Using JitPack instead</summary>
 
 Add JitPack to `settings.gradle.kts`:
 
@@ -74,97 +61,58 @@ dependencyResolutionManagement {
 }
 ```
 
-Add the dependency in `build.gradle.kts`:
+Then depend on:
 
 ```kotlin
-// JVM / Android
-dependencies {
-    implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.6")
-}
-
-// Kotlin Multiplatform (commonMain)
-kotlin {
-    sourceSets {
-        commonMain.dependencies {
-            implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.6")
-        }
-    }
-}
+implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.6")
 ```
+
+</details>
 
 ---
 
-## 60-Second Tour
+## Core Building Blocks
 
-```kotlin
-// 1. Parse & query (objects, root arrays, typed lists, dictionary views, compiled paths)
-val doc = Json.parseObject(
-    """
-    {
-      "hosts": { "192.168.1.1": { "port": 8080 }, "10.0.0.1": { "port": 443 } },
-      "users": [
-        { "id": 1, "first.name": "Ada",   "active": true },
-        { "id": 2, "first.name": "Grace", "active": true }
-      ]
-    }
-    """.trimIndent()
-)
+`jsonlite` parses JSON into plain Kotlin collections (`JMap = Map<String, Any?>`, `JMMap = MutableMap<String, Any?>`) and pairs JSON-specific operations with Kotlin's own standard library.
 
-val host  = doc.obj("hosts['192.168.1.1']")           // {port=8080} (JMap?)
-val port  = host?.int("port")                         // 8080
-val names = doc.pick("""users[*]."first.name"""")     // ["Ada", "Grace"]
-val ports = doc.objMap("hosts").mapValues { (_, cfg) -> cfg.int("port") }
+| Area                     | Key APIs                                                                                          | What It Does                                                                                                                             |
+|:-------------------------|:--------------------------------------------------------------------------------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------|
+| **Parse & Write**        | `Json.parseObject`, `parseArray`, `parseLines`, `toJsonString`, `toJsonBytes`, `writeJsonBytesTo` | Strict RFC 8259 parsing from `String`, UTF-8 `ByteArray`, or slices; direct UTF-8 byte & 4 KB streaming output with optional `sortKeys`. |
+| **Paths & Views**        | `str`..`obj`, `containsPath`, `objs`, `*List`, `*Map`, `JsonPath.compile` / `of`                  | Quoted/escaped keys, negative indices, slices, wildcards, and live read-only typed `List`/`Map` views with zero casting.                 |
+| **Mutate & Diff**        | `shape { }`, `putAt`, `removeAt`, `deepCopy`, `mergeWith`, `diff`, `applyDiff`                    | Flat path builder, atomic pre-validated mutations, isolated deep merging, and linear-space Myers `LCS` diff/patch.                       |
+| **Streams & Exact Math** | `NumberMode.EXACT`, `JsonNumber`, `sumExact`, `Json.equals`, `Json.key`, `innerJoin`, `walk`      | Lossless KMP decimal arithmetic, canonical numeric equality, lazy `Sequence` hash joins, and iterative tree walking.                     |
 
-// 2. Build, mutate & deep-merge with isolation
-val config = shape {
-    "service" to "gateway"
-    "tls.minVersion" to "1.2"
-}
-val prod = config.mergeWith(
-    override = shape { "tls.minVersion" to "1.3"; "tls.debug" to null },
-    ignoreNulls = true
-)
+All engines are **stack-safe and cycle-safe** (hybrid shallow/iterative with a unified `4096` nesting ceiling) and keep IDE autocomplete clean by scoping extensions strictly to JSON types (`JMap`, `JMMap`, `List<JMap>`, `Sequence<JMap>`), `Json.*`, and opt-in `withJson { ... }`.
 
-// 3. Linear-space Myers LCS diff & atomic patch (works on objects, root arrays, and scalars)
-val diffs = config.diff(prod, listMode = ListDiffMode.LCS, matchBy = { it.str("id") })
-val patched = config.deepCopy().applyDiff(diffs)
-check(patched == prod)
+---
 
-val beforeArr = Json.parseArray("""["edge", "tls"]""")
-val afterArr  = Json.parseArray("""["edge", "mtls", "tls"]""")
-val arrDiffs  = Json.diff(beforeArr, afterArr, ListDiffMode.LCS)
-check(Json.equals(Json.applyDiff(beforeArr, arrDiffs), afterArr))
+## When to Use `jsonlite`
 
-// 4. Lazy streams, exact decimal totals & Appendable output
-val topUsersJson = doc.objs("users").asSequence()
-    .filter { it.bool("active") == true }
-    .take(5)
-    .toJsonString()
+- **Use `jsonlite`** for webhooks, layered configs, telemetry logs, BFF payload shaping, snapshot testing, or any dynamic/evolving JSON where maintaining DTO classes gets in the way.
+- **Use `kotlinx.serialization`** when you have a fixed, static API schema and want compile-time typed data classes.
 
-val invoice = Json.parseObject(
-    """{"prices": [10, 19.95, 0.05]}""",
-    JsonParseOptions(numberMode = NumberMode.EXACT)
-)
-val total = invoice.numList("prices").sum()           // JsonNumber("30.00")
-check(total.numericallyEquals(JsonNumber("30")))      // true
-```
+Both work cleanly side by side in the same project. See **[Recipes & Comparison](docs/recipes.md)** for real-world examples and side-by-side comparisons.
+
+---
+
+## Conformance & Quality
+
+- **RFC 8259 / RFC 3629 Conformance:** Verified 100% against Nicolas Seriot's [`JSONTestSuite`](conformance/README.md) (`y_*`, `n_*`, `i_*`, and `test_transform/`) across both `String` and UTF-8 `ByteArray` parsers (`./gradlew :conformance:test`).
+- **Cross-Target Test Suite:** Tested on JVM, Native (`linuxX64`, `mingwX64`), Kotlin/JS (Node), and WasmJS (Node), including numeric power-of-10 sweeps and seeded fuzzers.
 
 ---
 
 ## Documentation
 
-Every topic has a dedicated guide under `docs/`:
-
-| Guide                                                          | What's Inside                                                                                                      |
-|:---------------------------------------------------------------|:-------------------------------------------------------------------------------------------------------------------|
-| **[Quick Start & API Picker](docs/QUICK_START.md)**            | "Which API should I reach for?" decision table and 2-minute getting-started patterns.                              |
-| **[Path Syntax & Readers](docs/PATH_SYNTAX.md)**               | Path syntax table, typed readers (`str`..`obj`, `objs`, `*List`, `*Map`), `JsonPath.compile`, `""` matrix.         |
-| **[Numbers & Equality](docs/NUMBERS_AND_EQUALITY.md)**         | `STANDARD` vs. `EXACT`, `JsonNumber`, `Json.str`..`Json.bool`, `sumExact`, `JsonKey`, `Json.equals`, `Float`.      |
-| **[Mutation, Merging & Diffing](docs/MUTATION_AND_DIFF.md)**   | `shape`, atomic `putAt`/`removeAt`, `deepCopy`, `mergeWith`, `JsonDiff` (objects/arrays/scalars), and `applyDiff`. |
-| **[Joins, Streams & Tree Walking](docs/JOINS_AND_STREAMS.md)** | `objs`/`*List`/`*Map` streaming, lazy & eager hash joins, `walk()`, `findAllSeq()`, and `Appendable` output.       |
-| **[API Reference & Architecture](docs/API_REFERENCE.md)**      | Complete API table, `Json` vs. `withJson`, `JsonParseOptions`, safety limits, and 14-file layout.                  |
-| **[Production Examples](docs/EXAMPLES.md)**                    | 11 end-to-end recipes (cart sync, analytics, K8s drift, PII redaction, typed boundaries, manifests).               |
-| **[Library Comparison](docs/COMPARISON.md)**                   | Side-by-side comparison vs. Pure Kotlin, `kotlinx.serialization`, and Jackson.                                     |
+| Guide                                                     | Covers                                                                                                |
+|:----------------------------------------------------------|:------------------------------------------------------------------------------------------------------|
+| **[Getting Started](docs/getting-started.md)**            | 5-minute walkthrough and "Which API should I use?" cheat sheet.                                       |
+| **[Paths & Queries](docs/paths.md)**                      | Path syntax, typed readers, live `*List`/`*Map` views, and compiled `JsonPath`.                       |
+| **[Mutation, Merging & Diff](docs/mutation-and-diff.md)** | `shape`, atomic `putAt`/`removeAt`, `deepCopy`, `mergeWith`, Myers `LCS` `diff`, and `applyDiff`.     |
+| **[Streams, NDJSON & Joins](docs/streams-and-joins.md)**  | Lazy `Sequence` pipelines, `innerJoin`/`leftJoin`, `walk()`, NDJSON, and 4 KB UTF-8 sinks.            |
+| **[Numbers & Equality](docs/numbers-and-equality.md)**    | `STANDARD` vs. `EXACT`, `JsonNumber`, `sumExact`, `Json.equals`, and `Json.key`.                      |
+| **[Recipes & Comparison](docs/recipes.md)**               | End-to-end recipes and side-by-side comparison vs. Pure Kotlin, `kotlinx.serialization`, and Jackson. |
+| **[API Reference](docs/reference.md)**                    | Complete API index, `JsonParseOptions`, safety limits, and `commonMain` architecture.                 |
 
 ---
 
