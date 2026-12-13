@@ -93,4 +93,4 @@ val options = JsonParseOptions(
 
 **Verification modules:**
 - `src/commonTest/` — 7 domain contract/fuzz suites (`JsonParserTest`, `JsonSerializerTest`, `JsonNumberTest`, `JsonPathAndQueryTest`, `JsonMutateAndBuilderTest`, `JsonDiffTest`, `JsonJoinTest`) plus `JsonLiteTest` across JVM, Native, JS, and WasmJS.
-- `:conformance` — Isolated test-only module running Nicolas Seriot's [`JSONTestSuite`](../conformance/README.md) (`y_*`, `n_*`, `i_*`, `test_transform/`) across both `String` and UTF-8 `ByteArray` engines.
+- `:conformance` — Isolated KMP test-only module running Nicolas Seriot's [`JSONTestSuite`](../conformance/README.md) (`y_*`, `n_*`, `i_*`, `test_transform/`) across JVM, Native, JS, and WasmJS for both `String` and UTF-8 `ByteArray` engines (`:conformance:allTests`, HTML reports via `:conformance:generateReport`).
