@@ -123,11 +123,14 @@ check(patched == prod)
 Serialize to `String`, direct UTF-8 `ByteArray`, an `Appendable`, or a constant-memory 4 KB byte sink:
 
 ```kotlin
-val text: String     = prod.toJsonString(pretty = true, sortKeys = true)
-val bytes: ByteArray = prod.toJsonBytes(sortKeys = true)
+val prettySorted = JsonSerializeOptions(pretty = true, sortKeys = true)
+val sorted       = JsonSerializeOptions(sortKeys = true)
+
+val text: String     = prod.toJsonString(prettySorted)
+val bytes: ByteArray = prod.toJsonBytes(sorted)
 
 // Stream directly to an OutputStream / socket / file in fixed 4 KB UTF-8 chunks
-prod.writeJsonBytesTo(sortKeys = true) { chunk, offset, length ->
+prod.writeJsonBytesTo(sorted) { chunk, offset, length ->
     outputStream.write(chunk, offset, length)
 }
 ```

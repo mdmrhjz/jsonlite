@@ -269,7 +269,7 @@ class JsonParserTest {
     fun parserFuzzOnlyEverThrowsJsonParseException() {
         val r = seededRng(1)
         repeat(4000) {
-            val base = Json.stringify(randomJsonValue(r, 3), pretty = r.nextBoolean())
+            val base = Json.stringify(randomJsonValue(r, 3), if (r.nextBoolean()) JsonSerializeOptions.PRETTY else JsonSerializeOptions.DEFAULT)
             var m = base
             repeat(r.nextInt(1, 4)) { m = mutateJsonText(m, r) }
             try {
@@ -291,7 +291,7 @@ class JsonParserTest {
             assertEquals(s1, Json.stringify(Json.parseAny(s1, EXACT_OPTIONS)), "compact EXACT round trip")
             assertEquals(
                 s1,
-                Json.stringify(Json.parseAny(Json.stringify(v, pretty = true, indent = "\t"), EXACT_OPTIONS)),
+                Json.stringify(Json.parseAny(Json.stringify(v, JsonSerializeOptions(pretty = true, indent = "\t")), EXACT_OPTIONS)),
                 "pretty EXACT round trip"
             )
             val std = Json.stringify(Json.parseAny(s1))
@@ -494,7 +494,7 @@ class JsonParserTest {
         // 1. Round-trip parity on 800 random documents (both direct and offset-sliced)
         repeat(800) {
             val doc = randomJsonValue(r, 4)
-            val text = Json.stringify(doc, pretty = r.nextBoolean())
+            val text = Json.stringify(doc, if (r.nextBoolean()) JsonSerializeOptions.PRETTY else JsonSerializeOptions.DEFAULT)
             val bytes = text.encodeToByteArray()
             assertEquals(Json.parseAny(text, EXACT_OPTIONS), Json.parseAny(bytes, EXACT_OPTIONS), "EXACT byte parity")
             assertEquals(Json.parseAny(text), Json.parseAny(bytes), "STANDARD byte parity")
@@ -791,10 +791,10 @@ class JsonParserTest {
             linkedMapOf("b" to 2, "a" to "y")
         )
         assertEquals("{\"z\":1,\"a\":\"x\"}\n{\"b\":2,\"a\":\"y\"}", objs.toJsonLines())
-        assertEquals("{\"a\":\"x\",\"z\":1}\n{\"a\":\"y\",\"b\":2}", objs.asSequence().toJsonLines(sortKeys = true))
+        assertEquals("{\"a\":\"x\",\"z\":1}\n{\"a\":\"y\",\"b\":2}", objs.asSequence().toJsonLines(JsonSerializeOptions(sortKeys = true)))
 
         val sink = CountingAppendable()
-        objs.asSequence().writeJsonLinesTo(sink, sortKeys = true)
+        objs.asSequence().writeJsonLinesTo(sink, JsonSerializeOptions(sortKeys = true))
         assertEquals("{\"a\":\"x\",\"z\":1}\n{\"a\":\"y\",\"b\":2}", sink.toString())
 
         val roundTripped = Json.parseObjectLines(sink.toString()).toList()
@@ -857,7 +857,7 @@ class JsonParserTest {
         // 5. Empty bytes & NumberMode.EXACT + round-trip with toJsonLinesBytes()
         assertEquals(emptyList(), Json.parseLines(ByteArray(0)).toList())
         assertEquals(emptyList(), Json.parseObjectLines(ByteArray(0)).toList())
-        val wireLines = parsedObjs.toJsonLinesBytes(sortKeys = true)
+        val wireLines = parsedObjs.toJsonLinesBytes(JsonSerializeOptions(sortKeys = true))
         assertEquals(parsedObjs, Json.parseObjectLines(wireLines).toList())
 
         // 6. Non-zero-offset UTF-8 slices starting with BOM (data line 1 & BOM-only blank line 1)

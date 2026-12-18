@@ -82,7 +82,7 @@ class JsonLiteTest {
             "meta" to linkedMapOf("region" to "us-1", "note" to null)
         )
 
-        val pretty = payload.toJsonString(pretty = true, indent = "    ")
+        val pretty = payload.toJsonString(JsonSerializeOptions(pretty = true, indent = "    "))
         val reparsed = Json.parseObject(pretty, JsonParseOptions(numberMode = NumberMode.EXACT))
         assertEquals(payload, reparsed)
 
@@ -101,7 +101,7 @@ class JsonLiteTest {
         )
 
         for (badNum in listOf<Any>(Double.NaN, Double.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
-            assertFailsWith<IllegalArgumentException> { Json.stringify(badNum) }
+            assertFailsWith<JsonSerializeException> { Json.stringify(badNum) }
         }
     }
 

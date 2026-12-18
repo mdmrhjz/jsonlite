@@ -97,14 +97,16 @@ Both `walk()` and `findAllSeq()` are iterative, cycle-safe, and live (no snapsho
 
 ## 4. Direct UTF-8 Bytes & Constant-Memory 4 KB Sinks
 
-Every serializer supports `pretty`, `indent`, and deterministic `sortKeys = true` (zero overhead when `false`):
+Every serializer accepts `JsonSerializeOptions` (`pretty`, `indent`, `sortKeys`, `strictTypes`; zero overhead for defaults via `JsonSerializeOptions.DEFAULT`):
 
 ```kotlin
+val sorted = JsonSerializeOptions(sortKeys = true)
+
 // Direct UTF-8 ByteArray (no intermediate String or JVM UTF-16 buffer inflation)
-val utf8: ByteArray = doc.toJsonBytes(sortKeys = true)
+val utf8: ByteArray = doc.toJsonBytes(sorted)
 
 // Constant-memory 4 KB chunk streaming to any sink (OutputStream, okio, kotlinx-io, Ktor)
-doc.writeJsonBytesTo(sortKeys = true) { bytes, offset, length ->
+doc.writeJsonBytesTo(sorted) { bytes, offset, length ->
     outputStream.write(bytes, offset, length)
 }
 
@@ -130,7 +132,7 @@ val firstTenErrors = Json.parseObjectLines(logBytes)
     .toList()
 
 // Compact NDJSON output separated by '\n' (no trailing newline)
-val text: String     = firstTenErrors.toJsonLines(sortKeys = true)
+val text: String     = firstTenErrors.toJsonLines(JsonSerializeOptions(sortKeys = true))
 val bytes: ByteArray = firstTenErrors.asSequence().toJsonLinesBytes()
 firstTenErrors.asSequence().writeJsonLinesTo(writer)
 firstTenErrors.asSequence().writeJsonLinesBytesTo { chunk, off, len ->
@@ -138,5 +140,5 @@ firstTenErrors.asSequence().writeJsonLinesBytesTo { chunk, off, len ->
 }
 ```
 
-- Use `Json.parseLines` / `Json.stringifyLines*` / `Json.writeLines*` for arbitrary JSON values per line, and `Json.parseObjectLines` / `toJsonLines*` / `writeJsonLines*` when every record is a JSON object.
+- Use `Json.parseLines` / `Json.stringifyLines*` / `Json.writeLines*` for arbitrary JSON values per line, and `Json.parseObjectLines` / `toJsonLines*` / `writeJsonLines*` when every record is a JSON object. NDJSON writers always emit compact single-line records (`options.pretty` and `options.indent` are ignored while `sortKeys` and `strictTypes` are honored).
 - Parse errors include the 1-based line number (counting blank lines, e.g., `Line 1500: ...`) while preserving `JsonParseException.position` as the zero-based character (`String`) or byte (`ByteArray`) column within that line.

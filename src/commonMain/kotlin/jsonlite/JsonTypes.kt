@@ -51,7 +51,12 @@ data class JsonParseOptions(
     val numberMode: NumberMode = NumberMode.STANDARD,
     val strictSurrogates: Boolean = true,
     val allowDuplicateKeys: Boolean = true
-)
+) {
+    companion object {
+        /** Default parsing options (`maxDepth = 512`, [NumberMode.STANDARD], strict surrogates, last-wins keys). */
+        val DEFAULT: JsonParseOptions = JsonParseOptions()
+    }
+}
 
 /**
  * Thrown when a JSON input violates RFC 8259 syntax, contains invalid UTF-8 bytes, or exceeds the nesting limit.
@@ -65,6 +70,42 @@ class JsonParseException(
 ) : IllegalArgumentException("$message (at index $position)") {
     internal val rawMessage: String = message
 }
+
+/**
+ * Configuration options for JSON serialization ([Json.stringify], [Json.stringifyToBytes],
+ * [Json.writeTo], [Json.writeBytesTo], `toJsonString`, `toJsonBytes`, `writeJsonTo`,
+ * `writeJsonBytesTo`, and NDJSON `*Lines*` writers).
+ *
+ * @property pretty When `true`, formats output with newlines and indentation. Ignored by NDJSON
+ * `*Lines*` writers, which always emit compact single-line records.
+ * @property indent Indentation unit used per nesting level when [pretty] is `true`.
+ * @property sortKeys When `true`, emits object keys in deterministic lexicographical order
+ * at every nesting depth (zero overhead when `false`).
+ * @property strictTypes When `true`, throws [JsonSerializeException] on unsupported value types
+ * (such as custom or `data` classes), non-`String` map keys, or `null` map keys instead of
+ * falling back to [toString] or skipping `null` keys.
+ */
+data class JsonSerializeOptions(
+    val pretty: Boolean = false,
+    val indent: String = "  ",
+    val sortKeys: Boolean = false,
+    val strictTypes: Boolean = false
+) {
+    companion object {
+        /** Default compact serialization options (`pretty = false`, `sortKeys = false`, `strictTypes = false`). */
+        val DEFAULT: JsonSerializeOptions = JsonSerializeOptions()
+
+        /** Pretty-printed serialization options with 2-space indentation. */
+        val PRETTY: JsonSerializeOptions = JsonSerializeOptions(pretty = true)
+    }
+}
+
+/**
+ * Thrown when a value cannot be serialized as valid RFC 8259 JSON (such as a non-finite
+ * [Double]/[Float], a circular reference, a structure exceeding [MAX_TRAVERSAL_DEPTH], or an
+ * unsupported value or key type when [JsonSerializeOptions.strictTypes] is `true`).
+ */
+class JsonSerializeException(message: String) : IllegalArgumentException(message)
 
 /**
  * Canonical hashable key wrapper returned by [Json.key].
@@ -102,7 +143,7 @@ object Json {
      *
      * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an object.
      */
-    fun parseObject(json: String, options: JsonParseOptions = JsonParseOptions()): JMMap =
+    fun parseObject(json: String, options: JsonParseOptions = JsonParseOptions.DEFAULT): JMMap =
         parseJsonObjectImpl(json, options)
 
     /** Convenience overload specifying only [maxDepth]. */
@@ -119,8 +160,12 @@ object Json {
      * @throws JsonParseException if the input is malformed, contains invalid UTF-8, exceeds `maxDepth`,
      * or is not an object (`position` is a zero-based byte offset).
      */
-    fun parseObject(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions()): JMMap =
+    fun parseObject(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions.DEFAULT): JMMap =
         parseJsonObjectUtf8Impl(bytes, 0, bytes.size, options)
+
+    /** Convenience overload specifying only [maxDepth] for UTF-8 [ByteArray] inputs. */
+    fun parseObject(bytes: ByteArray, maxDepth: Int): JMMap =
+        parseJsonObjectUtf8Impl(bytes, 0, bytes.size, JsonParseOptions(maxDepth = maxDepth))
 
     /**
      * Parses a UTF-8 [ByteArray] slice `[offset, offset + length)` whose top-level value must be
@@ -134,14 +179,14 @@ object Json {
         bytes: ByteArray,
         offset: Int,
         length: Int,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): JMMap = parseJsonObjectUtf8Impl(bytes, offset, length, options)
 
     /**
      * Parses a JSON string as a top-level JSON object, returning `null` if the input is malformed,
      * exceeds `maxDepth`, or is not an object.
      */
-    fun parseObjectOrNull(json: String, options: JsonParseOptions = JsonParseOptions()): JMMap? =
+    fun parseObjectOrNull(json: String, options: JsonParseOptions = JsonParseOptions.DEFAULT): JMMap? =
         try {
             parseJsonObjectImpl(json, options)
         } catch (_: JsonParseException) {
@@ -152,7 +197,7 @@ object Json {
      * Parses a UTF-8 [ByteArray] as a top-level JSON object, returning `null` if the input is
      * malformed, contains invalid UTF-8, exceeds `maxDepth`, or is not an object.
      */
-    fun parseObjectOrNull(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions()): JMMap? =
+    fun parseObjectOrNull(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions.DEFAULT): JMMap? =
         try {
             parseJsonObjectUtf8Impl(bytes, 0, bytes.size, options)
         } catch (_: JsonParseException) {
@@ -169,7 +214,7 @@ object Json {
         bytes: ByteArray,
         offset: Int,
         length: Int,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): JMMap? = try {
         parseJsonObjectUtf8Impl(bytes, offset, length, options)
     } catch (_: JsonParseException) {
@@ -183,7 +228,7 @@ object Json {
      *
      * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an array.
      */
-    fun parseArray(json: String, options: JsonParseOptions = JsonParseOptions()): MutableList<Any?> =
+    fun parseArray(json: String, options: JsonParseOptions = JsonParseOptions.DEFAULT): MutableList<Any?> =
         parseJsonArrayImpl(json, options)
 
     /** Convenience overload specifying only [maxDepth]. */
@@ -197,8 +242,12 @@ object Json {
      * @throws JsonParseException if the input is malformed, contains invalid UTF-8, exceeds `maxDepth`,
      * or is not an array (`position` is a zero-based byte offset).
      */
-    fun parseArray(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions()): MutableList<Any?> =
+    fun parseArray(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions.DEFAULT): MutableList<Any?> =
         parseJsonArrayUtf8Impl(bytes, 0, bytes.size, options)
+
+    /** Convenience overload specifying only [maxDepth] for UTF-8 [ByteArray] inputs. */
+    fun parseArray(bytes: ByteArray, maxDepth: Int): MutableList<Any?> =
+        parseJsonArrayUtf8Impl(bytes, 0, bytes.size, JsonParseOptions(maxDepth = maxDepth))
 
     /**
      * Parses a UTF-8 [ByteArray] slice `[offset, offset + length)` whose top-level value must be
@@ -212,14 +261,14 @@ object Json {
         bytes: ByteArray,
         offset: Int,
         length: Int,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): MutableList<Any?> = parseJsonArrayUtf8Impl(bytes, offset, length, options)
 
     /**
      * Parses a JSON string as a top-level JSON array, returning `null` if the input is malformed,
      * exceeds `maxDepth`, or is not an array.
      */
-    fun parseArrayOrNull(json: String, options: JsonParseOptions = JsonParseOptions()): MutableList<Any?>? =
+    fun parseArrayOrNull(json: String, options: JsonParseOptions = JsonParseOptions.DEFAULT): MutableList<Any?>? =
         try {
             parseJsonArrayImpl(json, options)
         } catch (_: JsonParseException) {
@@ -230,7 +279,7 @@ object Json {
      * Parses a UTF-8 [ByteArray] as a top-level JSON array, returning `null` if the input is
      * malformed, contains invalid UTF-8, exceeds `maxDepth`, or is not an array.
      */
-    fun parseArrayOrNull(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions()): MutableList<Any?>? =
+    fun parseArrayOrNull(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions.DEFAULT): MutableList<Any?>? =
         try {
             parseJsonArrayUtf8Impl(bytes, 0, bytes.size, options)
         } catch (_: JsonParseException) {
@@ -247,7 +296,7 @@ object Json {
         bytes: ByteArray,
         offset: Int,
         length: Int,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): MutableList<Any?>? = try {
         parseJsonArrayUtf8Impl(bytes, offset, length, options)
     } catch (_: JsonParseException) {
@@ -261,7 +310,7 @@ object Json {
      *
      * @throws JsonParseException if the input is malformed or exceeds `maxDepth`.
      */
-    fun parseAny(json: String, options: JsonParseOptions = JsonParseOptions()): Any? =
+    fun parseAny(json: String, options: JsonParseOptions = JsonParseOptions.DEFAULT): Any? =
         parseJsonAnyImpl(json, options)
 
     /** Convenience overload specifying only [maxDepth]. */
@@ -275,8 +324,12 @@ object Json {
      * @throws JsonParseException if the input is malformed, contains invalid UTF-8, or exceeds `maxDepth`
      * (`position` is a zero-based byte offset).
      */
-    fun parseAny(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions()): Any? =
+    fun parseAny(bytes: ByteArray, options: JsonParseOptions = JsonParseOptions.DEFAULT): Any? =
         parseJsonAnyUtf8Impl(bytes, 0, bytes.size, options)
+
+    /** Convenience overload specifying only [maxDepth] for UTF-8 [ByteArray] inputs. */
+    fun parseAny(bytes: ByteArray, maxDepth: Int): Any? =
+        parseJsonAnyUtf8Impl(bytes, 0, bytes.size, JsonParseOptions(maxDepth = maxDepth))
 
     /**
      * Parses any valid RFC 8259 JSON value directly from a UTF-8 [ByteArray] slice
@@ -290,7 +343,7 @@ object Json {
         bytes: ByteArray,
         offset: Int,
         length: Int,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): Any? = parseJsonAnyUtf8Impl(bytes, offset, length, options)
 
     /**
@@ -305,7 +358,7 @@ object Json {
      */
     fun parseLines(
         lines: Sequence<String>,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): Sequence<Any?> = sequence {
         var lineNumber = 0
         for (line in lines) {
@@ -323,7 +376,7 @@ object Json {
     /** Lazily parses newline-delimited JSON (NDJSON / JSON Lines) text, skipping blank lines. */
     fun parseLines(
         ndjson: String,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): Sequence<Any?> = parseLines(ndjson.lineSequence(), options)
 
     /**
@@ -339,7 +392,7 @@ object Json {
      */
     fun parseLines(
         bytes: ByteArray,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): Sequence<Any?> = parseLines(bytes, 0, bytes.size, options)
 
     /**
@@ -354,7 +407,7 @@ object Json {
         bytes: ByteArray,
         offset: Int,
         length: Int,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): Sequence<Any?> {
         checkByteSliceBounds(bytes, offset, length)
         val end = offset + length
@@ -400,7 +453,7 @@ object Json {
      */
     fun parseObjectLines(
         lines: Sequence<String>,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): Sequence<JMMap> = sequence {
         var lineNumber = 0
         for (line in lines) {
@@ -420,7 +473,7 @@ object Json {
      */
     fun parseObjectLines(
         ndjson: String,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): Sequence<JMMap> = parseObjectLines(ndjson.lineSequence(), options)
 
     /**
@@ -432,7 +485,7 @@ object Json {
      */
     fun parseObjectLines(
         bytes: ByteArray,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): Sequence<JMMap> = parseObjectLines(bytes, 0, bytes.size, options)
 
     /**
@@ -447,7 +500,7 @@ object Json {
         bytes: ByteArray,
         offset: Int,
         length: Int,
-        options: JsonParseOptions = JsonParseOptions()
+        options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): Sequence<JMMap> {
         checkByteSliceBounds(bytes, offset, length)
         val end = offset + length
@@ -485,41 +538,33 @@ object Json {
      * Serializes any JSON-compatible value (maps, lists, sets, sequences, arrays, primitives,
      * [JsonNumber], or `null`) into a JSON string with stack-safe and cycle-safe traversal.
      *
-     * Unknown object types fall back to their [toString] representation as JSON strings.
+     * By default (`strictTypes = false`), unknown object types fall back to their [toString]
+     * representation as JSON strings and `null` map keys are skipped. Set
+     * `JsonSerializeOptions(strictTypes = true)` to throw [JsonSerializeException] instead.
      * Prefer [Double] or [JsonNumber] over [Float] for consistent text across JVM, Native, and JS.
      *
-     * @param pretty When `true`, formats output with newlines and indentation.
-     * @param indent Indentation unit used per nesting level when [pretty] is `true`.
-     * @param sortKeys When `true`, emits object keys in deterministic lexicographical order
-     * at every nesting depth (zero overhead when `false`).
-     * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
-     * or excessive nesting depth is encountered.
+     * @param options Formatting, key-ordering, and type-strictness options.
+     * @throws JsonSerializeException if a non-finite [Double]/[Float], circular reference,
+     * [MAX_TRAVERSAL_DEPTH] overflow, or unsupported value/key in strict mode is encountered.
      */
     fun stringify(
         value: Any?,
-        pretty: Boolean = false,
-        indent: String = "  ",
-        sortKeys: Boolean = false
-    ): String = serializeJson(value, pretty, indent, sortKeys)
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+    ): String = serializeJson(value, options)
 
     /**
      * Serializes any JSON-compatible value directly into UTF-8 JSON bytes.
      *
-     * Produces output byte-for-byte identical to `Json.stringify(value, pretty, indent, sortKeys).encodeToByteArray()`.
+     * Produces output byte-for-byte identical to `Json.stringify(value, options).encodeToByteArray()`.
      *
-     * @param pretty When `true`, formats output with newlines and indentation.
-     * @param indent Indentation unit used per nesting level when [pretty] is `true`.
-     * @param sortKeys When `true`, emits object keys in deterministic lexicographical order
-     * at every nesting depth (zero overhead when `false`).
-     * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
-     * or excessive nesting depth is encountered.
+     * @param options Formatting, key-ordering, and type-strictness options.
+     * @throws JsonSerializeException if a non-finite [Double]/[Float], circular reference,
+     * [MAX_TRAVERSAL_DEPTH] overflow, or unsupported value/key in strict mode is encountered.
      */
     fun stringifyToBytes(
         value: Any?,
-        pretty: Boolean = false,
-        indent: String = "  ",
-        sortKeys: Boolean = false
-    ): ByteArray = serializeJsonToUtf8Bytes(value, pretty, indent, sortKeys)
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+    ): ByteArray = serializeJsonToUtf8Bytes(value, options)
 
     /**
      * Streams any JSON-compatible value directly into [out] as UTF-8 chunks (up to 4 KB per callback)
@@ -528,22 +573,17 @@ object Json {
      * **Buffer ownership:** The [ByteArray] passed to [out] is reused across flushes; consume or copy
      * `bytes[offset until offset + length]` synchronously and do not retain a reference to `bytes`.
      *
-     * @param pretty When `true`, formats output with newlines and indentation.
-     * @param indent Indentation unit used per nesting level when [pretty] is `true`.
-     * @param sortKeys When `true`, emits object keys in deterministic lexicographical order
-     * at every nesting depth (zero overhead when `false`).
+     * @param options Formatting, key-ordering, and type-strictness options.
      * @param out Sink callback receiving `(bytes, offset, length)` UTF-8 chunks.
-     * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
-     * or excessive nesting depth is encountered.
+     * @throws JsonSerializeException if a non-finite [Double]/[Float], circular reference,
+     * [MAX_TRAVERSAL_DEPTH] overflow, or unsupported value/key in strict mode is encountered.
      */
     fun writeBytesTo(
         value: Any?,
-        pretty: Boolean = false,
-        indent: String = "  ",
-        sortKeys: Boolean = false,
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT,
         out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
     ) {
-        writeJsonToUtf8Sink(value, pretty, indent, sortKeys, out)
+        writeJsonToUtf8Sink(value, options, out)
     }
 
     /**
@@ -552,87 +592,134 @@ object Json {
      * When targeting a [StringBuilder] for large payloads, pass an initial capacity when
      * constructing the builder to avoid buffer reallocations.
      *
-     * @param sortKeys When `true`, emits object keys in deterministic lexicographical order
-     * at every nesting depth (zero overhead when `false`).
-     * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
-     * or excessive nesting depth is encountered.
+     * @param options Formatting, key-ordering, and type-strictness options.
+     * @throws JsonSerializeException if a non-finite [Double]/[Float], circular reference,
+     * [MAX_TRAVERSAL_DEPTH] overflow, or unsupported value/key in strict mode is encountered.
      */
     fun writeTo(
         value: Any?,
         out: Appendable,
-        pretty: Boolean = false,
-        indent: String = "  ",
-        sortKeys: Boolean = false
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
     ) {
-        writeJson(value, out, pretty, indent, sortKeys)
+        writeJson(value, out, options)
     }
 
     /**
      * Serializes a sequence of arbitrary JSON values as compact NDJSON / JSON Lines separated by
      * `'\n'` (without a trailing newline).
+     *
+     * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent`
+     * are ignored while `options.sortKeys` and `options.strictTypes` are honored.
+     *
+     * @throws JsonSerializeException on non-finite floats, cycles, depth overflow, or strict-type violations.
      */
-    fun stringifyLines(values: Sequence<Any?>, sortKeys: Boolean = false): String =
-        serializeJsonLines(values.iterator(), sortKeys)
+    fun stringifyLines(
+        values: Sequence<Any?>,
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+    ): String = serializeJsonLines(values.iterator(), options)
 
     /**
      * Serializes an iterable of arbitrary JSON values as compact NDJSON / JSON Lines separated by
      * `'\n'` (without a trailing newline).
+     *
+     * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent`
+     * are ignored while `options.sortKeys` and `options.strictTypes` are honored.
+     *
+     * @throws JsonSerializeException on non-finite floats, cycles, depth overflow, or strict-type violations.
      */
-    fun stringifyLines(values: Iterable<Any?>, sortKeys: Boolean = false): String =
-        serializeJsonLines(values.iterator(), sortKeys)
+    fun stringifyLines(
+        values: Iterable<Any?>,
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+    ): String = serializeJsonLines(values.iterator(), options)
 
     /**
      * Streams a sequence of arbitrary JSON values directly into [out] as compact NDJSON / JSON Lines
      * separated by `'\n'` (without a trailing newline), reusing a single internal buffer across all records.
+     *
+     * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent` are ignored.
+     *
+     * @throws JsonSerializeException on non-finite floats, cycles, depth overflow, or strict-type violations.
      */
-    fun writeLinesTo(values: Sequence<Any?>, out: Appendable, sortKeys: Boolean = false) {
-        writeJsonLines(values.iterator(), out, sortKeys)
+    fun writeLinesTo(
+        values: Sequence<Any?>,
+        out: Appendable,
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+    ) {
+        writeJsonLines(values.iterator(), out, options)
     }
 
     /**
      * Streams an iterable of arbitrary JSON values directly into [out] as compact NDJSON / JSON Lines
      * separated by `'\n'` (without a trailing newline), reusing a single internal buffer across all records.
+     *
+     * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent` are ignored.
+     *
+     * @throws JsonSerializeException on non-finite floats, cycles, depth overflow, or strict-type violations.
      */
-    fun writeLinesTo(values: Iterable<Any?>, out: Appendable, sortKeys: Boolean = false) {
-        writeJsonLines(values.iterator(), out, sortKeys)
+    fun writeLinesTo(
+        values: Iterable<Any?>,
+        out: Appendable,
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+    ) {
+        writeJsonLines(values.iterator(), out, options)
     }
 
     /**
      * Serializes a sequence of arbitrary JSON values directly into UTF-8 NDJSON / JSON Lines bytes
      * separated by `'\n'` (without a trailing newline) without building an intermediate [String].
+     *
+     * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent` are ignored.
+     *
+     * @throws JsonSerializeException on non-finite floats, cycles, depth overflow, or strict-type violations.
      */
-    fun stringifyLinesToBytes(values: Sequence<Any?>, sortKeys: Boolean = false): ByteArray =
-        serializeJsonLinesToUtf8Bytes(values.iterator(), sortKeys)
+    fun stringifyLinesToBytes(
+        values: Sequence<Any?>,
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+    ): ByteArray = serializeJsonLinesToUtf8Bytes(values.iterator(), options)
 
     /**
      * Serializes an iterable of arbitrary JSON values directly into UTF-8 NDJSON / JSON Lines bytes
      * separated by `'\n'` (without a trailing newline) without building an intermediate [String].
+     *
+     * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent` are ignored.
+     *
+     * @throws JsonSerializeException on non-finite floats, cycles, depth overflow, or strict-type violations.
      */
-    fun stringifyLinesToBytes(values: Iterable<Any?>, sortKeys: Boolean = false): ByteArray =
-        serializeJsonLinesToUtf8Bytes(values.iterator(), sortKeys)
+    fun stringifyLinesToBytes(
+        values: Iterable<Any?>,
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+    ): ByteArray = serializeJsonLinesToUtf8Bytes(values.iterator(), options)
 
     /**
      * Streams a sequence of arbitrary JSON values directly into [out] as compact UTF-8 NDJSON /
      * JSON Lines separated by `'\n'` (without a trailing newline) using a single reused 4 KB buffer.
+     *
+     * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent` are ignored.
+     *
+     * @throws JsonSerializeException on non-finite floats, cycles, depth overflow, or strict-type violations.
      */
     fun writeLinesBytesTo(
         values: Sequence<Any?>,
-        sortKeys: Boolean = false,
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT,
         out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
     ) {
-        writeJsonLinesToUtf8Sink(values.iterator(), sortKeys, out)
+        writeJsonLinesToUtf8Sink(values.iterator(), options, out)
     }
 
     /**
      * Streams an iterable of arbitrary JSON values directly into [out] as compact UTF-8 NDJSON /
      * JSON Lines separated by `'\n'` (without a trailing newline) using a single reused 4 KB buffer.
+     *
+     * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent` are ignored.
+     *
+     * @throws JsonSerializeException on non-finite floats, cycles, depth overflow, or strict-type violations.
      */
     fun writeLinesBytesTo(
         values: Iterable<Any?>,
-        sortKeys: Boolean = false,
+        options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT,
         out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
     ) {
-        writeJsonLinesToUtf8Sink(values.iterator(), sortKeys, out)
+        writeJsonLinesToUtf8Sink(values.iterator(), options, out)
     }
 
     /**

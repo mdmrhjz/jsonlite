@@ -572,7 +572,7 @@ class JsonDiffTest {
             assertEquals(raw1, p1.toJsonString(), "compact serialize at depth $d")
 
             // Pretty-print across the depth-64 handoff must match exact indentation and re-parse losslessly
-            val pretty1 = p1.toJsonString(pretty = true, indent = "  ")
+            val pretty1 = p1.toJsonString(JsonSerializeOptions.PRETTY)
             assertEquals(p1, Json.parseObject(pretty1), "pretty round-trip at depth $d")
             val leafLine = pretty1.lines().first { it.trim().startsWith("\"a\": 1") }
             assertEquals(d * 2, leafLine.indexOf('"'), "exact indentation at depth $d")
@@ -613,7 +613,7 @@ class JsonDiffTest {
         }
         cur["cycleBackToShallow"] = level2
 
-        assertFailsWith<IllegalArgumentException> { root.toJsonString() }
+        assertFailsWith<JsonSerializeException> { root.toJsonString() }
         assertFailsWith<IllegalArgumentException> { root.deepCopy() }
 
         // Mirror the exact key path down to depth 70 so diff and Json.equals traverse across the depth-64 handoff
@@ -679,8 +679,8 @@ class JsonDiffTest {
             """{"ints":[1,2,3],"longs":[-9223372036854775808,0,9223372036854775807],"dbls":[-0.0,0.5,1.25],"flts":[-0.0,1.5],"bools":[true,false],"bytes":[-1,2],"shorts":[-3,4],"chars":["A","\"","\n"]}""",
             serialized
         )
-        assertFailsWith<IllegalArgumentException> { Json.stringify(doubleArrayOf(Double.NaN)) }
-        assertFailsWith<IllegalArgumentException> { Json.stringify(floatArrayOf(Float.POSITIVE_INFINITY)) }
+        assertFailsWith<JsonSerializeException> { Json.stringify(doubleArrayOf(Double.NaN)) }
+        assertFailsWith<JsonSerializeException> { Json.stringify(floatArrayOf(Float.POSITIVE_INFINITY)) }
     }
 
     @Test
@@ -802,9 +802,9 @@ class JsonDiffTest {
         val tooDeepA = deepMap(4098, 1)
         val tooDeepB = deepMap(4098, 2)
 
-        assertFailsWith<IllegalArgumentException> { tooDeepA.toJsonString() }
-        assertFailsWith<IllegalArgumentException> { tooDeepA.toJsonBytes() }
-        assertFailsWith<IllegalArgumentException> { tooDeepA.writeJsonBytesTo { _, _, _ -> } }
+        assertFailsWith<JsonSerializeException> { tooDeepA.toJsonString() }
+        assertFailsWith<JsonSerializeException> { tooDeepA.toJsonBytes() }
+        assertFailsWith<JsonSerializeException> { tooDeepA.writeJsonBytesTo { _, _, _ -> } }
         assertFailsWith<IllegalArgumentException> { tooDeepA.deepCopy() }
         assertFailsWith<IllegalArgumentException> { tooDeepA.mergeWith(tooDeepB) }
         assertFailsWith<IllegalArgumentException> { tooDeepA.diff(tooDeepB, ListDiffMode.INDEX) }

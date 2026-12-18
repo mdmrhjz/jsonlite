@@ -9,54 +9,52 @@ package jsonlite
 /**
  * Serializes this JSON object directly into UTF-8 JSON bytes.
  *
- * Produces output byte-for-byte identical to `toJsonString(pretty, indent, sortKeys).encodeToByteArray()`.
+ * Produces output byte-for-byte identical to `toJsonString(options).encodeToByteArray()`.
  *
- * @param pretty When `true`, formats output with newlines and indentation.
- * @param indent Indentation unit used per nesting level when [pretty] is `true`.
- * @param sortKeys When `true`, emits object keys in deterministic lexicographical order at
- * every nesting depth (zero overhead when `false`).
- * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
- * or excessive nesting depth is encountered.
+ * @param options Formatting, key-ordering, and type-strictness options.
+ * @throws JsonSerializeException if a non-finite [Double]/[Float], circular reference,
+ * [MAX_TRAVERSAL_DEPTH] overflow, or unsupported value/key in strict mode is encountered.
  */
 fun JMap.toJsonBytes(
-    pretty: Boolean = false,
-    indent: String = "  ",
-    sortKeys: Boolean = false
-): ByteArray = serializeJsonToUtf8Bytes(this, pretty, indent, sortKeys)
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+): ByteArray = serializeJsonToUtf8Bytes(this, options)
 
 /**
  * Serializes this list of JSON objects directly into a UTF-8 JSON array [ByteArray] without
  * allocating an intermediate [String].
  */
 fun List<JMap>.toJsonBytes(
-    pretty: Boolean = false,
-    indent: String = "  ",
-    sortKeys: Boolean = false
-): ByteArray = serializeJsonToUtf8Bytes(this, pretty, indent, sortKeys)
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+): ByteArray = serializeJsonToUtf8Bytes(this, options)
 
 /**
  * Streams this sequence of JSON objects directly into a UTF-8 JSON array [ByteArray] without
  * allocating an intermediate list or [String].
  */
 fun Sequence<JMap>.toJsonBytes(
-    pretty: Boolean = false,
-    indent: String = "  ",
-    sortKeys: Boolean = false
-): ByteArray = serializeJsonToUtf8Bytes(this, pretty, indent, sortKeys)
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+): ByteArray = serializeJsonToUtf8Bytes(this, options)
 
 /**
  * Serializes this iterable of JSON objects directly into UTF-8 NDJSON / JSON Lines bytes
  * separated by `'\n'` (without a trailing newline) without building an intermediate [String].
+ *
+ * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent`
+ * are ignored while `options.sortKeys` and `options.strictTypes` are honored.
  */
-fun Iterable<JMap>.toJsonLinesBytes(sortKeys: Boolean = false): ByteArray =
-    serializeJsonLinesToUtf8Bytes(iterator(), sortKeys)
+fun Iterable<JMap>.toJsonLinesBytes(
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+): ByteArray = serializeJsonLinesToUtf8Bytes(iterator(), options)
 
 /**
  * Streams this sequence of JSON objects directly into UTF-8 NDJSON / JSON Lines bytes
  * separated by `'\n'` (without a trailing newline) without allocating an intermediate list or [String].
+ *
+ * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent` are ignored.
  */
-fun Sequence<JMap>.toJsonLinesBytes(sortKeys: Boolean = false): ByteArray =
-    serializeJsonLinesToUtf8Bytes(iterator(), sortKeys)
+fun Sequence<JMap>.toJsonLinesBytes(
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
+): ByteArray = serializeJsonLinesToUtf8Bytes(iterator(), options)
 
 /**
  * Streams this JSON object directly into [out] as UTF-8 chunks (up to 4 KB per callback) using a
@@ -65,21 +63,16 @@ fun Sequence<JMap>.toJsonLinesBytes(sortKeys: Boolean = false): ByteArray =
  * **Buffer ownership:** The [ByteArray] passed to [out] is reused across flushes; consume or copy
  * `bytes[offset until offset + length]` synchronously and do not retain a reference to `bytes`.
  *
- * @param pretty When `true`, formats output with newlines and indentation.
- * @param indent Indentation unit used per nesting level when [pretty] is `true`.
- * @param sortKeys When `true`, emits object keys in deterministic lexicographical order at
- * every nesting depth (zero overhead when `false`).
+ * @param options Formatting, key-ordering, and type-strictness options.
  * @param out Sink callback receiving `(bytes, offset, length)` UTF-8 chunks.
- * @throws IllegalArgumentException if a non-finite [Double]/[Float], circular reference,
- * or excessive nesting depth is encountered.
+ * @throws JsonSerializeException if a non-finite [Double]/[Float], circular reference,
+ * [MAX_TRAVERSAL_DEPTH] overflow, or unsupported value/key in strict mode is encountered.
  */
 fun JMap.writeJsonBytesTo(
-    pretty: Boolean = false,
-    indent: String = "  ",
-    sortKeys: Boolean = false,
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT,
     out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
 ) {
-    writeJsonToUtf8Sink(this, pretty, indent, sortKeys, out)
+    writeJsonToUtf8Sink(this, options, out)
 }
 
 /**
@@ -87,12 +80,10 @@ fun JMap.writeJsonBytesTo(
  * single reused 4 KB scratch buffer.
  */
 fun List<JMap>.writeJsonBytesTo(
-    pretty: Boolean = false,
-    indent: String = "  ",
-    sortKeys: Boolean = false,
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT,
     out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
 ) {
-    writeJsonToUtf8Sink(this, pretty, indent, sortKeys, out)
+    writeJsonToUtf8Sink(this, options, out)
 }
 
 /**
@@ -100,35 +91,37 @@ fun List<JMap>.writeJsonBytesTo(
  * materializing an intermediate list or buffering the full output in memory.
  */
 fun Sequence<JMap>.writeJsonBytesTo(
-    pretty: Boolean = false,
-    indent: String = "  ",
-    sortKeys: Boolean = false,
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT,
     out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
 ) {
-    writeJsonToUtf8Sink(this, pretty, indent, sortKeys, out)
+    writeJsonToUtf8Sink(this, options, out)
 }
 
 /**
  * Streams this iterable of JSON objects directly into [out] as compact UTF-8 NDJSON / JSON Lines
  * separated by `'\n'` (without a trailing newline) using a single reused 4 KB scratch buffer.
+ *
+ * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent` are ignored.
  */
 fun Iterable<JMap>.writeJsonLinesBytesTo(
-    sortKeys: Boolean = false,
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT,
     out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
 ) {
-    writeJsonLinesToUtf8Sink(iterator(), sortKeys, out)
+    writeJsonLinesToUtf8Sink(iterator(), options, out)
 }
 
 /**
  * Streams this sequence of JSON objects directly into [out] as compact UTF-8 NDJSON / JSON Lines
  * separated by `'\n'` (without a trailing newline) using a single reused 4 KB scratch buffer,
  * enabling multi-GB NDJSON wire streaming with constant memory.
+ *
+ * NDJSON records are always compact single-line JSON; `options.pretty` and `options.indent` are ignored.
  */
 fun Sequence<JMap>.writeJsonLinesBytesTo(
-    sortKeys: Boolean = false,
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT,
     out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
 ) {
-    writeJsonLinesToUtf8Sink(iterator(), sortKeys, out)
+    writeJsonLinesToUtf8Sink(iterator(), options, out)
 }
 
 // -----------------------------------------------------------------------------
@@ -162,29 +155,31 @@ private val BYTES_EMPTY = ByteArray(0)
 
 internal fun serializeJsonToUtf8Bytes(
     root: Any?,
-    pretty: Boolean = false,
-    indent: String = "  ",
-    sortKeys: Boolean = false
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
 ): ByteArray {
+    val pretty = options.pretty
+    val strictTypes = options.strictTypes
     val out = Utf8ByteBuffer(estimateInitialCapacity(root, pretty))
-    if (!tryAppendScalarUtf8(root, out)) {
-        ShallowUtf8Serializer(out, pretty, indent, sortKeys).writeContainer(root!!, depth = 0)
+    if (!tryAppendScalarUtf8(root, out, strictTypes)) {
+        ShallowUtf8Serializer(out, pretty, options.indent, options.sortKeys, strictTypes).writeContainer(root!!, depth = 0)
     }
     return out.toByteArray()
 }
 
 internal fun serializeJsonLinesToUtf8Bytes(
     iter: Iterator<*>,
-    sortKeys: Boolean = false
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT
 ): ByteArray {
     if (!iter.hasNext()) return BYTES_EMPTY
+    val sortKeys = options.sortKeys
+    val strictTypes = options.strictTypes
     val out = Utf8ByteBuffer(256)
-    val serializer = ShallowUtf8Serializer(out, pretty = false, indent = "", sortKeys = sortKeys)
+    val serializer = ShallowUtf8Serializer(out, pretty = false, indent = "", sortKeys = sortKeys, strictTypes = strictTypes)
     var first = true
     while (iter.hasNext()) {
         if (first) first = false else out.appendByte('\n'.code.toByte())
         val item = iter.next()
-        if (!tryAppendScalarUtf8(item, out)) {
+        if (!tryAppendScalarUtf8(item, out, strictTypes)) {
             serializer.writeContainer(item!!, depth = 0)
         }
     }
@@ -193,31 +188,33 @@ internal fun serializeJsonLinesToUtf8Bytes(
 
 internal fun writeJsonToUtf8Sink(
     root: Any?,
-    pretty: Boolean = false,
-    indent: String = "  ",
-    sortKeys: Boolean = false,
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT,
     sink: (ByteArray, Int, Int) -> Unit
 ) {
+    val pretty = options.pretty
+    val strictTypes = options.strictTypes
     val out = Utf8ByteBuffer(UTF8_STREAM_BUFFER_SIZE, flushTarget = sink)
-    if (!tryAppendScalarUtf8(root, out)) {
-        ShallowUtf8Serializer(out, pretty, indent, sortKeys).writeContainer(root!!, depth = 0)
+    if (!tryAppendScalarUtf8(root, out, strictTypes)) {
+        ShallowUtf8Serializer(out, pretty, options.indent, options.sortKeys, strictTypes).writeContainer(root!!, depth = 0)
     }
     out.finish()
 }
 
 internal fun writeJsonLinesToUtf8Sink(
     iter: Iterator<*>,
-    sortKeys: Boolean = false,
+    options: JsonSerializeOptions = JsonSerializeOptions.DEFAULT,
     sink: (ByteArray, Int, Int) -> Unit
 ) {
     if (!iter.hasNext()) return
+    val sortKeys = options.sortKeys
+    val strictTypes = options.strictTypes
     val out = Utf8ByteBuffer(UTF8_STREAM_BUFFER_SIZE, flushTarget = sink)
-    val serializer = ShallowUtf8Serializer(out, pretty = false, indent = "", sortKeys = sortKeys)
+    val serializer = ShallowUtf8Serializer(out, pretty = false, indent = "", sortKeys = sortKeys, strictTypes = strictTypes)
     var first = true
     while (iter.hasNext()) {
         if (first) first = false else out.appendByte('\n'.code.toByte())
         val item = iter.next()
-        if (!tryAppendScalarUtf8(item, out)) {
+        if (!tryAppendScalarUtf8(item, out, strictTypes)) {
             serializer.writeContainer(item!!, depth = 0)
         }
     }
@@ -602,7 +599,8 @@ private class ShallowUtf8Serializer(
     private val out: Utf8ByteBuffer,
     private val pretty: Boolean,
     indent: String,
-    private val sortKeys: Boolean
+    private val sortKeys: Boolean,
+    private val strictTypes: Boolean
 ) {
     private val indentBytes: ByteArray = if (pretty) indent.encodeToByteArray() else BYTES_EMPTY
     private var anc0: Any? = null
@@ -644,16 +642,16 @@ private class ShallowUtf8Serializer(
             var i = 0
             while (i < depth) {
                 if (arr[i] === container) {
-                    throw IllegalArgumentException("Circular reference detected during JSON serialization")
+                    throw JsonSerializeException("Circular reference detected during JSON serialization")
                 }
                 i++
             }
         } else {
             if (depth >= 1 && anc0 === container) {
-                throw IllegalArgumentException("Circular reference detected during JSON serialization")
+                throw JsonSerializeException("Circular reference detected during JSON serialization")
             }
             if (depth >= 2 && anc1 === container) {
-                throw IllegalArgumentException("Circular reference detected during JSON serialization")
+                throw JsonSerializeException("Circular reference detected during JSON serialization")
             }
         }
     }
@@ -687,14 +685,14 @@ private class ShallowUtf8Serializer(
     }
 
     private fun writeValue(value: Any?, depth: Int) {
-        if (!tryAppendScalarUtf8(value, out)) {
+        if (!tryAppendScalarUtf8(value, out, strictTypes)) {
             writeContainer(value!!, depth)
         }
     }
 
     fun writeContainer(value: Any, depth: Int) {
         if (depth >= UTF8_SHALLOW_SERIALIZE_DEPTH) {
-            writeJsonUtf8Iterative(value, out, pretty, indentBytes, sortKeys, ancestors!!, baseDepth = depth)
+            writeJsonUtf8Iterative(value, out, pretty, indentBytes, sortKeys, strictTypes, ancestors!!, baseDepth = depth)
             return
         }
         when (value) {
@@ -707,12 +705,12 @@ private class ShallowUtf8Serializer(
             is LongArray -> writePrimitiveArray(value.size, depth) { out.appendLong(value[it]) }
             is DoubleArray -> writePrimitiveArray(value.size, depth) {
                 val d = value[it]
-                require(d.isFinite()) { "Cannot serialize non-finite Double: $d" }
+                if (!d.isFinite()) throw JsonSerializeException("Cannot serialize non-finite Double: $d")
                 out.appendFiniteDouble(d)
             }
             is FloatArray -> writePrimitiveArray(value.size, depth) {
                 val f = value[it]
-                require(f.isFinite()) { "Cannot serialize non-finite Float: $f" }
+                if (!f.isFinite()) throw JsonSerializeException("Cannot serialize non-finite Float: $f")
                 out.appendFiniteFloat(f)
             }
             is BooleanArray -> writePrimitiveArray(value.size, depth) {
@@ -721,7 +719,10 @@ private class ShallowUtf8Serializer(
             is ByteArray -> writePrimitiveArray(value.size, depth) { out.appendInt(value[it].toInt()) }
             is ShortArray -> writePrimitiveArray(value.size, depth) { out.appendInt(value[it].toInt()) }
             is CharArray -> writePrimitiveArray(value.size, depth) { out.appendEscapedString(value[it].toString()) }
-            else -> out.appendEscapedString(value.toString())
+            else -> {
+                if (strictTypes) throwUnsupportedStrictValue(value)
+                out.appendEscapedString(value.toString())
+            }
         }
     }
 
@@ -732,17 +733,18 @@ private class ShallowUtf8Serializer(
         val childDepth = depth + 1
         val buf = out
         val isPretty = pretty
+        val strict = strictTypes
 
         for (entry in map.entries) {
-            val rawKey = entry.key ?: continue
+            val rawKey = entry.key
+            val keyStr = if (rawKey is String) rawKey else resolveNonStringMapKey(rawKey, strict) ?: continue
             buf.appendByte(if (count == 0) '{'.code.toByte() else ','.code.toByte())
             count++
             if (isPretty) appendNewlineIndent(childDepth)
-            val keyStr = if (rawKey is String) rawKey else rawKey.toString()
             buf.appendEscapedString(keyStr)
             if (isPretty) buf.appendBytes(BYTES_COLON_SPACE) else buf.appendByte(':'.code.toByte())
             val v = entry.value
-            if (!tryAppendScalarUtf8(v, buf)) writeContainer(v!!, childDepth)
+            if (!tryAppendScalarUtf8(v, buf, strict)) writeContainer(v!!, childDepth)
         }
         popAncestor(depth)
         if (count == 0) {
@@ -756,7 +758,8 @@ private class ShallowUtf8Serializer(
     private fun writeMapSorted(map: Map<*, *>, depth: Int) {
         checkCycle(map, depth)
         pushAncestor(map, depth)
-        val sorted = sortedMapEntries(map)
+        val strict = strictTypes
+        val sorted = sortedMapEntries(map, strict)
         var count = 0
         val childDepth = depth + 1
         val buf = out
@@ -774,7 +777,7 @@ private class ShallowUtf8Serializer(
             buf.appendEscapedString(keyStr)
             if (isPretty) buf.appendBytes(BYTES_COLON_SPACE) else buf.appendByte(':'.code.toByte())
             val v = entry.value
-            if (!tryAppendScalarUtf8(v, buf)) writeContainer(v!!, childDepth)
+            if (!tryAppendScalarUtf8(v, buf, strict)) writeContainer(v!!, childDepth)
         }
         popAncestor(depth)
         if (count == 0) {
@@ -895,7 +898,7 @@ private class ShallowUtf8Serializer(
 /**
  * Scalar UTF-8 writer targeting [Utf8ByteBuffer] directly.
  */
-private fun tryAppendScalarUtf8(value: Any?, out: Utf8ByteBuffer): Boolean {
+private fun tryAppendScalarUtf8(value: Any?, out: Utf8ByteBuffer, strictTypes: Boolean): Boolean {
     when (value) {
         null -> out.appendBytes(BYTES_NULL)
         is String -> out.appendEscapedString(value)
@@ -905,30 +908,34 @@ private fun tryAppendScalarUtf8(value: Any?, out: Utf8ByteBuffer): Boolean {
         // NOTE: On Kotlin/JS, Int/Float/Double all erase to JS `number`, so Double/Float
         // MUST precede Int (otherwise NaN/Infinity/-0.0 hit `is Int` on JS).
         is Double -> {
-            require(value.isFinite()) { "Cannot serialize non-finite Double: $value" }
+            if (!value.isFinite()) throw JsonSerializeException("Cannot serialize non-finite Double: $value")
             out.appendFiniteDouble(value)
         }
         is Float -> {
-            require(value.isFinite()) { "Cannot serialize non-finite Float: $value" }
+            if (!value.isFinite()) throw JsonSerializeException("Cannot serialize non-finite Float: $value")
             out.appendFiniteFloat(value)
         }
         is Int -> out.appendInt(value)
         is Short -> out.appendInt(value.toInt())
         is Byte -> out.appendInt(value.toInt())
+        is Char -> out.appendEscapedString(value.toString())
         is Number -> {
             val raw = value.toString()
             if (isValidJsonNumber(raw)) {
                 out.appendAsciiString(raw)
             } else {
                 val d = value.toDouble()
-                require(d.isFinite()) { "Cannot serialize non-finite Number: $value" }
+                if (!d.isFinite()) throw JsonSerializeException("Cannot serialize non-finite Number: $value")
                 out.appendFiniteDouble(d)
             }
         }
         is Map<*, *>, is Iterable<*>, is Sequence<*>, is Array<*>,
         is ByteArray, is ShortArray, is IntArray, is LongArray,
         is FloatArray, is DoubleArray, is BooleanArray, is CharArray -> return false
-        else -> out.appendEscapedString(value.toString())
+        else -> {
+            if (strictTypes) throwUnsupportedStrictValue(value)
+            out.appendEscapedString(value.toString())
+        }
     }
     return true
 }
@@ -944,6 +951,7 @@ private fun writeJsonUtf8Iterative(
     pretty: Boolean,
     indentBytes: ByteArray,
     sortKeys: Boolean,
+    strictTypes: Boolean,
     ancestors: Array<Any?>,
     baseDepth: Int
 ) {
@@ -986,14 +994,14 @@ private fun writeJsonUtf8Iterative(
 
     fun checkEnterContainer(container: Any) {
         if (baseDepth + stack.size >= MAX_TRAVERSAL_DEPTH) {
-            throw IllegalArgumentException(
+            throw JsonSerializeException(
                 "Maximum JSON serialization nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
             )
         }
         var i = 0
         while (i < baseDepth) {
             if (ancestors[i] === container) {
-                throw IllegalArgumentException("Circular reference detected during JSON serialization")
+                throw JsonSerializeException("Circular reference detected during JSON serialization")
             }
             i++
         }
@@ -1001,26 +1009,27 @@ private fun writeJsonUtf8Iterative(
         val depth = stack.size
         while (i < depth) {
             if (stack[i].container === container) {
-                throw IllegalArgumentException("Circular reference detected during JSON serialization")
+                throw JsonSerializeException("Circular reference detected during JSON serialization")
             }
             i++
         }
     }
 
     fun writeScalarOrPush(value: Any?): Boolean {
-        if (tryAppendScalarUtf8(value, out)) return false
+        if (tryAppendScalarUtf8(value, out, strictTypes)) return false
         when (value) {
             is Map<*, *> -> {
                 checkEnterContainer(value)
                 val iter = if (sortKeys && value.size > 1) {
-                    sortedMapEntries(value).iterator()
+                    sortedMapEntries(value, strictTypes).iterator()
                 } else {
                     value.entries.iterator()
                 }
                 var firstEntry: Map.Entry<*, *>? = null
                 while (iter.hasNext()) {
                     val candidate = iter.next()
-                    if (candidate.key != null) {
+                    val k = candidate.key
+                    if (k is String || resolveNonStringMapKey(k, strictTypes) != null) {
                         firstEntry = candidate
                         break
                     }
@@ -1093,12 +1102,12 @@ private fun writeJsonUtf8Iterative(
             }
             is DoubleArray -> writeIterativeUtf8PrimitiveArray(value.size, baseDepth + stack.size, out, pretty, indentBytes) {
                 val d = value[it]
-                require(d.isFinite()) { "Cannot serialize non-finite Double: $d" }
+                if (!d.isFinite()) throw JsonSerializeException("Cannot serialize non-finite Double: $d")
                 out.appendFiniteDouble(d)
             }
             is FloatArray -> writeIterativeUtf8PrimitiveArray(value.size, baseDepth + stack.size, out, pretty, indentBytes) {
                 val f = value[it]
-                require(f.isFinite()) { "Cannot serialize non-finite Float: $f" }
+                if (!f.isFinite()) throw JsonSerializeException("Cannot serialize non-finite Float: $f")
                 out.appendFiniteFloat(f)
             }
             is BooleanArray -> writeIterativeUtf8PrimitiveArray(value.size, baseDepth + stack.size, out, pretty, indentBytes) {
@@ -1113,7 +1122,10 @@ private fun writeJsonUtf8Iterative(
             is CharArray -> writeIterativeUtf8PrimitiveArray(value.size, baseDepth + stack.size, out, pretty, indentBytes) {
                 out.appendEscapedString(value[it].toString())
             }
-            else -> out.appendEscapedString(value.toString())
+            else -> {
+                if (strictTypes) throwUnsupportedStrictValue(value!!)
+                out.appendEscapedString(value.toString())
+            }
         }
         return false
     }
@@ -1133,7 +1145,8 @@ private fun writeJsonUtf8Iterative(
                     } else {
                         while (iter.hasNext()) {
                             val candidate = iter.next()
-                            if (candidate.key != null) {
+                            val k = candidate.key
+                            if (k is String || resolveNonStringMapKey(k, strictTypes) != null) {
                                 nextEntry = candidate
                                 break
                             }
@@ -1209,7 +1222,7 @@ private inline fun writeIterativeUtf8PrimitiveArray(
     writeElem: (Int) -> Unit
 ) {
     if (depth >= MAX_TRAVERSAL_DEPTH) {
-        throw IllegalArgumentException(
+        throw JsonSerializeException(
             "Maximum JSON serialization nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
         )
     }

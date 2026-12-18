@@ -852,8 +852,8 @@ class JsonPathAndQueryTest {
         cur["empty"] = longArrayOf()
 
         val compactDeep = deepPrimRoot.toJsonString()
-        val prettyDeep = deepPrimRoot.toJsonString(pretty = true, indent = "  ")
-        val prettyLongIndent = deepPrimRoot.toJsonString(pretty = true, indent = "                    ") // 20 spaces
+        val prettyDeep = deepPrimRoot.toJsonString(JsonSerializeOptions(pretty = true, indent = "  "))
+        val prettyLongIndent = deepPrimRoot.toJsonString(JsonSerializeOptions(pretty = true, indent = "                    ")) // 20 spaces
         assertEquals(Json.parseObject(compactDeep), Json.parseObject(prettyDeep))
         assertEquals(Json.parseObject(compactDeep), Json.parseObject(prettyLongIndent))
         assertTrue(compactDeep.contains("\"ints\":[1,2,3]"))

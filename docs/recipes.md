@@ -239,7 +239,7 @@ fun assertJsonMatches(expectedJson: String, actualJson: String) {
 
 ## 8. Typed Domain Classes at the Boundaries
 
-Because `jsonlite` uses zero reflection, placing a `data class` directly inside a `JMap` treats it as an opaque leaf (`diff` reports whole-object replacement and `stringify` calls `toString()`). Keep JSON pipelines as plain `JMap`s and write tiny Kotlin extension mappers at your boundaries:
+Because `jsonlite` uses zero reflection, placing a `data class` directly inside a `JMap` treats it as an opaque leaf (`diff` reports whole-object replacement and `stringify` falls back to `toString()` by default, or throws `JsonSerializeException` under `JsonSerializeOptions(strictTypes = true)`). Keep JSON pipelines as plain `JMap`s and write tiny Kotlin extension mappers at your boundaries:
 
 ```kotlin
 data class Endpoint(val host: String, val port: Int)
