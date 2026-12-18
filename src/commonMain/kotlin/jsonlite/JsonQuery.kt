@@ -279,7 +279,8 @@ private fun walkSimpleNestedExists(root: Any, path: String, firstDelimPos: Int):
                     if (closeIdx <= pos + 1) return -1
                     val idx = parseSimpleIntSlice(path, pos + 1, closeIdx) ?: return -1
                     val list = current as? List<*> ?: return 0
-                    val resolved = resolveExistingIndex(list.size, idx) ?: return 0
+                    val resolved = resolveExistingIndex(list.size, idx)
+                    if (resolved < 0) return 0
                     pos = closeIdx + 1
                     if (pos == len) return 1
                     current = list[resolved] ?: return 0
@@ -315,7 +316,8 @@ private fun walkSimpleNestedExists(root: Any, path: String, firstDelimPos: Int):
                     if (closeIdx <= pos + 1) return -1
                     val idx = parseSimpleIntSlice(path, pos + 1, closeIdx) ?: return -1
                     val list = current as? List<*> ?: return 0
-                    val resolved = resolveExistingIndex(list.size, idx) ?: return 0
+                    val resolved = resolveExistingIndex(list.size, idx)
+                    if (resolved < 0) return 0
                     pos = closeIdx + 1
                     if (pos == len) return 1
                     current = list[resolved] ?: return 0
@@ -363,7 +365,8 @@ private fun walkSimpleNestedPath(root: Any, path: String, firstDelimPos: Int): A
                     if (closeIdx <= pos + 1) return PATH_FALLBACK
                     val idx = parseSimpleIntSlice(path, pos + 1, closeIdx) ?: return PATH_FALLBACK
                     val list = current as? List<*> ?: return null
-                    val resolved = resolveExistingIndex(list.size, idx) ?: return null
+                    val resolved = resolveExistingIndex(list.size, idx)
+                    if (resolved < 0) return null
                     current = list[resolved] ?: return null
                     pos = closeIdx + 1
                     expectNext = false
@@ -396,7 +399,8 @@ private fun walkSimpleNestedPath(root: Any, path: String, firstDelimPos: Int): A
                     if (closeIdx <= pos + 1) return PATH_FALLBACK
                     val idx = parseSimpleIntSlice(path, pos + 1, closeIdx) ?: return PATH_FALLBACK
                     val list = current as? List<*> ?: return null
-                    val resolved = resolveExistingIndex(list.size, idx) ?: return null
+                    val resolved = resolveExistingIndex(list.size, idx)
+                    if (resolved < 0) return null
                     current = list[resolved] ?: return null
                     pos = closeIdx + 1
                     expectNext = false
@@ -528,7 +532,8 @@ internal fun evalLinearContainsPath(root: Any, steps: Array<ReadStep>): Boolean 
             is ReadStep.Key -> (node as? Map<*, *>)?.get(step.name)
             is ReadStep.Index -> {
                 val list = node as? List<*> ?: return false
-                val resolved = resolveExistingIndex(list.size, step.index) ?: return false
+                val resolved = resolveExistingIndex(list.size, step.index)
+                if (resolved < 0) return false
                 list[resolved]
             }
             else -> return false
@@ -539,7 +544,7 @@ internal fun evalLinearContainsPath(root: Any, steps: Array<ReadStep>): Boolean 
         is ReadStep.Key -> (node as? Map<*, *>)?.containsKey(last.name) == true
         is ReadStep.Index -> {
             val list = node as? List<*> ?: return false
-            resolveExistingIndex(list.size, last.index) != null
+            resolveExistingIndex(list.size, last.index) >= 0
         }
         else -> false
     }
@@ -619,7 +624,7 @@ internal fun evalStepsContainsPath(root: Any?, steps: List<ReadStep>): Boolean {
                         break
                     }
                     val resolved = resolveExistingIndex(list.size, step.index)
-                    if (resolved == null) {
+                    if (resolved < 0) {
                         deadEnd = true
                         break
                     }
@@ -796,7 +801,8 @@ internal fun evalLinearSteps(root: Any, steps: Array<ReadStep>): Any? {
             is ReadStep.Key -> (node as? Map<*, *>)?.get(step.name)
             is ReadStep.Index -> {
                 val list = node as? List<*> ?: return null
-                val resolved = resolveExistingIndex(list.size, step.index) ?: return null
+                val resolved = resolveExistingIndex(list.size, step.index)
+                if (resolved < 0) return null
                 list[resolved]
             }
             else -> return null
@@ -826,7 +832,8 @@ internal fun evalSteps(root: Any?, steps: List<ReadStep>): Any? {
             }
             is ReadStep.Index -> {
                 val list = current as? List<*> ?: return null
-                val resolved = resolveExistingIndex(list.size, step.index) ?: return null
+                val resolved = resolveExistingIndex(list.size, step.index)
+                if (resolved < 0) return null
                 node = list[resolved]
                 stepIndex++
             }
@@ -981,7 +988,7 @@ private fun evalStepsWithFanOut(initialFrame: FanOutFrame, steps: List<ReadStep>
                         break
                     }
                     val resolved = resolveExistingIndex(list.size, step.index)
-                    if (resolved == null) {
+                    if (resolved < 0) {
                         result = null
                         completed = true
                         break

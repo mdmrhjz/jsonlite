@@ -140,7 +140,7 @@ interface JsonScope {
      *
      * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
      */
-    fun Any?.findAll(key: String): List<Any?> = evalFindAllSequence(this, key).toList()
+    fun Any?.findAll(key: String): List<Any?> = evalFindAllList(this, key)
 
     /** Default singleton [JsonScope] instance used by [withJson], join extractors, and [diff] `matchBy`. */
     companion object Default : JsonScope

@@ -62,6 +62,8 @@ fun Sequence<JMap>.toJsonLinesBytes(
  *
  * **Buffer ownership:** The [ByteArray] passed to [out] is reused across flushes; consume or copy
  * `bytes[offset until offset + length]` synchronously and do not retain a reference to `bytes`.
+ * Chunks are emitted incrementally; a mid-stream [JsonSerializeException] may leave partial output
+ * emitted (use [toJsonBytes] for atomic output).
  *
  * @param options Formatting, key-ordering, and type-strictness options.
  * @param out Sink callback receiving `(bytes, offset, length)` UTF-8 chunks.
@@ -231,6 +233,7 @@ private class Utf8ByteBuffer(
 ) {
     var buf: ByteArray = ByteArray(initialCapacity.coerceAtLeast(32))
     var pos: Int = 0
+    private var floatBuf: StringBuilder? = null
 
     private fun flushBuffer() {
         val n = pos
@@ -432,27 +435,46 @@ private class Utf8ByteBuffer(
     }
 
     /**
-     * Appends a finite [Double] as ASCII bytes while preserving `-0.0` and applying the
-     * Kotlin/Wasm 2.1.0 `±1e±k` lead-character workaround via [sanitizeFloatString].
+     * Appends a finite [Double] as ASCII bytes via a lazy reusable [StringBuilder] scratch buffer,
+     * preserving `-0.0` and applying the Kotlin/Wasm 2.1.0 `±1e±k` lead-character workaround in place.
      */
     fun appendFiniteDouble(value: Double) {
         if (value == 0.0 && 1.0 / value < 0.0) {
             appendBytes(BYTES_NEG_ZERO)
             return
         }
-        appendAsciiString(sanitizeFloatString(value.toString()))
+        val sb = floatBuf?.also { it.setLength(0) } ?: StringBuilder(32).also { floatBuf = it }
+        sb.append(value)
+        fixMalformedWasmFloatInPlace(sb, 0)
+        appendAsciiFromBuilder(sb)
     }
 
     /**
-     * Appends a finite [Float] as ASCII bytes while preserving `-0.0` and applying the
-     * Kotlin/Wasm 2.1.0 lead-character workaround via [sanitizeFloatString].
+     * Appends a finite [Float] as ASCII bytes via a lazy reusable [StringBuilder] scratch buffer,
+     * preserving `-0.0` and applying the Kotlin/Wasm 2.1.0 lead-character workaround in place.
      */
     fun appendFiniteFloat(value: Float) {
         if (value == 0.0f && 1.0f / value < 0.0f) {
             appendBytes(BYTES_NEG_ZERO)
             return
         }
-        appendAsciiString(sanitizeFloatString(value.toString()))
+        val sb = floatBuf?.also { it.setLength(0) } ?: StringBuilder(32).also { floatBuf = it }
+        sb.append(value)
+        fixMalformedWasmFloatInPlace(sb, 0)
+        appendAsciiFromBuilder(sb)
+    }
+
+    private fun appendAsciiFromBuilder(sb: StringBuilder) {
+        val len = sb.length
+        if (len == 0) return
+        ensureCapacity(len)
+        var p = pos
+        val b = buf
+        var i = 0
+        while (i < len) {
+            b[p++] = sb[i++].code.toByte()
+        }
+        pos = p
     }
 
     /**

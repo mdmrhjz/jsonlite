@@ -268,53 +268,110 @@ internal sealed interface WriteStep {
  * Lexes a read path into ordered [ReadStep]s, returning `null` if the syntax is invalid.
  */
 internal fun parseReadPath(path: String): List<ReadStep>? {
-    if (path.isEmpty()) return null
-
-    val steps = ArrayList<ReadStep>()
-    var pos = 0
     val len = path.length
+    if (len == 0) return null
+
+    val steps = ArrayList<ReadStep>(4)
+    val table = PATH_CHAR_CLASS
+    var pos = 0
     var expectNext = true
 
     while (pos < len) {
-        if (expectNext) {
-            when (val ch = path[pos]) {
-                '"', '\'' -> {
-                    val (key, nextPos) = readQuotedKey(path, pos) ?: return null
+        val ch = path[pos]
+        if (!expectNext) {
+            if (ch == '.') {
+                pos++
+                expectNext = true
+                continue
+            }
+            if (ch != '[') return null
+        } else if (ch == '[' && steps.isNotEmpty()) {
+            // Leading `[` is valid at the root (e.g. `[0].id` or `["a.b"]`), not after `.`
+            return null
+        }
+
+        when (ch) {
+            '"', '\'' -> {
+                val contentStart = pos + 1
+                val endOrSlash = scanSimpleQuotedEnd(path, ch, contentStart)
+                if (endOrSlash >= 0) {
+                    val key = if (endOrSlash == contentStart) "" else path.substring(contentStart, endOrSlash)
                     steps += ReadStep.Key(key)
-                    pos = nextPos
-                    expectNext = false
-                }
-                '[' -> {
-                    // Leading `[` is valid at the root (e.g. `[0].id` or `["a.b"]`), not after `.`
-                    if (steps.isNotEmpty()) return null
-                    val (step, nextPos) = readBracketStep(path, pos) ?: return null
-                    steps += step
-                    pos = nextPos
-                    expectNext = false
-                }
-                '.', ']' -> return null
-                else -> {
-                    val (key, nextPos) = readUnquotedKey(path, pos) ?: return null
-                    steps += ReadStep.Key(key)
-                    pos = nextPos
-                    expectNext = false
+                    pos = endOrSlash + 1
+                } else if (endOrSlash == -1) {
+                    return null // Unterminated quoted key
+                } else {
+                    val escaped = readEscapedQuotedKey(path, ch, contentStart, -endOrSlash - 2) ?: return null
+                    steps += ReadStep.Key(escaped.key)
+                    pos = escaped.nextPos
                 }
             }
-        } else {
-            when (path[pos]) {
-                '.' -> {
-                    pos++
-                    expectNext = true
-                }
-                '[' -> {
-                    val (step, nextPos) = readBracketStep(path, pos) ?: return null
+            '[' -> {
+                var p = pos + 1
+                while (p < len && path[p] == ' ') p++
+                if (p >= len) return null
+
+                val first = path[p]
+                if (first == '"' || first == '\'') {
+                    // Bracket-quoted key: a["user.name"] or a['user.name']
+                    val contentStart = p + 1
+                    val endOrSlash = scanSimpleQuotedEnd(path, first, contentStart)
+                    val key: String
+                    if (endOrSlash >= 0) {
+                        key = if (endOrSlash == contentStart) "" else path.substring(contentStart, endOrSlash)
+                        p = endOrSlash + 1
+                    } else if (endOrSlash == -1) {
+                        return null // Unterminated quoted key
+                    } else {
+                        val escaped = readEscapedQuotedKey(path, first, contentStart, -endOrSlash - 2) ?: return null
+                        key = escaped.key
+                        p = escaped.nextPos
+                    }
+                    while (p < len && path[p] == ' ') p++
+                    if (p >= len || path[p] != ']') return null
+                    steps += ReadStep.Key(key)
+                    pos = p + 1
+                } else {
+                    // List index / wildcard / slice / multi-index expression
+                    val closeIdx = path.indexOf(']', startIndex = p)
+                    if (closeIdx == -1) return null
+                    val step = parseListExpr(path, p, closeIdx) ?: return null
                     steps += step
-                    pos = nextPos
-                    expectNext = false
+                    pos = closeIdx + 1
                 }
-                else -> return null
+            }
+            '.', ']' -> return null
+            else -> {
+                val startPos = pos
+                var p = startPos
+                var hasEscape = false
+                while (p < len) {
+                    val c = path[p]
+                    val code = c.code
+                    if (code < 128) {
+                        val cls = table[code].toInt()
+                        if (cls != 0) {
+                            if (cls == 1) break // '.' or '['
+                            if (c == '\\') {
+                                hasEscape = true
+                                break
+                            }
+                            return null // ']', '"', '\'', or control char < 0x20
+                        }
+                    }
+                    p++
+                }
+                if (hasEscape) {
+                    val escaped = readEscapedUnquotedKey(path, startPos, p) ?: return null
+                    steps += ReadStep.Key(escaped.key)
+                    pos = escaped.nextPos
+                } else {
+                    steps += ReadStep.Key(path.substring(startPos, p))
+                    pos = p
+                }
             }
         }
+        expectNext = false
     }
 
     // Reject trailing dot (e.g., "a.")
@@ -386,11 +443,11 @@ internal fun appendKeyPath(prefix: String, key: String): String {
 }
 
 /**
- * Resolves a possibly negative index against [size] for read/removal, returning `null` if out of bounds.
+ * Resolves a possibly negative index against [size] for read/removal, returning `-1` if out of bounds.
  */
-internal fun resolveExistingIndex(size: Int, index: Int): Int? {
+internal fun resolveExistingIndex(size: Int, index: Int): Int {
     val resolved = if (index < 0) size + index else index
-    return if (resolved in 0 until size) resolved else null
+    return if (resolved in 0 until size) resolved else -1
 }
 
 /**
@@ -439,136 +496,107 @@ private fun pathHexVal(ch: Char): Int = when (ch) {
     else -> -1
 }
 
-private fun readUnquotedKey(path: String, startPos: Int): Pair<String, Int>? {
-    var pos = startPos
-    val len = path.length
+private class EscapedKeyResult(val key: String, val nextPos: Int)
 
-    // Scan-first fast path: avoids StringBuilder when no backslash escape is present
-    while (pos < len) {
-        val ch = path[pos]
-        if (ch.code < 0x20) return null
-        when (ch) {
-            '.', '[' -> return path.substring(startPos, pos) to pos
+/**
+ * Scans from [contentStart] for a closing [quote] with no backslash escapes.
+ * Returns the closing quote index (`>= 0`), `-1` if unterminated, or `-(slashPos + 2)` if `\` is encountered.
+ */
+private fun scanSimpleQuotedEnd(path: String, quote: Char, contentStart: Int): Int {
+    val len = path.length
+    var p = contentStart
+    while (p < len) {
+        val c = path[p]
+        if (c == quote) return p
+        if (c == '\\') return -(p + 2)
+        p++
+    }
+    return -1
+}
+
+private fun readEscapedUnquotedKey(path: String, startPos: Int, firstSlashPos: Int): EscapedKeyResult? {
+    val len = path.length
+    var p = firstSlashPos
+    val sb = StringBuilder((p - startPos) + 16)
+    if (p > startPos) sb.append(path, startPos, p)
+    p++ // consume '\'
+    if (p >= len) return null
+    val esc = path[p++]
+    if (esc.code < 0x20) return null
+    sb.append(esc)
+    while (p < len) {
+        val c = path[p]
+        if (c.code < 0x20) return null
+        when (c) {
+            '.', '[' -> return EscapedKeyResult(sb.toString(), p)
             ']', '"', '\'' -> return null
             '\\' -> {
-                val sb = StringBuilder((pos - startPos) + 16)
-                if (pos > startPos) sb.append(path, startPos, pos)
-                pos++
-                if (pos >= len) return null
-                val esc = path[pos++]
-                if (esc.code < 0x20) return null
-                sb.append(esc)
-                while (pos < len) {
-                    val c = path[pos]
-                    if (c.code < 0x20) return null
-                    when (c) {
-                        '.', '[' -> return sb.toString() to pos
-                        ']', '"', '\'' -> return null
-                        '\\' -> {
-                            pos++
-                            if (pos >= len) return null
-                            val nextEsc = path[pos++]
-                            if (nextEsc.code < 0x20) return null
-                            sb.append(nextEsc)
-                        }
-                        else -> {
-                            sb.append(c)
-                            pos++
-                        }
-                    }
-                }
-                return sb.toString() to pos
+                p++
+                if (p >= len) return null
+                val nextEsc = path[p++]
+                if (nextEsc.code < 0x20) return null
+                sb.append(nextEsc)
             }
-            else -> pos++
-        }
-    }
-
-    return path.substring(startPos, pos) to pos
-}
-
-private fun readQuotedKey(path: String, startPos: Int): Pair<String, Int>? {
-    val quote = path[startPos]
-    val contentStart = startPos + 1
-    var pos = contentStart
-    val len = path.length
-
-    // Scan-first fast path: avoids StringBuilder when no escape sequence is present
-    while (pos < len) {
-        val ch = path[pos]
-        if (ch == quote) {
-            val key = if (pos == contentStart) "" else path.substring(contentStart, pos)
-            return key to (pos + 1)
-        }
-        if (ch == '\\') {
-            val sb = StringBuilder((pos - contentStart) + 16)
-            if (pos > contentStart) sb.append(path, contentStart, pos)
-            pos++ // consume '\'
-            while (true) {
-                if (pos >= len) return null
-                val escaped = when (path[pos++]) {
-                    '\\' -> '\\'
-                    '"' -> '"'
-                    '\'' -> '\''
-                    'b' -> '\b'
-                    'f' -> '\u000C'
-                    'n' -> '\n'
-                    'r' -> '\r'
-                    't' -> '\t'
-                    '.' -> '.'
-                    '[' -> '['
-                    ']' -> ']'
-                    'u' -> {
-                        if (pos + 4 > len) return null
-                        val d0 = pathHexVal(path[pos])
-                        val d1 = pathHexVal(path[pos + 1])
-                        val d2 = pathHexVal(path[pos + 2])
-                        val d3 = pathHexVal(path[pos + 3])
-                        if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0) return null
-                        pos += 4
-                        Char((d0 shl 12) or (d1 shl 8) or (d2 shl 4) or d3)
-                    }
-                    else -> return null
-                }
-                sb.append(escaped)
-
-                val runStart = pos
-                while (pos < len) {
-                    val c = path[pos]
-                    if (c == quote || c == '\\') break
-                    pos++
-                }
-                if (pos > runStart) sb.append(path, runStart, pos)
-                if (pos >= len) return null
-                if (path[pos++] == quote) return sb.toString() to pos
+            else -> {
+                sb.append(c)
+                p++
             }
         }
-        pos++
     }
-
-    return null // Unterminated quoted key
+    return EscapedKeyResult(sb.toString(), p)
 }
 
-private fun readBracketStep(path: String, startPos: Int): Pair<ReadStep, Int>? {
-    var pos = startPos + 1
+private fun readEscapedQuotedKey(
+    path: String,
+    quote: Char,
+    contentStart: Int,
+    firstSlashPos: Int
+): EscapedKeyResult? {
     val len = path.length
-    while (pos < len && path[pos] == ' ') pos++
-    if (pos >= len) return null
+    var p = firstSlashPos
+    val sb = StringBuilder((p - contentStart) + 16)
+    if (p > contentStart) sb.append(path, contentStart, p)
+    p++ // consume '\'
+    while (true) {
+        if (p >= len) return null
+        val escaped = when (path[p++]) {
+            '\\' -> '\\'
+            '"' -> '"'
+            '\'' -> '\''
+            'b' -> '\b'
+            'f' -> '\u000C'
+            'n' -> '\n'
+            'r' -> '\r'
+            't' -> '\t'
+            '.' -> '.'
+            '[' -> '['
+            ']' -> ']'
+            'u' -> {
+                if (p + 4 > len) return null
+                val d0 = pathHexVal(path[p])
+                val d1 = pathHexVal(path[p + 1])
+                val d2 = pathHexVal(path[p + 2])
+                val d3 = pathHexVal(path[p + 3])
+                if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0) return null
+                p += 4
+                Char((d0 shl 12) or (d1 shl 8) or (d2 shl 4) or d3)
+            }
+            else -> return null
+        }
+        sb.append(escaped)
 
-    // Bracket-quoted key: a["user.name"] or a['user.name']
-    if (path[pos] == '"' || path[pos] == '\'') {
-        val (key, afterQuote) = readQuotedKey(path, pos) ?: return null
-        pos = afterQuote
-        while (pos < len && path[pos] == ' ') pos++
-        if (pos >= len || path[pos] != ']') return null
-        return ReadStep.Key(key) to (pos + 1)
+        val runStart = p
+        while (p < len) {
+            val c = path[p]
+            if (c == quote || c == '\\') break
+            p++
+        }
+        if (p > runStart) sb.append(path, runStart, p)
+        if (p >= len) return null
+        if (path[p++] == quote) {
+            return EscapedKeyResult(sb.toString(), p)
+        }
     }
-
-    // List index / wildcard / slice / multi-index expression
-    val closeIdx = path.indexOf(']', startIndex = pos)
-    if (closeIdx == -1) return null
-
-    val step = parseListExpr(path, pos, closeIdx) ?: return null
-    return step to (closeIdx + 1)
 }
 
 private fun parseListExpr(path: String, rawStart: Int, rawEnd: Int): ReadStep? {
@@ -578,7 +606,12 @@ private fun parseListExpr(path: String, rawStart: Int, rawEnd: Int): ReadStep? {
     while (end > start && path[end - 1] == ' ') end--
     if (start >= end) return null
 
-    if (end - start == 1 && path[start] == '*') return ReadStep.Wildcard
+    if (end - start == 1) {
+        val c = path[start]
+        if (c == '*') return ReadStep.Wildcard
+        if (c in '0'..'9') return ReadStep.Index(c.code - '0'.code)
+        return null
+    }
 
     var dotDotIdx = -1
     var commaCount = 0
@@ -664,7 +697,7 @@ internal fun parseSimpleIntSlice(s: String, start: Int, end: Int): Int? {
 }
 
 /**
- * ASCII path-delimiter lookup table shared by [isSimpleKey] and [evalPick]:
+ * ASCII path-delimiter lookup table shared by [isSimpleKey], [parseReadPath], and [evalPick]:
  * - `0`: ordinary simple-key character
  * - `1`: nesting delimiter (`.` or `[`)
  * - `2`: special/invalid simple-key character (`]`, `"`, `'`, `\`, or ASCII control `< 0x20`)

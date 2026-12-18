@@ -222,7 +222,107 @@ private fun compileJoinPathExtractor(path: String): JsonScope.(JMap) -> Any? {
     return { evalSteps(it, steps) }
 }
 
-@Suppress("UNCHECKED_CAST")
+/**
+ * Power-of-two linear-probing primitive hash table mapping any `Long` key (including `0L` and
+ * `Long.MIN_VALUE`) to a single [JMap] or [JoinBucket], using `null` in [values] as the empty sentinel.
+ */
+private class LongObjHashMap(expectedSize: Int) {
+    private var keys: LongArray
+    private var values: Array<Any?>
+    private var mask: Int
+    private var size: Int = 0
+    private var threshold: Int
+
+    init {
+        val cap = tableSizeFor(expectedSize)
+        keys = LongArray(cap)
+        values = arrayOfNulls(cap)
+        mask = cap - 1
+        threshold = cap - (cap ushr 2)
+    }
+
+    fun get(key: Long): Any? {
+        val ks = keys
+        val vs = values
+        val m = mask
+        var slot = mixLong(key) and m
+        while (true) {
+            val v = vs[slot] ?: return null
+            if (ks[slot] == key) return v
+            slot = (slot + 1) and m
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun putRow(key: Long, row: JMap) {
+        val ks = keys
+        val vs = values
+        val m = mask
+        var slot = mixLong(key) and m
+        while (true) {
+            val existing = vs[slot]
+            if (existing == null) {
+                ks[slot] = key
+                vs[slot] = row
+                if (++size >= threshold) rehash()
+                return
+            }
+            if (ks[slot] == key) {
+                if (existing is JoinBucket) {
+                    existing.rows.add(row)
+                } else {
+                    val bucket = ArrayList<JMap>(2)
+                    bucket.add(existing as JMap)
+                    bucket.add(row)
+                    vs[slot] = JoinBucket(bucket)
+                }
+                return
+            }
+            slot = (slot + 1) and m
+        }
+    }
+
+    private fun rehash() {
+        val oldKeys = keys
+        val oldValues = values
+        val newCap = oldKeys.size shl 1
+        val newKeys = LongArray(newCap)
+        val newValues = arrayOfNulls<Any>(newCap)
+        val newMask = newCap - 1
+        for (i in oldKeys.indices) {
+            val v = oldValues[i]
+            if (v != null) {
+                val k = oldKeys[i]
+                var slot = mixLong(k) and newMask
+                while (newValues[slot] != null) {
+                    slot = (slot + 1) and newMask
+                }
+                newKeys[slot] = k
+                newValues[slot] = v
+            }
+        }
+        keys = newKeys
+        values = newValues
+        mask = newMask
+        threshold = newCap - (newCap ushr 2)
+    }
+
+    companion object {
+        private fun mixLong(key: Long): Int {
+            val h = (key xor (key ushr 32)).toInt()
+            return (h xor (h ushr 16)) * -1640531527
+        }
+
+        private fun tableSizeFor(expectedSize: Int): Int {
+            if (expectedSize <= 10) return 16
+            val target = if (expectedSize > 536_870_912) 1_073_741_824 else expectedSize + (expectedSize ushr 1) + 1
+            var cap = 16
+            while (cap < target) cap = cap shl 1
+            return cap
+        }
+    }
+}
+
 private fun joinSequence(
     left: Sequence<JMap>,
     right: Sequence<JMap>,
@@ -233,36 +333,178 @@ private fun joinSequence(
     rightSizeHint: Int = -1
 ): Sequence<JMap> {
     require(asKey.isNotEmpty()) { "Join alias key must not be empty" }
+    return Sequence { JoinIterator(left, right, type, onLeft, onRight, asKey, rightSizeHint) }
+}
 
-    return sequence {
-        val leftIter = left.iterator()
-        if (!leftIter.hasNext()) return@sequence
+private class JoinIterator(
+    private val left: Sequence<JMap>,
+    private val right: Sequence<JMap>,
+    private val type: JoinType,
+    private val onLeft: JsonScope.(JMap) -> Any?,
+    private val onRight: JsonScope.(JMap) -> Any?,
+    private val asKey: String,
+    private val rightSizeHint: Int
+) : Iterator<JMap> {
+    private var initialized = false
+    private var done = false
+    private var leftIter: Iterator<JMap>? = null
+    private var longIndex: LongObjHashMap? = null
+    private var objIndex: HashMap<Any, Any>? = null
 
-        // Build O(M) hash index on demand; 1-to-1 keys store JMap directly (zero ArrayList per unique key)
-        val rightIndex = if (rightSizeHint > 0) {
+    private var currentLeft: JMap? = null
+    private var currentBucket: ArrayList<JMap>? = null
+    private var bucketIdx = 0
+    private var nextRow: JMap? = null
+
+    private fun indexLong(key: Long, row: JMap) {
+        val map = longIndex ?: LongObjHashMap(if (rightSizeHint > 0) rightSizeHint else 16).also { longIndex = it }
+        map.putRow(key, row)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun indexObj(key: Any, row: JMap) {
+        val map = objIndex ?: (if (rightSizeHint > 0) {
             HashMap<Any, Any>(mapCapacity(rightSizeHint))
         } else {
             HashMap<Any, Any>()
+        }).also { objIndex = it }
+        val existing = map[key]
+        when (existing) {
+            null -> map[key] = row
+            is JoinBucket -> existing.rows.add(row)
+            else -> {
+                val bucket = ArrayList<JMap>(2)
+                bucket.add(existing as JMap)
+                bucket.add(row)
+                map[key] = JoinBucket(bucket)
+            }
         }
+    }
 
-        for (rRow in right) {
-            val rawKey = JsonScope.Default.onRight(rRow) ?: continue
-            val key = canonicalizeKey(rawKey) ?: continue
-            val existing = rightIndex[key]
-            when (existing) {
-                null -> rightIndex[key] = rRow
-                is JoinBucket -> existing.rows.add(rRow)
-                else -> {
-                    val bucket = ArrayList<JMap>(2)
-                    bucket.add(existing as JMap)
-                    bucket.add(rRow)
-                    rightIndex[key] = JoinBucket(bucket)
+    private fun indexRow(rawKey: Any, row: JMap) {
+        when (rawKey) {
+            is Long -> indexLong(rawKey, row)
+            // Double/Float MUST precede Int/Short/Byte for Kotlin/JS finite/integral checks.
+            is Double -> {
+                if (rawKey.isFinite()) {
+                    if (rawKey == 0.0) {
+                        indexLong(0L, row)
+                    } else if (rawKey >= CANON_LONG_MIN_DBL && rawKey < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                        val l = rawKey.toLong()
+                        if (l.toDouble() == rawKey) indexLong(l, row) else indexObj(rawKey, row)
+                    } else {
+                        indexObj(rawKey, row)
+                    }
+                } else {
+                    indexObj(canonicalizeKey(rawKey)!!, row)
                 }
+            }
+            is Float -> {
+                val d = rawKey.toDouble()
+                if (d.isFinite()) {
+                    if (d == 0.0) {
+                        indexLong(0L, row)
+                    } else if (d >= CANON_LONG_MIN_DBL && d < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                        val l = d.toLong()
+                        if (l.toDouble() == d) indexLong(l, row) else indexObj(d, row)
+                    } else {
+                        indexObj(d, row)
+                    }
+                } else {
+                    indexObj(canonicalizeKey(rawKey)!!, row)
+                }
+            }
+            is Int -> indexLong(rawKey.toLong(), row)
+            is Short -> indexLong(rawKey.toLong(), row)
+            is Byte -> indexLong(rawKey.toLong(), row)
+            is String -> indexObj(rawKey, row)
+            else -> {
+                val canon = canonicalizeKey(rawKey) ?: return
+                if (canon is Long) indexLong(canon, row) else indexObj(canon, row)
+            }
+        }
+    }
+
+    private fun lookup(rawKey: Any): Any? = when (rawKey) {
+        is Long -> longIndex?.get(rawKey)
+        // Double/Float MUST precede Int/Short/Byte for Kotlin/JS finite/integral checks.
+        is Double -> {
+            if (rawKey.isFinite()) {
+                if (rawKey == 0.0) {
+                    longIndex?.get(0L)
+                } else if (rawKey >= CANON_LONG_MIN_DBL && rawKey < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                    val l = rawKey.toLong()
+                    if (l.toDouble() == rawKey) longIndex?.get(l) else objIndex?.get(rawKey)
+                } else {
+                    objIndex?.get(rawKey)
+                }
+            } else {
+                objIndex?.get(canonicalizeKey(rawKey)!!)
+            }
+        }
+        is Float -> {
+            val d = rawKey.toDouble()
+            if (d.isFinite()) {
+                if (d == 0.0) {
+                    longIndex?.get(0L)
+                } else if (d >= CANON_LONG_MIN_DBL && d < CANON_LONG_MAX_PLUS_ONE_DBL) {
+                    val l = d.toLong()
+                    if (l.toDouble() == d) longIndex?.get(l) else objIndex?.get(d)
+                } else {
+                    objIndex?.get(d)
+                }
+            } else {
+                objIndex?.get(canonicalizeKey(rawKey)!!)
+            }
+        }
+        is Int -> longIndex?.get(rawKey.toLong())
+        is Short -> longIndex?.get(rawKey.toLong())
+        is Byte -> longIndex?.get(rawKey.toLong())
+        is String -> objIndex?.get(rawKey)
+        else -> {
+            val canon = canonicalizeKey(rawKey)
+            when {
+                canon == null -> null
+                canon is Long -> longIndex?.get(canon)
+                else -> objIndex?.get(canon)
+            }
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun advance(): Boolean {
+        if (done) return false
+        if (!initialized) {
+            initialized = true
+            val lIter = left.iterator()
+            if (!lIter.hasNext()) {
+                done = true
+                return false
+            }
+            leftIter = lIter
+            for (rRow in right) {
+                val rawKey = JsonScope.Default.onRight(rRow) ?: continue
+                indexRow(rawKey, rRow)
             }
         }
 
-        while (leftIter.hasNext()) {
-            val lRow = leftIter.next()
+        val bucket = currentBucket
+        if (bucket != null) {
+            if (bucketIdx < bucket.size) {
+                nextRow = JoinedRowView(currentLeft!!, asKey, bucket[bucketIdx++])
+                if (bucketIdx >= bucket.size) {
+                    currentBucket = null
+                    currentLeft = null
+                }
+                return true
+            }
+            currentBucket = null
+            currentLeft = null
+        }
+
+        val lIter = leftIter!!
+        while (lIter.hasNext()) {
+            val lRow = lIter.next()
             if (lRow.containsKey(asKey)) {
                 throw IllegalArgumentException(
                     "Join alias '$asKey' collides with an existing field in the left row"
@@ -270,22 +512,40 @@ private fun joinSequence(
             }
 
             val rawKey = JsonScope.Default.onLeft(lRow)
-            val matched = if (rawKey != null) {
-                canonicalizeKey(rawKey)?.let { rightIndex[it] }
-            } else {
-                null
-            }
+            val matched = if (rawKey != null) lookup(rawKey) else null
 
             when (matched) {
-                null -> if (type == JoinType.LEFT) yield(JoinedRowView(lRow, asKey, null))
-                is JoinBucket -> {
-                    for (match in matched.rows) {
-                        yield(JoinedRowView(lRow, asKey, match))
-                    }
+                null -> if (type == JoinType.LEFT) {
+                    nextRow = JoinedRowView(lRow, asKey, null)
+                    return true
                 }
-                else -> yield(JoinedRowView(lRow, asKey, matched as JMap))
+                is JoinBucket -> {
+                    val rows = matched.rows
+                    nextRow = JoinedRowView(lRow, asKey, rows[0])
+                    if (rows.size > 1) {
+                        currentLeft = lRow
+                        currentBucket = rows
+                        bucketIdx = 1
+                    }
+                    return true
+                }
+                else -> {
+                    nextRow = JoinedRowView(lRow, asKey, matched as JMap)
+                    return true
+                }
             }
         }
+
+        done = true
+        return false
+    }
+
+    override fun hasNext(): Boolean = nextRow != null || advance()
+
+    override fun next(): JMap {
+        val row = nextRow ?: if (advance()) nextRow!! else throw NoSuchElementException()
+        nextRow = null
+        return row
     }
 }
 

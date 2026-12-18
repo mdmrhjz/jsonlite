@@ -359,25 +359,14 @@ object Json {
     fun parseLines(
         lines: Sequence<String>,
         options: JsonParseOptions = JsonParseOptions.DEFAULT
-    ): Sequence<Any?> = sequence {
-        var lineNumber = 0
-        for (line in lines) {
-            lineNumber++
-            if (isBlankJsonLine(line, allowLeadingBom = lineNumber == 1)) continue
-            val value = try {
-                parseJsonAnyImpl(line, options)
-            } catch (e: JsonParseException) {
-                throw JsonParseException("Line $lineNumber: ${e.rawMessage}", e.position)
-            }
-            yield(value)
-        }
-    }
+    ): Sequence<Any?> = Sequence { LineSeqNdjsonIterator(lines.iterator(), options, objectsOnly = false) }
 
     /** Lazily parses newline-delimited JSON (NDJSON / JSON Lines) text, skipping blank lines. */
     fun parseLines(
         ndjson: String,
         options: JsonParseOptions = JsonParseOptions.DEFAULT
-    ): Sequence<Any?> = parseLines(ndjson.lineSequence(), options)
+    ): Sequence<Any?> =
+        if (ndjson.isEmpty()) emptySequence() else Sequence { StringNdjsonIterator(ndjson, options, objectsOnly = false) }
 
     /**
      * Lazily parses UTF-8 NDJSON / JSON Lines bytes directly without decoding the entire payload
@@ -410,35 +399,9 @@ object Json {
         options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): Sequence<Any?> {
         checkByteSliceBounds(bytes, offset, length)
+        if (length == 0) return emptySequence()
         val end = offset + length
-        return sequence {
-            var lineNumber = 0
-            var pos = offset
-            while (pos < end) {
-                val lineStart = pos
-                while (pos < end) {
-                    val b = bytes[pos].toInt()
-                    if (b == 0x0A || b == 0x0D) break
-                    pos++
-                }
-                val lineEnd = pos
-                if (pos < end) {
-                    val delim = bytes[pos].toInt()
-                    pos++
-                    if (delim == 0x0D && pos < end && bytes[pos].toInt() == 0x0A) {
-                        pos++
-                    }
-                }
-                lineNumber++
-                if (isBlankUtf8Line(bytes, lineStart, lineEnd, allowLeadingBom = lineNumber == 1)) continue
-                val value = try {
-                    parseJsonAnyUtf8Impl(bytes, lineStart, lineEnd - lineStart, options)
-                } catch (e: JsonParseException) {
-                    throw JsonParseException("Line $lineNumber: ${e.rawMessage}", e.position)
-                }
-                yield(value)
-            }
-        }
+        return Sequence { Utf8NdjsonIterator(bytes, offset, end, options, objectsOnly = false) }
     }
 
     /**
@@ -454,19 +417,7 @@ object Json {
     fun parseObjectLines(
         lines: Sequence<String>,
         options: JsonParseOptions = JsonParseOptions.DEFAULT
-    ): Sequence<JMMap> = sequence {
-        var lineNumber = 0
-        for (line in lines) {
-            lineNumber++
-            if (isBlankJsonLine(line, allowLeadingBom = lineNumber == 1)) continue
-            val obj = try {
-                parseJsonObjectImpl(line, options)
-            } catch (e: JsonParseException) {
-                throw JsonParseException("Line $lineNumber: ${e.rawMessage}", e.position)
-            }
-            yield(obj)
-        }
-    }
+    ): Sequence<JMMap> = Sequence { LineSeqNdjsonIterator(lines.iterator(), options, objectsOnly = true) }
 
     /**
      * Lazily parses newline-delimited JSON object (NDJSON / JSON Lines) text, skipping blank lines.
@@ -474,7 +425,8 @@ object Json {
     fun parseObjectLines(
         ndjson: String,
         options: JsonParseOptions = JsonParseOptions.DEFAULT
-    ): Sequence<JMMap> = parseObjectLines(ndjson.lineSequence(), options)
+    ): Sequence<JMMap> =
+        if (ndjson.isEmpty()) emptySequence() else Sequence { StringNdjsonIterator(ndjson, options, objectsOnly = true) }
 
     /**
      * Lazily parses UTF-8 NDJSON / JSON Lines bytes where every non-blank line must be a JSON
@@ -503,35 +455,9 @@ object Json {
         options: JsonParseOptions = JsonParseOptions.DEFAULT
     ): Sequence<JMMap> {
         checkByteSliceBounds(bytes, offset, length)
+        if (length == 0) return emptySequence()
         val end = offset + length
-        return sequence {
-            var lineNumber = 0
-            var pos = offset
-            while (pos < end) {
-                val lineStart = pos
-                while (pos < end) {
-                    val b = bytes[pos].toInt()
-                    if (b == 0x0A || b == 0x0D) break
-                    pos++
-                }
-                val lineEnd = pos
-                if (pos < end) {
-                    val delim = bytes[pos].toInt()
-                    pos++
-                    if (delim == 0x0D && pos < end && bytes[pos].toInt() == 0x0A) {
-                        pos++
-                    }
-                }
-                lineNumber++
-                if (isBlankUtf8Line(bytes, lineStart, lineEnd, allowLeadingBom = lineNumber == 1)) continue
-                val obj = try {
-                    parseJsonObjectUtf8Impl(bytes, lineStart, lineEnd - lineStart, options)
-                } catch (e: JsonParseException) {
-                    throw JsonParseException("Line $lineNumber: ${e.rawMessage}", e.position)
-                }
-                yield(obj)
-            }
-        }
+        return Sequence { Utf8NdjsonIterator(bytes, offset, end, options, objectsOnly = true) }
     }
 
     /**
@@ -572,6 +498,8 @@ object Json {
      *
      * **Buffer ownership:** The [ByteArray] passed to [out] is reused across flushes; consume or copy
      * `bytes[offset until offset + length]` synchronously and do not retain a reference to `bytes`.
+     * Chunks are emitted incrementally; a mid-stream [JsonSerializeException] may leave partial output
+     * emitted (use [stringifyToBytes] for atomic output).
      *
      * @param options Formatting, key-ordering, and type-strictness options.
      * @param out Sink callback receiving `(bytes, offset, length)` UTF-8 chunks.
@@ -590,7 +518,8 @@ object Json {
      * Streams any JSON-compatible value directly into [out] without buffering a full JSON [String].
      *
      * When targeting a [StringBuilder] for large payloads, pass an initial capacity when
-     * constructing the builder to avoid buffer reallocations.
+     * constructing the builder to avoid buffer reallocations. Output is flushed incrementally; a
+     * mid-stream [JsonSerializeException] may leave partial output written (use [stringify] for atomic output).
      *
      * @param options Formatting, key-ordering, and type-strictness options.
      * @throws JsonSerializeException if a non-finite [Double]/[Float], circular reference,
@@ -842,10 +771,168 @@ private fun checkByteSliceBounds(bytes: ByteArray, offset: Int, length: Int) {
     }
 }
 
-private fun isBlankJsonLine(line: String, allowLeadingBom: Boolean): Boolean {
-    var i = if (allowLeadingBom && line.isNotEmpty() && line[0] == '\uFEFF') 1 else 0
-    val len = line.length
-    while (i < len) {
+private class LineSeqNdjsonIterator<T>(
+    private val lineIter: Iterator<String>,
+    private val options: JsonParseOptions,
+    private val objectsOnly: Boolean
+) : Iterator<T> {
+    private var lineNumber = 0
+    private var hasBuffered = false
+    private var bufferedValue: Any? = null
+    private var done = false
+
+    private fun advance(): Boolean {
+        if (done) return false
+        while (lineIter.hasNext()) {
+            val line = lineIter.next()
+            lineNumber++
+            if (isBlankJsonLine(line, 0, line.length, allowLeadingBom = lineNumber == 1)) continue
+            bufferedValue = try {
+                if (objectsOnly) parseJsonObjectImpl(line, options) else parseJsonAnyImpl(line, options)
+            } catch (e: JsonParseException) {
+                throw JsonParseException("Line $lineNumber: ${e.rawMessage}", e.position)
+            }
+            hasBuffered = true
+            return true
+        }
+        done = true
+        return false
+    }
+
+    override fun hasNext(): Boolean = hasBuffered || advance()
+
+    @Suppress("UNCHECKED_CAST")
+    override fun next(): T {
+        if (!hasBuffered && !advance()) throw NoSuchElementException()
+        hasBuffered = false
+        val value = bufferedValue
+        bufferedValue = null
+        return value as T
+    }
+}
+
+private class StringNdjsonIterator<T>(
+    private val ndjson: String,
+    private val options: JsonParseOptions,
+    private val objectsOnly: Boolean
+) : Iterator<T> {
+    private val len = ndjson.length
+    private var pos = 0
+    private var lineNumber = 0
+    private var hasBuffered = false
+    private var bufferedValue: Any? = null
+    private var done = false
+
+    private fun advance(): Boolean {
+        if (done) return false
+        while (pos < len) {
+            val lineStart = pos
+            while (pos < len) {
+                val ch = ndjson[pos]
+                if (ch == '\n' || ch == '\r') break
+                pos++
+            }
+            val lineEnd = pos
+            if (pos < len) {
+                val delim = ndjson[pos++]
+                if (delim == '\r' && pos < len && ndjson[pos] == '\n') {
+                    pos++
+                }
+            }
+            lineNumber++
+            if (isBlankJsonLine(ndjson, lineStart, lineEnd, allowLeadingBom = lineNumber == 1)) continue
+            val line = if (lineStart == 0 && lineEnd == len) ndjson else ndjson.substring(lineStart, lineEnd)
+            bufferedValue = try {
+                if (objectsOnly) parseJsonObjectImpl(line, options) else parseJsonAnyImpl(line, options)
+            } catch (e: JsonParseException) {
+                throw JsonParseException("Line $lineNumber: ${e.rawMessage}", e.position)
+            }
+            hasBuffered = true
+            return true
+        }
+        done = true
+        return false
+    }
+
+    override fun hasNext(): Boolean = hasBuffered || advance()
+
+    @Suppress("UNCHECKED_CAST")
+    override fun next(): T {
+        if (!hasBuffered && !advance()) throw NoSuchElementException()
+        hasBuffered = false
+        val value = bufferedValue
+        bufferedValue = null
+        return value as T
+    }
+}
+
+private class Utf8NdjsonIterator<T>(
+    private val bytes: ByteArray,
+    offset: Int,
+    private val end: Int,
+    private val options: JsonParseOptions,
+    private val objectsOnly: Boolean
+) : Iterator<T> {
+    private var pos = offset
+    private var lineNumber = 0
+    private var hasBuffered = false
+    private var bufferedValue: Any? = null
+    private var done = false
+
+    private fun advance(): Boolean {
+        if (done) return false
+        while (pos < end) {
+            val lineStart = pos
+            while (pos < end) {
+                val b = bytes[pos].toInt()
+                if (b == 0x0A || b == 0x0D) break
+                pos++
+            }
+            val lineEnd = pos
+            if (pos < end) {
+                val delim = bytes[pos++].toInt()
+                if (delim == 0x0D && pos < end && bytes[pos].toInt() == 0x0A) {
+                    pos++
+                }
+            }
+            lineNumber++
+            if (isBlankUtf8Line(bytes, lineStart, lineEnd, allowLeadingBom = lineNumber == 1)) continue
+            bufferedValue = try {
+                if (objectsOnly) {
+                    parseJsonObjectUtf8Impl(bytes, lineStart, lineEnd - lineStart, options)
+                } else {
+                    parseJsonAnyUtf8Impl(bytes, lineStart, lineEnd - lineStart, options)
+                }
+            } catch (e: JsonParseException) {
+                throw JsonParseException("Line $lineNumber: ${e.rawMessage}", e.position)
+            }
+            hasBuffered = true
+            return true
+        }
+        done = true
+        return false
+    }
+
+    override fun hasNext(): Boolean = hasBuffered || advance()
+
+    @Suppress("UNCHECKED_CAST")
+    override fun next(): T {
+        if (!hasBuffered && !advance()) throw NoSuchElementException()
+        hasBuffered = false
+        val value = bufferedValue
+        bufferedValue = null
+        return value as T
+    }
+}
+
+private fun isBlankJsonLine(
+    line: String,
+    start: Int,
+    end: Int,
+    allowLeadingBom: Boolean
+): Boolean {
+    var i = if (allowLeadingBom && start < end && line[start] == '\uFEFF') start + 1 else start
+    while (i < end) {
         val ch = line[i]
         if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') return false
         i++

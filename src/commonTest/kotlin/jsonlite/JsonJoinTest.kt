@@ -101,6 +101,9 @@ class JsonJoinTest {
         expectException("collision on one of two rows") {
             users.leftJoin(rights, "id", "id", "r")
         }
+        assertFailsWith<IllegalArgumentException> {
+            listOf<JMap>(mapOf("id" to 1, "r" to "existing")).innerJoin(rights, "id", "id", "r")
+        }
 
         val ok = listOf<JMap>(mapOf("id" to 1)).innerJoin(rights, "id", "id", "r")
         assertEquals(1, ok.size)
@@ -124,7 +127,12 @@ class JsonJoinTest {
 
         (rows[0]["order"] as MutableMap<String, Any?>)["amount"] = "tampered"
         assertEquals(before, doc.toJsonString(), "joined row aliased the source")
-        assertEquals(JsonNumber("20.20"), rows[1].num("order.amount"), "rows sharing a right row must not share state")
+
+        // Many-to-1 join: orders 100 and 101 share the same right-side user (Ada) and must get independent copies
+        val orderRows = doc.objList("orders").innerJoin(doc.objList("users"), "userId", "id", "user")
+        (orderRows[0]["user"] as MutableMap<String, Any?>)["name"] = "tampered"
+        assertEquals("Ada", orderRows[1].str("user.name"), "rows sharing a right row must not share state")
+        assertEquals(before, doc.toJsonString(), "many-to-1 joined row aliased the source")
     }
 
     @Test
@@ -214,21 +222,6 @@ class JsonJoinTest {
             .sumExactOf { it.num("amount") }
         assertTrue(exactTotal.numericallyEquals(JsonNumber("77")))
         assertTrue(listOf(JsonNumber("0.1"), JsonNumber("0.2")).sum().numericallyEquals(JsonNumber("0.3")))
-
-        // 4. Isolation & collision checks on eager joins
-        val before = db.toJsonString()
-        val joined = db.objList("orders").innerJoin(db.objList("customers"), "cid", "id", "cust")
-        (joined[0]["cust"] as MutableMap<String, Any?>)["name"] = "Tampered"
-        assertEquals(before, db.toJsonString())
-        assertEquals("Ada", joined[1].str("cust.name"))
-
-        assertFailsWith<IllegalArgumentException> {
-            db.objList("orders").innerJoin(db.objList("customers"), "cid", "id", "")
-        }
-        assertFailsWith<IllegalArgumentException> {
-            db.objList("orders").innerJoin(db.objList("customers"), "cid", "id", "status")
-        }
-        assertNull(db.objList("missing").asSequence().firstOrNull())
     }
 
     @Test
@@ -256,5 +249,77 @@ class JsonJoinTest {
             .innerJoin(db.objList("users").asSequence(), "uid", "id", "user")
             .writeJsonTo(out)
         assertEquals("""[{"id":10,"uid":1,"amount":19.95,"user":{"id":1,"name":"Ada"}}]""", out.toString())
+    }
+
+    @Test
+    fun joinLongObjHashMapEdgeKeysRehashAndIteratorContracts() {
+        // 1. Edge Long keys (0L, -0.0, Long.MIN_VALUE, Long.MAX_VALUE), mixed Int/Long/Double/JsonNumber/String/NaN,
+        //    1-to-many fan-out, and rehashing across >100 unique numeric keys
+        val rightRows = ArrayList<JMap>()
+        rightRows += mapOf("k" to 0L, "tag" to "zero-a")
+        rightRows += mapOf("k" to JsonNumber("-0"), "tag" to "zero-b")
+        rightRows += mapOf("k" to Long.MIN_VALUE, "tag" to "min")
+        rightRows += mapOf("k" to Long.MAX_VALUE, "tag" to "max")
+        rightRows += mapOf("k" to "1", "tag" to "str-one")
+        rightRows += mapOf("k" to 19.95, "tag" to "dec")
+        rightRows += mapOf("k" to Double.NaN, "tag" to "nan")
+        for (i in 1..150) {
+            rightRows += mapOf("k" to i, "tag" to "num-$i")
+        }
+
+        val leftRows: List<JMap> = listOf(
+            mapOf("k" to -0.0, "l" to 1),
+            mapOf("k" to JsonNumber("-9223372036854775808"), "l" to 2),
+            mapOf("k" to Long.MAX_VALUE, "l" to 3),
+            mapOf("k" to "1", "l" to 4),
+            mapOf("k" to JsonNumber("19.950"), "l" to 5),
+            mapOf("k" to Float.NaN, "l" to 6),
+            mapOf("k" to 150L, "l" to 7),
+            mapOf("k" to 1.0, "l" to 8),
+            mapOf("k" to 9999, "l" to 9)
+        )
+
+        val seq = leftRows.asSequence().innerJoin(rightRows.asSequence(), "k", "k", "r")
+
+        // Direct Iterator contract: next() without hasNext(), repeated hasNext(), NoSuchElementException, re-iterability
+        val it1 = seq.iterator()
+        val first = it1.next()
+        assertEquals(1, first.int("l"))
+        assertEquals("zero-a", first.str("r.tag"))
+        val collected = ArrayList<Pair<Int?, String?>>()
+        collected += first.int("l") to first.str("r.tag")
+        while (it1.hasNext()) {
+            assertTrue(it1.hasNext())
+            val row = it1.next()
+            collected += row.int("l") to row.str("r.tag")
+        }
+        assertFalse(it1.hasNext())
+        assertFailsWith<NoSuchElementException> { it1.next() }
+
+        assertEquals(
+            listOf<Pair<Int?, String?>>(
+                1 to "zero-a",
+                1 to "zero-b",
+                2 to "min",
+                3 to "max",
+                4 to "str-one",
+                5 to "dec",
+                6 to "nan",
+                7 to "num-150",
+                8 to "num-1"
+            ),
+            collected
+        )
+        // Re-iterating the same Sequence produces identical output
+        assertEquals(collected, seq.map { it.int("l") to it.str("r.tag") }.toList())
+
+        // Empty left short-circuits without ever iterating right
+        var rightTouched = false
+        val guardedRight = sequence<JMap> {
+            rightTouched = true
+            yield(mapOf("k" to 1))
+        }
+        assertEquals(emptyList(), emptySequence<JMap>().innerJoin(guardedRight, "k", "k", "r").toList())
+        assertFalse(rightTouched, "Right sequence must not be consumed when left is empty")
     }
 }

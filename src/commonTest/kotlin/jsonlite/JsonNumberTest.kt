@@ -99,7 +99,17 @@ class JsonNumberTest {
             Triple("0.30000000000000004", "0.3", 1), Triple("-0.5", "-0.05", -1), Triple("0.5", "-0.05", 1),
             Triple("9.99", "10", -1), Triple("10", "9.99", 1),
             Triple("1e999999999999999999999", "1e999999999999999999998", 1),
-            Triple("-1e999999999999999999999", "0", -1)
+            Triple("-1e999999999999999999999", "0", -1),
+            Triple("0", "-0.0e999999999999999999999", 0),
+            Triple("1", "1.000", 0),
+            Triple("1", "1.05", -1),
+            Triple("1.05", "1", 1),
+            Triple("-1", "-1.05", 1),
+            Triple("1e000000000000000000000005", "100000", 0),
+            Triple("10e999999999999999999998", "1e999999999999999999999", 0),
+            Triple("1e-999999999999999999999", "1e-999999999999999999998", -1),
+            Triple("0.001e3", "1.0", 0),
+            Triple("0.000000000000000000000000000001", "1e-30", 0)
         )
         for ((a, b, e) in table) {
             val x = JsonNumber(a)
@@ -196,41 +206,30 @@ class JsonNumberTest {
     }
 
     @Test
-    fun zeroAllocJsonNumberCompareHandlesPrefixTailsAndHugeExponents() {
-        val pairs = listOf(
-            Triple("0", "-0.0e999999999999999999999", 0),
-            Triple("1", "1.000", 0),
-            Triple("1", "1.05", -1),
-            Triple("1.05", "1", 1),
-            Triple("-1", "-1.05", 1),
-            Triple("1e000000000000000000000005", "100000", 0),
-            Triple("10e999999999999999999998", "1e999999999999999999999", 0),
-            Triple("1e-999999999999999999999", "1e-999999999999999999998", -1),
-            Triple("0.001e3", "1.0", 0),
-            Triple("0.000000000000000000000000000001", "1e-30", 0)
-        )
-        for ((a, b, exp) in pairs) {
-            assertEquals(exp, sgn(JsonNumber(a).compareTo(JsonNumber(b))), "$a <=> $b")
-            assertEquals(-exp, sgn(JsonNumber(b).compareTo(JsonNumber(a))), "$b <=> $a")
-        }
-    }
-
-    @Test
-    fun jsonNumberPublicConversionsMatchMapAccessors() {
+    fun exactIntegralAndDoubleConversionsForJsonNumberAndDouble() {
         val cases = listOf(
             "5.00" to 5L,
             "1e2" to 100L,
             "100e-2" to 1L,
             "0.00" to 0L,
             "-0" to 0L,
+            "7.0e0" to 7L,
+            "7.5" to null,
             "1.5" to null,
             "12e-1" to null,
+            "1e-1" to null,
+            "2147483647" to Int.MAX_VALUE.toLong(),
+            "2147483648" to 2147483648L,
+            "-2147483648" to Int.MIN_VALUE.toLong(),
+            "-2147483649" to -2147483649L,
+            "9007199254740993" to 9007199254740993L,
             "9223372036854775807" to Long.MAX_VALUE,
             "9.223372036854775807e18" to Long.MAX_VALUE,
             "9223372036854775808" to null,
             "-9223372036854775808" to Long.MIN_VALUE,
             "-9223372036854775809" to null,
             "1e19" to null,
+            "-1e19" to null,
             "1e999999999999" to null,
             "100000000000000000000e-20" to 1L,
             "1e-999999999999999999999" to null
@@ -245,43 +244,18 @@ class JsonNumberTest {
             assertEquals(doc.int("v"), n.toIntOrNull(), "int parity for '$raw'")
         }
 
-        // JsonNumber.toDoubleOrNull() returns finite Doubles and null on overflow
+        // JsonNumber.toDoubleOrNull() returns finite Doubles, underflows to ±0.0, and returns null on overflow
         assertEquals(19.95, JsonNumber("19.95").toDoubleOrNull())
         assertEquals(0.0, JsonNumber("0").toDoubleOrNull())
+        assertEquals(0.0, JsonNumber("1e-999").toDoubleOrNull())
+        val negUnderflow = JsonNumber("-1e-999").toDoubleOrNull()!!
+        assertTrue(negUnderflow == 0.0 && 1.0 / negUnderflow < 0.0, "-1e-999 should underflow to -0.0")
         assertNull(JsonNumber("1e999").toDoubleOrNull())
         assertNull(JsonNumber("-1e999").toDoubleOrNull())
-    }
 
-    @Test
-    fun exactIntegralConversionsFromJsonNumberAndDouble() {
-        fun asLong(raw: String) = linkedMapOf<String, Any?>("v" to JsonNumber(raw)).long("v")
-        fun asInt(raw: String) = linkedMapOf<String, Any?>("v" to JsonNumber(raw)).int("v")
+        // Exact integral conversions from Double
         fun dblToLong(d: Double) = linkedMapOf<String, Any?>("v" to d).long("v")
         fun dblToInt(d: Double) = linkedMapOf<String, Any?>("v" to d).int("v")
-
-        assertEquals(5L, asLong("5.00"))
-        assertEquals(100L, asLong("1e2"))
-        assertEquals(1L, asLong("100e-2"))
-        assertEquals(0L, asLong("0.00"))
-        assertEquals(0L, asLong("-0"))
-        assertNull(asLong("1.5"))
-        assertNull(asLong("12e-1"))
-        assertNull(asLong("1e-1"))
-        assertEquals(Long.MAX_VALUE, asLong("9223372036854775807"))
-        assertEquals(Long.MAX_VALUE, asLong("9.223372036854775807e18"))
-        assertNull(asLong("9223372036854775808"))
-        assertEquals(Long.MIN_VALUE, asLong("-9223372036854775808"))
-        assertNull(asLong("-9223372036854775809"))
-        assertNull(asLong("1e19"))
-        assertNull(asLong("-1e19"))
-        assertNull(asLong("1e999999999999"))
-
-        assertEquals(Int.MAX_VALUE, asInt("2147483647"))
-        assertNull(asInt("2147483648"))
-        assertEquals(Int.MIN_VALUE, asInt("-2147483648"))
-        assertNull(asInt("-2147483649"))
-        assertEquals(7, asInt("7.0e0"))
-        assertNull(asInt("7.5"))
 
         assertEquals(9007199254740992L, dblToLong(9007199254740992.0))
         assertNull(dblToLong(9223372036854775807.0), "that literal rounds up to 2^63, which is out of range")
@@ -294,44 +268,6 @@ class JsonNumberTest {
         assertNull(dblToInt(2147483648.0))
         assertEquals(0, dblToInt(-0.0))
         assertNull(dblToInt(2.5))
-    }
-
-    @Test
-    fun serializedFloatingPointNumbersAreValidJsonOnEveryPlatform() {
-        val doubles = listOf(
-            0.1, 1.0, -1.5, 100.0, 4.35, 1e15, 1e16, 1e21, 1e-7, 1e300, 123456789.125,
-            Double.MAX_VALUE, -Double.MAX_VALUE, Double.MIN_VALUE
-        )
-        for (d in doubles) {
-            val s = Json.stringify(d)
-            JsonNumber(s) // throws if the text is not RFC 8259 number grammar on this platform
-            val back = (Json.parseAny(s) as Number).toDouble()
-            assertEquals(d, back, "Double $d serialized as $s")
-        }
-        for (f in listOf(0.1f, 1.5f, -16777216f, 3.4028235E38f, 1.17549435E-38f)) {
-            val s = Json.stringify(f)
-            JsonNumber(s)
-            assertEquals(f, (Json.parseAny(s) as Number).toFloat(), "Float $f serialized as $s")
-        }
-        for (z in listOf<Number>(-0.0, -0.0f)) {
-            val s = Json.stringify(z)
-            JsonNumber(s)
-            val x = (Json.parseAny(s) as Number).toDouble()
-            assertTrue(x == 0.0 && 1.0 / x < 0.0, "negative zero lost: $s")
-        }
-    }
-
-    @Test
-    fun longsBeyondDoublePrecisionSurviveRoundTrips() {
-        for (v in listOf(9007199254740993L, -9007199254740993L, Long.MAX_VALUE, Long.MIN_VALUE, 4611686018427387905L)) {
-            val text = v.toString()
-            assertEquals(v, Json.parseAny(text), "parse $text")
-            assertEquals(text, Json.stringify(v))
-            assertEquals(v, linkedMapOf<String, Any?>("v" to v).long("v"))
-        }
-        assertEquals("9007199254740993", Json.stringify(Json.parseAny("9007199254740993")))
-        val big = JsonNumber("9007199254740993")
-        assertEquals(9007199254740993L, linkedMapOf<String, Any?>("v" to big).long("v"))
     }
 
     @Test
@@ -541,6 +477,14 @@ class JsonNumberTest {
         assertEquals(Json.key(seqA).hashCode(), Json.key(seqB).hashCode())
         assertFalse(Json.equals(seqA, seqShort))
         assertFalse(Json.equals(seqA, seqDiff))
+
+        // Hybrid shallow/iterative Json.equals across depth 63/64/65/100 boundaries
+        for (d in listOf(1, 2, 3, 63, 64, 65, 100)) {
+            assertTrue(Json.equals(deepMap(d, 1), deepMap(d, JsonNumber("1.00"))), "equal map at depth $d")
+            assertFalse(Json.equals(deepMap(d, 1), deepMap(d, 2)), "not equal map at depth $d")
+            assertTrue(Json.equals(deepList(d, 1), deepList(d, 1L)), "equal list at depth $d")
+            assertFalse(Json.equals(deepList(d, 1), deepList(d, "1")), "not equal list at depth $d")
+        }
     }
 
     @Test
@@ -783,6 +727,18 @@ class JsonNumberTest {
                 assertEquals(Json.key(f), Json.key(f.toDouble()), "Float/Double key parity failed for $literal")
             }
         }
+
+        // Additional non-power-of-10 representative Double/Float literals
+        for (d in listOf(0.1, 4.35, 123456789.125)) {
+            val s = Json.stringify(d)
+            JsonNumber(s)
+            assertEquals(d, Json.dbl(Json.parseAny(s)), "Double $d serialized as $s")
+        }
+        for (f in listOf(0.1f, -16777216f, 3.4028235E38f, 1.17549435E-38f)) {
+            val s = Json.stringify(f)
+            JsonNumber(s)
+            assertEquals(f, Json.dbl(Json.parseAny(s))?.toFloat(), "Float $f serialized as $s")
+        }
     }
 
     @Test
@@ -814,7 +770,9 @@ class JsonNumberTest {
             }
         }
 
-        // Negative zeros must preserve their sign on serialization and String/ByteArray round-trips
+        // Negative zeros must preserve their sign (and integer "-0" stays JsonNumber("-0"))
+        assertEquals(JsonNumber("-0"), Json.parseAny("-0"))
+        assertEquals(JsonNumber("-0"), Json.parseAny("-0".encodeToByteArray()))
         for (negZeroToken in listOf("-0", "-0.0", "-0e0", "-0.00e5")) {
             val fromStr = Json.parseAny(negZeroToken)
             val fromBytes = Json.parseAny(negZeroToken.encodeToByteArray())
@@ -851,6 +809,7 @@ class JsonNumberTest {
             "9007199254740991" to 9007199254740991L,
             "9007199254740992" to 9007199254740992L,
             "9007199254740993" to 9007199254740993L,
+            "4611686018427387905" to 4611686018427387905L,
             "9223372036854775807" to Long.MAX_VALUE
         )
         for ((lit, expVal) in exactLongStrings) {
@@ -904,8 +863,8 @@ class JsonNumberTest {
         }
 
         val overflowOrUnderflow = listOf(
-            "1e309", "-1e309", "1.7976931348623159e308",
-            "1e-325", "-1e-325", "1e-999", "-1e-999", "0.000001e-400"
+            "1e309", "-1e309", "1e999", "-1e999", "1.5e999999999999", "1.7976931348623159e308",
+            "1e-325", "-1e-325", "1e-999", "-1e-999", "123e-999", "0.000001e-400"
         )
         for (tok in overflowOrUnderflow) {
             val expected = JsonNumber(tok)
@@ -926,7 +885,11 @@ class JsonNumberTest {
             "9999999999999999e-22",
             "-999999999999999e-22",
             "-999999999999999e22",
-            // Exact net exponent boundaries (-23, -22, -1, 0, 1, 22, 23)
+            // Representative decimals, negative zero forms, and POW10_DOUBLE boundaries (-23..23)
+            "0.0", "-0.0", "-0.00e5", "0.1", "19.95", "-19.95", "0.000123", "123456.789",
+            "1e2", "5E-1", "-1.5", "1e-15", "999999999999999e-15", "1.5e15", "1e16", "1e21",
+            "1.5e22", "123456789012345e-22", "9e-22", "-4.25e20",
+            "1.0000000000000000", "0.00000000000000000001e20", "3.14159265358979323846",
             "1e-23", "1e-22", "1e-7", "-1e-7", "0.0000001", "-0.0000001",
             "1e-1", "1.0", "1e0", "1e1", "1e22", "1e23",
             "-1e-23", "-1e-22", "-1e22", "-1e23",
@@ -956,10 +919,17 @@ class JsonNumberTest {
             assertEquals(stdStr, stdBytes, "STANDARD String vs ByteArray mismatch for '$tok'")
             assertEquals(stdStr, stdSlice, "STANDARD String vs slice mismatch for '$tok'")
 
-            // Check against platform Double.toDouble() when not underflowing/overflowing
+            // Check runtime Double type + value when finite & non-underflowing, or lossless JsonNumber on underflow
             val ref = tok.toDouble()
-            if (ref.isFinite() && (ref != 0.0 || tok.startsWith("0.0e") || tok.startsWith("-0.0e"))) {
-                assertEquals(ref, Json.dbl(stdStr), "Double value mismatch for '$tok'")
+            val isZeroLiteral = tok == "0.0" || tok == "-0.0" || tok.startsWith("0.0e") || tok.startsWith("-0.0e") || tok.startsWith("-0.00e")
+            if (ref.isFinite() && (ref != 0.0 || isZeroLiteral)) {
+                assertEquals(ref, stdStr, "STANDARD Double type/value mismatch for '$tok'")
+                if (ref == 0.0 && tok.startsWith("-")) {
+                    val d = stdStr as Double
+                    assertTrue(d == 0.0 && 1.0 / d < 0.0, "Negative zero sign lost for '$tok'")
+                }
+            } else {
+                assertEquals(JsonNumber(tok), stdStr, "STANDARD underflow/overflow must stay JsonNumber for '$tok'")
             }
 
             // EXACT mode preserves every token losslessly across String, ByteArray, and slice

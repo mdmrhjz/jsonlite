@@ -906,7 +906,8 @@ private fun removeAtSteps(root: Any, steps: List<WriteStep>) {
             }
             is WriteStep.Index -> {
                 val list = current as? List<*> ?: return
-                val resolved = resolveExistingIndex(list.size, step.index) ?: return
+                val resolved = resolveExistingIndex(list.size, step.index)
+                if (resolved < 0) return
                 resolvedKeys[i] = resolved
                 list[resolved] ?: return
             }
@@ -992,7 +993,8 @@ private fun removeAtSteps(root: Any, steps: List<WriteStep>) {
         }
         is WriteStep.Index -> {
             val list = current as? List<*> ?: return
-            val resolved = resolveExistingIndex(list.size, last.index) ?: return
+            val resolved = resolveExistingIndex(list.size, last.index)
+            if (resolved < 0) return
             if (list is ArrayList<*>) {
                 (list as MutableList<Any?>).removeAt(resolved)
                 return
@@ -1271,7 +1273,8 @@ internal fun resolveRemovalTargetWithKey(root: Any, steps: List<WriteStep>): Rem
             }
             is WriteStep.Index -> {
                 val list = current as? List<*> ?: return null
-                val resolved = resolveExistingIndex(list.size, step.index) ?: return null
+                val resolved = resolveExistingIndex(list.size, step.index)
+                if (resolved < 0) return null
                 if (keyParts != null) keyParts.add(resolved) else singleParentKey = resolved
                 list[resolved] ?: return null
             }
@@ -1285,7 +1288,8 @@ internal fun resolveRemovalTargetWithKey(root: Any, steps: List<WriteStep>): Rem
         }
         is WriteStep.Index -> {
             val list = current as? MutableList<Any?> ?: return null
-            val resolved = resolveExistingIndex(list.size, last.index) ?: return null
+            val resolved = resolveExistingIndex(list.size, last.index)
+            if (resolved < 0) return null
             RemovalTarget.ListItem(keyParts ?: singleParentKey, list, resolved)
         }
     }
@@ -1331,9 +1335,11 @@ internal fun resolveListParentOrThrowWithKey(
                         "Cannot apply INSERTED diff at '$originalPath': expected JSON array before '[${step.index}]'"
                     )
                 val resolved = resolveExistingIndex(list.size, step.index)
-                    ?: throw IndexOutOfBoundsException(
+                if (resolved < 0) {
+                    throw IndexOutOfBoundsException(
                         "Parent index ${step.index} out of bounds for list of size ${list.size} in '$originalPath'"
                     )
+                }
                 if (keyParts != null) keyParts.add(resolved) else singleParentKey = resolved
                 list[resolved]
                     ?: throw IllegalStateException(

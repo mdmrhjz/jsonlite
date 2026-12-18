@@ -37,7 +37,7 @@ fun JMap.findAllSeq(key: String): Sequence<Any?> = evalFindAllSequence(this, key
  * @return All matched values (including explicit `null` values), or an empty list if none are found.
  * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
  */
-fun JMap.findAll(key: String): List<Any?> = evalFindAllSequence(this, key).toList()
+fun JMap.findAll(key: String): List<Any?> = evalFindAllList(this, key)
 
 // -----------------------------------------------------------------------------
 // Lightweight Node & Immutable Path Chain
@@ -46,7 +46,7 @@ fun JMap.findAll(key: String): List<Any?> = evalFindAllSequence(this, key).toLis
 internal class PathLink(
     val parent: PathLink?,
     val key: String?,
-    val index: Int?
+    val index: Int = -1
 ) {
     fun format(): String {
         var depth = 0
@@ -85,11 +85,15 @@ internal class PathLink(
 class JsonNode internal constructor(
     private val link: PathLink?,
     val key: String?,
-    val index: Int?,
+    private val rawIndex: Int,
     val depth: Int,
     val value: Any?
 ) {
     private var cachedPath: String? = null
+
+    /** Zero-based array index if this node is a list element, or `null` otherwise. */
+    val index: Int?
+        get() = if (rawIndex >= 0) rawIndex else null
 
     /**
      * Formatted path to this node (e.g., `hosts."192.168.1.1".ports[0]`), computed lazily
@@ -133,101 +137,152 @@ private sealed interface WalkFrame {
 /**
  * Iterative lazy pre-order DFS over every node in [root] with cycle and depth guards.
  */
-internal fun evalWalkSequence(root: Any?): Sequence<JsonNode> = sequence {
-    if (root == null) return@sequence
+internal fun evalWalkSequence(root: Any?): Sequence<JsonNode> =
+    if (root == null) emptySequence() else Sequence { WalkIterator(root) }
 
-    val stack = ArrayList<WalkFrame>()
+private class WalkIterator(root: Any) : Iterator<JsonNode> {
+    private var stack: ArrayList<WalkFrame>? = null
+    private var nextNode: JsonNode? = JsonNode(link = null, key = null, rawIndex = -1, depth = 0, value = root)
+    private var pendingPushNode: Any? = root
+    private var pendingPushLink: PathLink? = null
+    private var hasPendingPush = true
+    private var done = false
 
-    fun pushIfContainer(node: Any?, link: PathLink?) {
+    private fun pushIfContainer(node: Any?, link: PathLink?) {
         when (node) {
             is Map<*, *> -> {
-                if (stack.size >= MAX_TRAVERSAL_DEPTH) {
+                val s = stack
+                val depth = s?.size ?: 0
+                if (depth >= MAX_TRAVERSAL_DEPTH) {
                     throw IllegalArgumentException(
                         "Maximum walk nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
                     )
                 }
-                var i = 0
-                val depth = stack.size
-                while (i < depth) {
-                    if (stack[i].container === node) {
-                        throw IllegalArgumentException("Circular reference detected during walk")
+                if (s != null) {
+                    var i = 0
+                    while (i < depth) {
+                        if (s[i].container === node) {
+                            throw IllegalArgumentException("Circular reference detected during walk")
+                        }
+                        i++
                     }
-                    i++
                 }
                 val iter = node.entries.iterator()
                 if (iter.hasNext()) {
-                    stack += WalkFrame.MapFrame(node, link, iter)
+                    val target = s ?: ArrayList<WalkFrame>(8).also { stack = it }
+                    target.add(WalkFrame.MapFrame(node, link, iter))
                 }
             }
             is List<*> -> {
-                if (stack.size >= MAX_TRAVERSAL_DEPTH) {
+                val s = stack
+                val depth = s?.size ?: 0
+                if (depth >= MAX_TRAVERSAL_DEPTH) {
                     throw IllegalArgumentException(
                         "Maximum walk nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
                     )
                 }
-                var i = 0
-                val depth = stack.size
-                while (i < depth) {
-                    if (stack[i].container === node) {
-                        throw IllegalArgumentException("Circular reference detected during walk")
+                if (s != null) {
+                    var i = 0
+                    while (i < depth) {
+                        if (s[i].container === node) {
+                            throw IllegalArgumentException("Circular reference detected during walk")
+                        }
+                        i++
                     }
-                    i++
                 }
                 if (node is RandomAccess) {
                     if (node.isNotEmpty()) {
-                        stack += WalkFrame.RandomListFrame(node, link, node)
+                        val target = s ?: ArrayList<WalkFrame>(8).also { stack = it }
+                        target.add(WalkFrame.RandomListFrame(node, link, node))
                     }
                 } else {
                     val iter = node.iterator()
                     if (iter.hasNext()) {
-                        stack += WalkFrame.IterListFrame(node, link, iter)
+                        val target = s ?: ArrayList<WalkFrame>(8).also { stack = it }
+                        target.add(WalkFrame.IterListFrame(node, link, iter))
                     }
                 }
             }
         }
     }
 
-    yield(JsonNode(link = null, key = null, index = null, depth = 0, value = root))
-    pushIfContainer(root, link = null)
+    private fun advance(): Boolean {
+        if (done) return false
+        if (hasPendingPush) {
+            hasPendingPush = false
+            val node = pendingPushNode
+            val link = pendingPushLink
+            pendingPushNode = null
+            pendingPushLink = null
+            pushIfContainer(node, link)
+        }
 
-    while (stack.isNotEmpty()) {
-        val depth = stack.size
-        when (val frame = stack.last()) {
-            is WalkFrame.MapFrame -> {
-                if (!frame.iterator.hasNext()) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
-                    val entry = frame.iterator.next()
-                    val rawKey = entry.key ?: continue
-                    val k = if (rawKey is String) rawKey else rawKey.toString()
-                    val childLink = PathLink(frame.link, key = k, index = null)
-                    yield(JsonNode(childLink, key = k, index = null, depth = depth, value = entry.value))
-                    pushIfContainer(entry.value, childLink)
+        val s = stack
+        if (s == null) {
+            done = true
+            return false
+        }
+
+        while (s.isNotEmpty()) {
+            val depth = s.size
+            when (val frame = s.last()) {
+                is WalkFrame.MapFrame -> {
+                    if (!frame.iterator.hasNext()) {
+                        s.removeAt(s.lastIndex)
+                    } else {
+                        val entry = frame.iterator.next()
+                        val rawKey = entry.key ?: continue
+                        val k = if (rawKey is String) rawKey else rawKey.toString()
+                        val v = entry.value
+                        val childLink = PathLink(frame.link, key = k, index = -1)
+                        nextNode = JsonNode(childLink, key = k, rawIndex = -1, depth = depth, value = v)
+                        pendingPushNode = v
+                        pendingPushLink = childLink
+                        hasPendingPush = true
+                        return true
+                    }
                 }
-            }
-            is WalkFrame.RandomListFrame -> {
-                if (frame.index == frame.items.size) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
-                    val idx = frame.index++
-                    val item = frame.items[idx]
-                    val childLink = PathLink(frame.link, key = null, index = idx)
-                    yield(JsonNode(childLink, key = null, index = idx, depth = depth, value = item))
-                    pushIfContainer(item, childLink)
+                is WalkFrame.RandomListFrame -> {
+                    if (frame.index == frame.items.size) {
+                        s.removeAt(s.lastIndex)
+                    } else {
+                        val idx = frame.index++
+                        val item = frame.items[idx]
+                        val childLink = PathLink(frame.link, key = null, index = idx)
+                        nextNode = JsonNode(childLink, key = null, rawIndex = idx, depth = depth, value = item)
+                        pendingPushNode = item
+                        pendingPushLink = childLink
+                        hasPendingPush = true
+                        return true
+                    }
                 }
-            }
-            is WalkFrame.IterListFrame -> {
-                if (!frame.iterator.hasNext()) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
-                    val idx = frame.index++
-                    val item = frame.iterator.next()
-                    val childLink = PathLink(frame.link, key = null, index = idx)
-                    yield(JsonNode(childLink, key = null, index = idx, depth = depth, value = item))
-                    pushIfContainer(item, childLink)
+                is WalkFrame.IterListFrame -> {
+                    if (!frame.iterator.hasNext()) {
+                        s.removeAt(s.lastIndex)
+                    } else {
+                        val idx = frame.index++
+                        val item = frame.iterator.next()
+                        val childLink = PathLink(frame.link, key = null, index = idx)
+                        nextNode = JsonNode(childLink, key = null, rawIndex = idx, depth = depth, value = item)
+                        pendingPushNode = item
+                        pendingPushLink = childLink
+                        hasPendingPush = true
+                        return true
+                    }
                 }
             }
         }
+
+        done = true
+        return false
+    }
+
+    override fun hasNext(): Boolean = nextNode != null || advance()
+
+    override fun next(): JsonNode {
+        val node = nextNode ?: if (advance()) nextNode!! else throw NoSuchElementException()
+        nextNode = null
+        return node
     }
 }
 
@@ -251,91 +306,197 @@ private sealed interface FindFrame {
     ) : FindFrame
 }
 
+private fun pushFindContainer(stack: ArrayList<FindFrame>, node: Any?) {
+    when (node) {
+        is Map<*, *> -> {
+            val depth = stack.size
+            if (depth >= MAX_TRAVERSAL_DEPTH) {
+                throw IllegalArgumentException(
+                    "Maximum findAll nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
+                )
+            }
+            var i = 0
+            while (i < depth) {
+                if (stack[i].container === node) {
+                    throw IllegalArgumentException("Circular reference detected during findAll")
+                }
+                i++
+            }
+            val iter = node.entries.iterator()
+            if (iter.hasNext()) {
+                stack.add(FindFrame.MapFrame(node, iter))
+            }
+        }
+        is List<*> -> {
+            val depth = stack.size
+            if (depth >= MAX_TRAVERSAL_DEPTH) {
+                throw IllegalArgumentException(
+                    "Maximum findAll nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
+                )
+            }
+            var i = 0
+            while (i < depth) {
+                if (stack[i].container === node) {
+                    throw IllegalArgumentException("Circular reference detected during findAll")
+                }
+                i++
+            }
+            if (node is RandomAccess) {
+                if (node.isNotEmpty()) {
+                    stack.add(FindFrame.RandomListFrame(node, node))
+                }
+            } else {
+                val iter = node.iterator()
+                if (iter.hasNext()) {
+                    stack.add(FindFrame.IterListFrame(node, iter))
+                }
+            }
+        }
+    }
+}
+
 /**
  * Iterative lazy pre-order DFS yielding every value stored under [key] anywhere in [root].
  * Guards against circular references and excessive nesting depth without allocating paths or lists.
  */
-internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> = sequence {
-    if (root !is Map<*, *> && root !is List<*>) return@sequence
+internal fun evalFindAllSequence(root: Any?, key: String): Sequence<Any?> =
+    if (root !is Map<*, *> && root !is List<*>) emptySequence() else Sequence { FindAllIterator(root, key) }
 
-    val stack = ArrayList<FindFrame>()
+private class FindAllIterator(
+    root: Any,
+    private val key: String
+) : Iterator<Any?> {
+    private val stack = ArrayList<FindFrame>(8)
+    private var pendingPush: Any? = root
+    private var hasPendingPush = true
+    private var hasBuffered = false
+    private var bufferedValue: Any? = null
+    private var done = false
 
-    fun pushContainer(node: Any?) {
-        when (node) {
-            is Map<*, *> -> {
-                if (stack.size >= MAX_TRAVERSAL_DEPTH) {
-                    throw IllegalArgumentException(
-                        "Maximum findAll nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
-                    )
-                }
-                var i = 0
-                val depth = stack.size
-                while (i < depth) {
-                    if (stack[i].container === node) {
-                        throw IllegalArgumentException("Circular reference detected during findAll")
+    private fun advance(): Boolean {
+        if (done) return false
+        if (hasPendingPush) {
+            hasPendingPush = false
+            val node = pendingPush
+            pendingPush = null
+            pushFindContainer(stack, node)
+        }
+
+        while (stack.isNotEmpty()) {
+            when (val frame = stack.last()) {
+                is FindFrame.MapFrame -> {
+                    if (!frame.iterator.hasNext()) {
+                        stack.removeAt(stack.lastIndex)
+                    } else {
+                        val entry = frame.iterator.next()
+                        val v = entry.value
+                        if (entry.key == key) {
+                            bufferedValue = v
+                            hasBuffered = true
+                            pendingPush = v
+                            hasPendingPush = true
+                            return true
+                        }
+                        pushFindContainer(stack, v)
                     }
-                    i++
                 }
-                val iter = node.entries.iterator()
-                if (iter.hasNext()) {
-                    stack += FindFrame.MapFrame(node, iter)
-                }
-            }
-            is List<*> -> {
-                if (stack.size >= MAX_TRAVERSAL_DEPTH) {
-                    throw IllegalArgumentException(
-                        "Maximum findAll nesting depth ($MAX_TRAVERSAL_DEPTH) exceeded"
-                    )
-                }
-                var i = 0
-                val depth = stack.size
-                while (i < depth) {
-                    if (stack[i].container === node) {
-                        throw IllegalArgumentException("Circular reference detected during findAll")
+                is FindFrame.RandomListFrame -> {
+                    if (frame.index == frame.items.size) {
+                        stack.removeAt(stack.lastIndex)
+                    } else {
+                        pushFindContainer(stack, frame.items[frame.index++])
                     }
-                    i++
                 }
-                if (node is RandomAccess) {
-                    if (node.isNotEmpty()) {
-                        stack += FindFrame.RandomListFrame(node, node)
-                    }
-                } else {
-                    val iter = node.iterator()
-                    if (iter.hasNext()) {
-                        stack += FindFrame.IterListFrame(node, iter)
+                is FindFrame.IterListFrame -> {
+                    if (!frame.iterator.hasNext()) {
+                        stack.removeAt(stack.lastIndex)
+                    } else {
+                        pushFindContainer(stack, frame.iterator.next())
                     }
                 }
             }
         }
+
+        done = true
+        return false
     }
 
-    pushContainer(root)
+    override fun hasNext(): Boolean = hasBuffered || advance()
+
+    override fun next(): Any? {
+        if (!hasBuffered && !advance()) throw NoSuchElementException()
+        hasBuffered = false
+        val value = bufferedValue
+        bufferedValue = null
+        return value
+    }
+}
+
+/**
+ * Direct iterative pre-order DFS collector returning all values stored under [key] anywhere in [root].
+ */
+internal fun evalFindAllList(root: Any?, key: String): List<Any?> {
+    if (root !is Map<*, *> && root !is List<*>) return emptyList()
+
+    val results = ArrayList<Any?>()
+    val stack = ArrayList<FindFrame>(8)
+    pushFindContainer(stack, root)
 
     while (stack.isNotEmpty()) {
         when (val frame = stack.last()) {
             is FindFrame.MapFrame -> {
-                if (!frame.iterator.hasNext()) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
-                    val entry = frame.iterator.next()
-                    if (entry.key == key) yield(entry.value)
-                    pushContainer(entry.value)
+                val iter = frame.iterator
+                var pushed = false
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    val v = entry.value
+                    if (entry.key == key) results.add(v)
+                    if (v is Map<*, *> || v is List<*>) {
+                        val prevSize = stack.size
+                        pushFindContainer(stack, v)
+                        if (stack.size > prevSize) {
+                            pushed = true
+                            break
+                        }
+                    }
                 }
+                if (!pushed) stack.removeAt(stack.lastIndex)
             }
             is FindFrame.RandomListFrame -> {
-                if (frame.index == frame.items.size) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
-                    pushContainer(frame.items[frame.index++])
+                val items = frame.items
+                val size = items.size
+                var pushed = false
+                while (frame.index < size) {
+                    val v = items[frame.index++]
+                    if (v is Map<*, *> || v is List<*>) {
+                        val prevSize = stack.size
+                        pushFindContainer(stack, v)
+                        if (stack.size > prevSize) {
+                            pushed = true
+                            break
+                        }
+                    }
                 }
+                if (!pushed) stack.removeAt(stack.lastIndex)
             }
             is FindFrame.IterListFrame -> {
-                if (!frame.iterator.hasNext()) {
-                    stack.removeAt(stack.lastIndex)
-                } else {
-                    pushContainer(frame.iterator.next())
+                val iter = frame.iterator
+                var pushed = false
+                while (iter.hasNext()) {
+                    val v = iter.next()
+                    if (v is Map<*, *> || v is List<*>) {
+                        val prevSize = stack.size
+                        pushFindContainer(stack, v)
+                        if (stack.size > prevSize) {
+                            pushed = true
+                            break
+                        }
+                    }
                 }
+                if (!pushed) stack.removeAt(stack.lastIndex)
             }
         }
     }
+
+    return results
 }
