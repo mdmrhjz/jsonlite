@@ -12,7 +12,7 @@ package jsonlite
  *
  * Exact addition/subtraction ([plus], [minus], `sumExact`) preserve decimal scale (trailing zeros,
  * e.g., `"19.95" + "0.05" == "20.00"`), so compare computed totals with [numericallyEquals] or
- * [Json.equals] rather than `==`, and note the 100,000-digit expansion safety limit.
+ * [Json.equals] rather than `==`, and note the [MAX_EXACT_DIGITS]-digit expansion safety limit.
  *
  * @property raw Valid RFC 8259 JSON number text (e.g., `"19.95"` or `"999999999999999999999999999999"`).
  * @throws IllegalArgumentException if [raw] is not a valid RFC 8259 JSON number.
@@ -61,7 +61,7 @@ data class JsonNumber(val raw: String) : Comparable<JsonNumber> {
      * decimal scale (e.g., `"19.95" + "0.05"` yields `JsonNumber("20.00")`). Compare results by
      * value using [numericallyEquals] or [Json.equals].
      *
-     * @throws IllegalArgumentException if expanding an extreme exponent would exceed the 100,000-digit safety limit.
+     * @throws IllegalArgumentException if expanding an extreme exponent would exceed [MAX_EXACT_DIGITS].
      */
     operator fun plus(other: JsonNumber): JsonNumber = JsonNumber(addDecimalStrings(this.raw, other.raw))
 
@@ -69,7 +69,7 @@ data class JsonNumber(val raw: String) : Comparable<JsonNumber> {
      * Lossless exact subtraction of two JSON numbers without floating-point drift, preserving
      * decimal scale. Compare results by value using [numericallyEquals] or [Json.equals].
      *
-     * @throws IllegalArgumentException if expanding an extreme exponent would exceed the 100,000-digit safety limit.
+     * @throws IllegalArgumentException if expanding an extreme exponent would exceed [MAX_EXACT_DIGITS].
      */
     operator fun minus(other: JsonNumber): JsonNumber = this + (-other)
 
@@ -1655,7 +1655,7 @@ private class ExactDecimalAccumulator {
  * Results preserve decimal scale (e.g., `"20.00"`); compare by value with
  * [JsonNumber.numericallyEquals] or [Json.equals].
  *
- * @throws IllegalArgumentException if any element's expanded digits exceed the 100,000-digit safety limit.
+ * @throws IllegalArgumentException if any element's expanded digits exceed [MAX_EXACT_DIGITS].
  */
 fun Iterable<JsonNumber>.sum(): JsonNumber {
     val acc = ExactDecimalAccumulator()
@@ -1669,7 +1669,7 @@ fun Iterable<JsonNumber>.sum(): JsonNumber {
  * Results preserve decimal scale (e.g., `"20.00"`); compare by value with
  * [JsonNumber.numericallyEquals] or [Json.equals].
  *
- * @throws IllegalArgumentException if any element's expanded digits exceed the 100,000-digit safety limit.
+ * @throws IllegalArgumentException if any element's expanded digits exceed [MAX_EXACT_DIGITS].
  */
 fun Sequence<JsonNumber>.sum(): JsonNumber {
     val acc = ExactDecimalAccumulator()
@@ -1684,7 +1684,7 @@ fun Sequence<JsonNumber>.sum(): JsonNumber {
  * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
  * [JsonNumber.numericallyEquals] or [Json.equals].
  *
- * @throws IllegalArgumentException if any single value's expanded digits exceed the 100,000-digit safety limit
+ * @throws IllegalArgumentException if any single value's expanded digits exceed [MAX_EXACT_DIGITS]
  * (aborting the sum).
  */
 fun Iterable<JMap>.sumExact(path: String): JsonNumber {
@@ -1706,7 +1706,7 @@ fun Iterable<JMap>.sumExact(path: String): JsonNumber {
  * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
  * [JsonNumber.numericallyEquals] or [Json.equals].
  *
- * @throws IllegalArgumentException if any single value's expanded digits exceed the 100,000-digit safety limit
+ * @throws IllegalArgumentException if any single value's expanded digits exceed [MAX_EXACT_DIGITS]
  * (aborting the sum).
  */
 fun Sequence<JMap>.sumExact(path: String): JsonNumber {
@@ -1723,12 +1723,12 @@ fun Sequence<JMap>.sumExact(path: String): JsonNumber {
 
 /**
  * Losslessly sums finite numeric values at the pre-compiled [path] across all JSON objects in
- * this collection without re-lexing the path string (missing, `null`, and non-finite entries are skipped).
+ * this collection (missing, `null`, and non-finite entries are skipped).
  *
  * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
  * [JsonNumber.numericallyEquals] or [Json.equals].
  *
- * @throws IllegalArgumentException if any single value's expanded digits exceed the 100,000-digit safety limit
+ * @throws IllegalArgumentException if any single value's expanded digits exceed [MAX_EXACT_DIGITS]
  * (aborting the sum).
  */
 fun Iterable<JMap>.sumExact(path: JsonPath): JsonNumber {
@@ -1744,12 +1744,12 @@ fun Iterable<JMap>.sumExact(path: JsonPath): JsonNumber {
 
 /**
  * Losslessly sums finite numeric values at the pre-compiled [path] across all JSON objects in
- * this sequence without re-lexing the path string (missing, `null`, and non-finite entries are skipped).
+ * this sequence (missing, `null`, and non-finite entries are skipped).
  *
  * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
  * [JsonNumber.numericallyEquals] or [Json.equals].
  *
- * @throws IllegalArgumentException if any single value's expanded digits exceed the 100,000-digit safety limit
+ * @throws IllegalArgumentException if any single value's expanded digits exceed [MAX_EXACT_DIGITS]
  * (aborting the sum).
  */
 fun Sequence<JMap>.sumExact(path: JsonPath): JsonNumber {
@@ -1769,7 +1769,7 @@ fun Sequence<JMap>.sumExact(path: JsonPath): JsonNumber {
  * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
  * [JsonNumber.numericallyEquals] or [Json.equals].
  *
- * @throws IllegalArgumentException if any extracted value's expanded digits exceed the 100,000-digit safety limit.
+ * @throws IllegalArgumentException if any extracted value's expanded digits exceed [MAX_EXACT_DIGITS].
  */
 fun Iterable<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNumber {
     val acc = ExactDecimalAccumulator()
@@ -1786,7 +1786,7 @@ fun Iterable<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNu
  * Results preserve decimal scale (e.g., `"20.00"`); compare totals by value with
  * [JsonNumber.numericallyEquals] or [Json.equals].
  *
- * @throws IllegalArgumentException if any extracted value's expanded digits exceed the 100,000-digit safety limit.
+ * @throws IllegalArgumentException if any extracted value's expanded digits exceed [MAX_EXACT_DIGITS].
  */
 fun Sequence<JMap>.sumExactOf(selector: JsonScope.(JMap) -> JsonNumber?): JsonNumber {
     val acc = ExactDecimalAccumulator()

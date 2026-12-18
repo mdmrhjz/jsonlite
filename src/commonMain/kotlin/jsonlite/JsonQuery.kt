@@ -65,7 +65,7 @@ fun JMap.list(path: String): List<Any?>? = evalPick(this, path) as? List<*>
 
 /**
  * Returns the JSON object at [path] as a [JMap], or `null` if [path] is empty, missing, `null`,
- * or not an object map (eliminating unchecked `pick(...) as? JMap` casts).
+ * or not a JSON object.
  */
 fun JMap.obj(path: String): JMap? = evalObj(this, path)
 
@@ -76,7 +76,7 @@ fun JMap.obj(path: String): JMap? = evalObj(this, path)
  * Matches [pick] semantics directly (does not flatten nested lists). Do not mutate the source list
  * while iterating or indexing the returned view.
  */
-fun JMap.objs(path: String = ""): List<JMap> = evalObjs(this, path)
+fun JMap.objList(path: String = ""): List<JMap> = evalObjList(this, path)
 
 /**
  * Returns a live read-only [List] view of all [String] elements in the JSON array at [path],
@@ -516,10 +516,6 @@ private class FanOutFrame(
 }
 
 /**
- * Tight zero-allocation evaluator for compiled linear [JsonPath]s containing only
- * [ReadStep.Key] and [ReadStep.Index] steps (small enough for direct JIT inlining).
- */
-/**
  * Tight zero-allocation existence evaluator for compiled linear [JsonPath]s containing only
  * [ReadStep.Key] and [ReadStep.Index] steps.
  */
@@ -787,6 +783,10 @@ internal fun evalStepsContainsPath(root: Any?, steps: List<ReadStep>): Boolean {
     }
 }
 
+/**
+ * Tight zero-allocation evaluator for compiled linear [JsonPath]s containing only
+ * [ReadStep.Key] and [ReadStep.Index] steps (small enough for direct JIT inlining).
+ */
 internal fun evalLinearSteps(root: Any, steps: Array<ReadStep>): Any? {
     var node: Any = root
     var i = 0
@@ -1278,7 +1278,7 @@ internal fun evalObj(root: Any?, path: String): JMap? {
 }
 
 // -----------------------------------------------------------------------------
-// Live Object & Typed Scalar List Views (objs, *List)
+// Live Object & Typed Scalar List Views (*List)
 // -----------------------------------------------------------------------------
 
 internal val AS_STRING: (Any?) -> String? = { it as? String }
@@ -1309,7 +1309,7 @@ private fun resolveListForView(root: Any?, path: String): List<*>? {
     return evalPick(root, path) as? List<*>
 }
 
-internal fun evalObjs(root: Any?, path: String): List<JMap> {
+internal fun evalObjList(root: Any?, path: String): List<JMap> {
     if (root == null) return emptyList()
     if (path.isEmpty() || path == "[*]") {
         return wrapObjList(root as? List<*>)

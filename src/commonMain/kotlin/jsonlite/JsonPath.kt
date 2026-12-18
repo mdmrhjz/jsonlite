@@ -1,8 +1,7 @@
 package jsonlite
 
 /**
- * Immutable pre-compiled JSON read path for reusing complex quoted, escaped, wildcard,
- * or slice paths across tight loops without re-lexing on every lookup.
+ * Immutable pre-compiled JSON path for repeated lookups, mutations, and aggregations.
  *
  * Construct via [JsonPath.compile]:
  * ```kotlin
@@ -162,7 +161,7 @@ class JsonPath private constructor(
     }
 
     /** Returns a live read-only [List] view of all [JMap] elements at this path. */
-    fun objs(root: Any?): List<JMap> =
+    fun objList(root: Any?): List<JMap> =
         wrapObjList(evalListTargetForCompiledPath(root, steps))
 
     /** Returns a live read-only [List] view of all [String] elements at this path. */

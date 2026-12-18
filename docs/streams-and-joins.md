@@ -6,12 +6,12 @@
 
 ---
 
-## 1. Lazy Pipelines with Live Views (`objs`, `*List`, `*Map`)
+## 1. Lazy Pipelines with Live Views (`*List`, `*Map`)
 
 Live views read straight from the backing `List` or `Map` without copying. Chain `.asSequence()` to short-circuit early on large payloads:
 
 ```kotlin
-val topActiveNames = doc.objs("users").asSequence()
+val topActiveNames = doc.objList("users").asSequence()
     .filter { it.bool("active") == true }
     .mapNotNull { it.str("name") }
     .take(10)
@@ -43,10 +43,10 @@ Joins work on both **`Sequence<JMap>`** (lazy) and **`Iterable<JMap>`** (eager, 
 
 ```kotlin
 // 1. Lazy join + short-circuit + direct JSON streaming (no intermediate List or deepCopy)
-val top3Json = db.objs("orders").asSequence()
+val top3Json = db.objList("orders").asSequence()
     .filter { it.str("status") == "paid" }
     .innerJoin(
-        right = db.objs("customers").asSequence(),
+        right = db.objList("customers").asSequence(),
         leftPath = "customerId",      // supports nested paths like "meta.customerId" too
         rightPath = "id",
         asKey = "customer"
@@ -55,8 +55,8 @@ val top3Json = db.objs("orders").asSequence()
     .toJsonString()
 
 // 2. Eager anti-join using leftJoin + stdlib filter
-val orphanIds = db.objs("orders")
-    .leftJoin(db.objs("customers"), leftPath = "customerId", rightPath = "id", asKey = "customer")
+val orphanIds = db.objList("orders")
+    .leftJoin(db.objList("customers"), leftPath = "customerId", rightPath = "id", asKey = "customer")
     .filter { it["customer"] == null }
     .mapNotNull { it.int("id") }
 
@@ -109,7 +109,7 @@ doc.writeJsonBytesTo(sortKeys = true) { bytes, offset, length ->
 }
 
 // Stream directly to any Appendable (Writer, StringBuilder, file buffer)
-db.objs("orders").asSequence()
+db.objList("orders").asSequence()
     .filter { it.str("status") == "paid" }
     .writeJsonTo(writer)
 ```

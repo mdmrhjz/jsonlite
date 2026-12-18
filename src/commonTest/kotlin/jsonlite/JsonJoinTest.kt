@@ -21,32 +21,32 @@ class JsonJoinTest {
     fun innerAndLeftJoinSemantics() {
         val doc = companyFixture()
 
-        val inner = doc.objs("users").innerJoin(doc.objs("orders"), "id", "userId", "order")
+        val inner = doc.objList("users").innerJoin(doc.objList("orders"), "id", "userId", "order")
         assertEquals(listOf(1 to 100, 1 to 101, 2 to 102), inner.map { it.int("id") to it.int("order.id") })
 
-        val bosses = doc.objs("users").leftJoin(doc.objs("users"), "manager", "id", "boss")
+        val bosses = doc.objList("users").leftJoin(doc.objList("users"), "manager", "id", "boss")
         assertEquals(listOf(null, "Ada", "Ada", "Linus", "Grace", null), bosses.map { it.str("boss.name") })
         assertTrue(bosses.all { it.containsKey("boss") })
 
-        val fanOut = doc.objs("users").innerJoin(doc.objs("profiles"), { it["id"] }, { it["userId"] }, "p")
+        val fanOut = doc.objList("users").innerJoin(doc.objList("profiles"), { it["id"] }, { it["userId"] }, "p")
         assertEquals(listOf(1 to "first", 3 to "third", 3 to "third-b"), fanOut.map { it.int("id") to it.str("p.bio") })
 
-        val noProfile = doc.objs("users")
-            .leftJoin(doc.objs("profiles"), "id", "userId", "profile")
+        val noProfile = doc.objList("users")
+            .leftJoin(doc.objList("profiles"), "id", "userId", "profile")
             .filter { it["profile"] == null }
         assertEquals(listOf(2, 4, 5, 6), ids(noProfile))
 
         assertFailsWith<IllegalArgumentException> {
-            doc.objs("users").innerJoin(doc.objs("orders"), "id", "userId", "")
+            doc.objList("users").innerJoin(doc.objList("orders"), "id", "userId", "")
         }
 
         // Nested dot/quoted paths as join keys, invalid join path (no matches), and non-Collection Iterable right
         val nestedLeft: List<JMap> = listOf(
-            shape { "orderId" to 1; "meta.userId" to 10 },
-            shape { "orderId" to 2; "meta.userId" to 20 }
+            buildJsonObject { "orderId" set 1; "meta.userId" set 10 },
+            buildJsonObject { "orderId" set 2; "meta.userId" set 20 }
         )
         val nestedRightList: List<JMap> = listOf(
-            shape { "user.id" to 10; "name" to "Ada" }
+            buildJsonObject { "user.id" set 10; "name" set "Ada" }
         )
         val nonCollectionRight = object : Iterable<JMap> {
             override fun iterator(): Iterator<JMap> = nestedRightList.iterator()
@@ -66,9 +66,9 @@ class JsonJoinTest {
     @Test
     fun chainedLazyJoinsMultiplyRowsLikeSql() {
         val doc = companyFixture()
-        val rows = doc.objs("users").asSequence()
-            .leftJoin(doc.objs("profiles").asSequence(), "id", "userId", "p")
-            .leftJoin(doc.objs("orders").asSequence(), "id", "userId", "o")
+        val rows = doc.objList("users").asSequence()
+            .leftJoin(doc.objList("profiles").asSequence(), "id", "userId", "p")
+            .leftJoin(doc.objList("orders").asSequence(), "id", "userId", "o")
             .toList()
         assertEquals(8, rows.size)
         assertEquals(listOf(1, 1, 2, 3, 3, 4, 5, 6), ids(rows))
@@ -118,7 +118,7 @@ class JsonJoinTest {
     fun eagerJoinsDoNotMutateOrAliasTheSource() {
         val doc = companyFixture()
         val before = doc.toJsonString()
-        val rows = doc.objs("users").innerJoin(doc.objs("orders"), "id", "userId", "order")
+        val rows = doc.objList("users").innerJoin(doc.objList("orders"), "id", "userId", "order")
         assertEquals(before, doc.toJsonString())
         assertNull(doc.pick("users[0].order"))
 
@@ -138,14 +138,14 @@ class JsonJoinTest {
         val doc = linkedMapOf<String, Any?>("users" to users, "profiles" to profiles)
 
         var filterChecks = 0
-        val top3 = doc.objs("users").asSequence()
-            .innerJoin(doc.objs("profiles").asSequence(), leftPath = "id", rightPath = "userId", asKey = "profile")
+        val top3 = doc.objList("users").asSequence()
+            .innerJoin(doc.objList("profiles").asSequence(), leftPath = "id", rightPath = "userId", asKey = "profile")
             .filter {
                 filterChecks++
                 it.bool("active") == true
             }
             .take(3)
-            .map { shape(deepCopy = true) { "id" to it.int("id"); "badge" to it.str("profile.badge") } }
+            .map { buildJsonObject(deepCopy = true) { "id" set it.int("id"); "badge" set it.str("profile.badge") } }
             .toList()
 
         assertEquals(listOf(2, 4, 6), top3.map { it.int("id") })
@@ -153,9 +153,9 @@ class JsonJoinTest {
         assertEquals(6, filterChecks) // Stopped at id == 6 out of 10,000 rows!
 
         // Direct Sequence<JMap>.toJsonString() streams without intermediate list or deepCopy
-        val json = doc.objs("users").asSequence()
+        val json = doc.objList("users").asSequence()
             .filter { it.int("id") == 2 }
-            .innerJoin(doc.objs("profiles").asSequence(), "id", "userId", "p")
+            .innerJoin(doc.objList("profiles").asSequence(), "id", "userId", "p")
             .toJsonString()
         assertEquals("""[{"id":2,"active":true,"p":{"userId":2,"badge":"b-2"}}]""", json)
     }
@@ -183,15 +183,15 @@ class JsonJoinTest {
         )
 
         // 1. Eager isolated innerJoin + Kotlin stdlib groupBy + sumExact
-        val revenueByTier = db.objs("orders")
+        val revenueByTier = db.objList("orders")
             .filter { it.str("status") == "paid" }
-            .innerJoin(db.objs("customers"), leftPath = "cid", rightPath = "id", asKey = "cust")
+            .innerJoin(db.objList("customers"), leftPath = "cid", rightPath = "id", asKey = "cust")
             .groupBy { it.str("cust.tier")!! }
             .map { (tier, rows) ->
-                shape {
-                    "tier" to tier
-                    "count" to rows.size
-                    "revenue" to rows.sumExact("amount")
+                buildJsonObject {
+                    "tier" set tier
+                    "count" set rows.size
+                    "revenue" set rows.sumExact("amount")
                 }
             }
 
@@ -202,14 +202,14 @@ class JsonJoinTest {
         assertTrue(revenueByTier[1].num("revenue")!!.numericallyEquals(JsonNumber("50")))
 
         // 2. Anti-join via leftJoin + standard Kotlin filter
-        val orphans = db.objs("orders")
-            .leftJoin(db.objs("customers"), "cid", "id", "cust")
+        val orphans = db.objList("orders")
+            .leftJoin(db.objList("customers"), "cid", "id", "cust")
             .filter { it["cust"] == null }
             .map { it.int("id") }
         assertEquals(listOf(13), orphans)
 
         // 3. sumExactOf & Iterable<JsonNumber>.sum()
-        val exactTotal = db.objs("orders").asSequence()
+        val exactTotal = db.objList("orders").asSequence()
             .filter { it.str("status") == "paid" }
             .sumExactOf { it.num("amount") }
         assertTrue(exactTotal.numericallyEquals(JsonNumber("77")))
@@ -217,18 +217,18 @@ class JsonJoinTest {
 
         // 4. Isolation & collision checks on eager joins
         val before = db.toJsonString()
-        val joined = db.objs("orders").innerJoin(db.objs("customers"), "cid", "id", "cust")
+        val joined = db.objList("orders").innerJoin(db.objList("customers"), "cid", "id", "cust")
         (joined[0]["cust"] as MutableMap<String, Any?>)["name"] = "Tampered"
         assertEquals(before, db.toJsonString())
         assertEquals("Ada", joined[1].str("cust.name"))
 
         assertFailsWith<IllegalArgumentException> {
-            db.objs("orders").innerJoin(db.objs("customers"), "cid", "id", "")
+            db.objList("orders").innerJoin(db.objList("customers"), "cid", "id", "")
         }
         assertFailsWith<IllegalArgumentException> {
-            db.objs("orders").innerJoin(db.objs("customers"), "cid", "id", "status")
+            db.objList("orders").innerJoin(db.objList("customers"), "cid", "id", "status")
         }
-        assertNull(db.objs("missing").asSequence().firstOrNull())
+        assertNull(db.objList("missing").asSequence().firstOrNull())
     }
 
     @Test
@@ -243,17 +243,17 @@ class JsonJoinTest {
             JsonParseOptions(numberMode = NumberMode.EXACT)
         )
 
-        val joined = db.objs("orders").asSequence()
-            .innerJoin(db.objs("users").asSequence(), "uid", "id", "user")
+        val joined = db.objList("orders").asSequence()
+            .innerJoin(db.objList("users").asSequence(), "uid", "id", "user")
             .first()
-        val userObj = db.objs("users").first()
+        val userObj = db.objList("users").first()
         assertTrue(joined.entries.contains(mapOf<String, Any?>("user" to userObj).entries.first()))
         assertFalse(joined.entries.contains(mapOf<String, Any?>("user" to null).entries.first()))
         assertTrue(joined.entries.contains(mapOf<String, Any?>("id" to 10).entries.first()))
 
         val out = StringBuilder()
-        db.objs("orders").asSequence()
-            .innerJoin(db.objs("users").asSequence(), "uid", "id", "user")
+        db.objList("orders").asSequence()
+            .innerJoin(db.objList("users").asSequence(), "uid", "id", "user")
             .writeJsonTo(out)
         assertEquals("""[{"id":10,"uid":1,"amount":19.95,"user":{"id":1,"name":"Ada"}}]""", out.toString())
     }

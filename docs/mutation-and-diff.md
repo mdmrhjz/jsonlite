@@ -6,23 +6,23 @@ All copying, merging, and diffing engines use hybrid shallow/iterative traversal
 
 ---
 
-## 1. Building JSON (`shape`)
+## 1. Building JSON (`buildJsonObject`, `Json.buildObject`)
 
-`shape(deepCopy = false) { ... }` creates a `JMMap` (`LinkedHashMap<String, Any?>`) using flat path assignments instead of nested builder blocks. `ShapeBuilder` implements `JsonScope`, so `Any?` readers work directly inside `shape`.
+`buildJsonObject(deepCopy = false) { ... }` (also available as `Json.buildObject { ... }`) creates a `JMMap` (`LinkedHashMap<String, Any?>`) using flat path assignments instead of nested builder blocks. `JsonObjectBuilder` supports both infix `set` / `setIfNotNull` and regular `put` / `putIfNotNull`, and implements `JsonScope` so `Any?` readers work directly inside the block.
 
 ```kotlin
 val timeoutPath = JsonPath.compile("routes['/api/v1.0'].timeoutMs")
 
-val event = shape(deepCopy = true) {
-    "id" to rawAny.str("event.id")
-    timeoutPath to 3000                                       // String or compiled JsonPath
-    "routes['/api/v1.0'].methods[0]" to "GET"
-    "optionalCoupon" toIfNotNull rawAny.str("discount.code")  // omitted when null
+val event = buildJsonObject(deepCopy = true) {
+    "id" set rawAny.str("event.id")
+    timeoutPath set 3000                                       // String or compiled JsonPath
+    "routes['/api/v1.0'].methods[0]" set "GET"
+    "optionalCoupon" setIfNotNull rawAny.str("discount.code")  // omitted when null
+    put("active", true)                                        // regular method form also available
 }
 ```
 
 - **Isolation:** `deepCopy` defaults to `false` for fresh objects. Pass `deepCopy = true` when copying subtrees out of an existing document so later mutations never alias the source.
-- **Note on `kotlin.to`:** Inside `shape { ... }`, `ShapeBuilder.to` shadows `kotlin.to` (`Pair`). Use `Pair("a", 1)` explicitly if you need a `Pair` inside a `shape` block.
 
 ---
 
@@ -31,15 +31,15 @@ val event = shape(deepCopy = true) {
 `putAt` validates the **entire path upfront** before modifying anything — if any conflict, underflow, or padding-limit error occurs, the target remains untouched. Both `String` paths and compiled `JsonPath` instances are supported.
 
 ```kotlin
-val doc = shape { "tags[0]" to "edge"; "tags[1]" to "tls" }
+val doc = buildJsonObject { "tags[0]" set "edge"; "tags[1]" set "tls" }
 doc.putAt("tags[-1]", "mtls")         // overwrites "tls"
 doc.putAt("meta.retries", 3)          // auto-creates missing intermediate maps
 doc.removeAt("tags[0]")               // removes "edge"; missing paths are a safe no-op
 
 // Root-array mutation on MutableList<JMMap>
-val nodes = mutableListOf(shape { "id" to "n1"; "port" to 8080 })
+val nodes = mutableListOf(buildJsonObject { "id" set "n1"; "port" set 8080 })
 nodes.putAt("[0].port", 8443)
-nodes.putAt("[1]", shape { "id" to "n2"; "port" to 443 }) // appends at size (rejects non-maps & null gaps)
+nodes.putAt("[1]", buildJsonObject { "id" set "n2"; "port" set 443 }) // appends at size (rejects non-maps & null gaps)
 nodes.removeAt("[-1]")
 ```
 

@@ -193,10 +193,9 @@ private class JsonParser(
                     }
                     pos++
                     skipWhitespace()
-                    val map: JMMap = LinkedHashMap()
                     if (peek('}')) {
                         pos++
-                        value = map
+                        value = LinkedHashMap<String, Any?>(0)
                         hasValue = true
                     } else {
                         objectsSeen++
@@ -204,7 +203,7 @@ private class JsonParser(
                         val key = parseKey()
                         skipWhitespace()
                         expect(':')
-                        stack += ParseFrame.ObjectFrame(map, key)
+                        stack += ParseFrame.ObjectFrame(LinkedHashMap(), key)
                     }
                 }
                 '[' -> {
@@ -213,13 +212,12 @@ private class JsonParser(
                     }
                     pos++
                     skipWhitespace()
-                    val list = ArrayList<Any?>()
                     if (peek(']')) {
                         pos++
-                        value = list
+                        value = ArrayList<Any?>(0)
                         hasValue = true
                     } else {
-                        stack += ParseFrame.ArrayFrame(list)
+                        stack += ParseFrame.ArrayFrame(ArrayList())
                     }
                 }
                 '"' -> {

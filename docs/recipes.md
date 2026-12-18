@@ -90,8 +90,8 @@ val payload = Json.parseObject(
     JsonParseOptions(numberMode = NumberMode.EXACT)
 )
 
-val orders = payload.objs("orders")
-val customers = payload.objs("customers")
+val orders = payload.objList("orders")
+val customers = payload.objList("customers")
 
 // Exact revenue by tier (19.95 + 0.05 == 20.00, zero float drift)
 val revenueByTier = orders
@@ -99,10 +99,10 @@ val revenueByTier = orders
     .innerJoin(customers, leftPath = "customerId", rightPath = "id", asKey = "customer")
     .groupBy { it.str("customer.tier") ?: "unknown" }
     .map { (tier, rows) ->
-        shape {
-            "tier" to tier
-            "count" to rows.size
-            "total" to rows.sumExact("amount")
+        buildJsonObject {
+            "tier" set tier
+            "count" set rows.size
+            "total" set rows.sumExact("amount")
         }
     }
     .sortedByDescending { it.num("total") }
@@ -123,17 +123,17 @@ val orphanIds = orders
 Layer environment manifests with dotted/slashed annotation keys and reconcile live drift atomically:
 
 ```kotlin
-val base = shape {
-    "metadata.name" to "payments-api"
-    """metadata.annotations."kubernetes.io/ingress.class"""" to "nginx"
-    """metadata.annotations."prometheus.io/scrape"""" to "true"
-    "spec.replicas" to 2
+val base = buildJsonObject {
+    "metadata.name" set "payments-api"
+    """metadata.annotations."kubernetes.io/ingress.class"""" set "nginx"
+    """metadata.annotations."prometheus.io/scrape"""" set "true"
+    "spec.replicas" set 2
 }
 
-val prodOverride = shape {
-    """metadata.annotations."kubernetes.io/ingress.class"""" to "alb"
-    """metadata.annotations."prometheus.io/scrape"""" to null // ignored below
-    "spec.replicas" to 6
+val prodOverride = buildJsonObject {
+    """metadata.annotations."kubernetes.io/ingress.class"""" set "alb"
+    """metadata.annotations."prometheus.io/scrape"""" set null // ignored below
+    "spec.replicas" set 6
 }
 
 val desired = base.mergeWith(prodOverride, ignoreNulls = true)
@@ -186,16 +186,16 @@ val sanitized = rawEvent.deepCopy().apply {
 
 ## 5. Webhook Normalization & Reshaping
 
-Flatten a verbose third-party webhook into a clean internal event with `shape(deepCopy = true)` so nested lists never alias the original payload:
+Flatten a verbose third-party webhook into a clean internal event with `buildJsonObject(deepCopy = true)` so nested lists never alias the original payload:
 
 ```kotlin
-val internalEvent = shape(deepCopy = true) {
-    "eventId" to webhook.str("id")
-    "kind" to "BILLING_PAID"
-    "customer.id" to webhook.str("data.object.customer")
-    "payment.cents" to webhook.int("data.object.amount_paid")
-    "payment.coupon" toIfNotNull webhook.str("data.object.discount.coupon.id")
-    "plans" to webhook.list("data.object.lines.data[*].plan.id")
+val internalEvent = buildJsonObject(deepCopy = true) {
+    "eventId" set webhook.str("id")
+    "kind" set "BILLING_PAID"
+    "customer.id" set webhook.str("data.object.customer")
+    "payment.cents" set webhook.int("data.object.amount_paid")
+    "payment.coupon" setIfNotNull webhook.str("data.object.discount.coupon.id")
+    "plans" set webhook.list("data.object.lines.data[*].plan.id")
 }
 ```
 
@@ -245,16 +245,16 @@ Because `jsonlite` uses zero reflection, placing a `data class` directly inside 
 data class Endpoint(val host: String, val port: Int)
 data class ServiceNode(val id: String, val endpoint: Endpoint, val weight: Int)
 
-fun Endpoint.toJson(): JMMap = shape { "host" to host; "port" to port }
+fun Endpoint.toJson(): JMMap = buildJsonObject { "host" set host; "port" set port }
 fun JMap.toEndpoint(): Endpoint? = Endpoint(
     host = str("host") ?: return null,
     port = int("port") ?: return null
 )
 
-fun ServiceNode.toJson(): JMMap = shape {
-    "id" to id
-    "endpoint" to endpoint.toJson()
-    "weight" to weight
+fun ServiceNode.toJson(): JMMap = buildJsonObject {
+    "id" set id
+    "endpoint" set endpoint.toJson()
+    "weight" set weight
 }
 fun JMap.toServiceNode(): ServiceNode? = ServiceNode(
     id = str("id") ?: return null,
@@ -263,7 +263,7 @@ fun JMap.toServiceNode(): ServiceNode? = ServiceNode(
 )
 
 // Decode lazily at the boundary (skipping malformed items) and index by Endpoint
-val routingTable: Map<Endpoint, ServiceNode> = received.objs("nodes").asSequence()
+val routingTable: Map<Endpoint, ServiceNode> = received.objList("nodes").asSequence()
     .mapNotNull { it.toServiceNode() }
     .associateBy { it.endpoint }
 ```

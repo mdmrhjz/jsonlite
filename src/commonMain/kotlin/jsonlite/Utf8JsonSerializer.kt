@@ -7,8 +7,7 @@ package jsonlite
 // -----------------------------------------------------------------------------
 
 /**
- * Serializes this JSON object directly into UTF-8 JSON bytes without building an intermediate
- * [String], eliminating JVM UTF-16 buffer inflation on non-ASCII payloads.
+ * Serializes this JSON object directly into UTF-8 JSON bytes.
  *
  * Produces output byte-for-byte identical to `toJsonString(pretty, indent, sortKeys).encodeToByteArray()`.
  *

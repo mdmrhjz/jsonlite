@@ -2,7 +2,7 @@
 
 # Paths, Typed Readers & Live Views
 
-Every path-accepting API in `jsonlite` (`pick`, `containsPath`, typed readers, `objs`, `*List`, `*Map`, `JsonPath.compile`, `putAt`, `removeAt`, `shape`, and `applyDiff`) shares one consistent lexer. Simple keys use an `O(1)` map lookup; unquoted nested paths walk in a single zero-allocation pass.
+Every path-accepting API in `jsonlite` (`pick`, `containsPath`, typed readers, `*List`, `*Map`, `JsonPath.compile`, `putAt`, `removeAt`, `buildJsonObject`, and `applyDiff`) shares one consistent lexer. Simple keys use an `O(1)` map lookup; unquoted nested paths walk in a single zero-allocation pass.
 
 ---
 
@@ -56,17 +56,17 @@ doc.containsPath("missing")        // false
 
 ---
 
-## 3. Live Typed Views (`objs`, `*List`, `*Map`)
+## 3. Live Typed Views (`*List`, `*Map`)
 
 Instead of writing `as? JMap` or `as? String` casts, use live read-only views backed directly by the underlying `List` or `Map` (zero upfront copying; chain `.asSequence()` to short-circuit lazily):
 
-- **Object arrays:** `objs(path = "")` → `List<JMap>`
+- **Object arrays:** `objList(path = "")` → `List<JMap>`
 - **Scalar arrays:** `strList`, `intList`, `longList`, `dblList`, `numList`, `boolList` → `List<V>`
 - **Keyed dictionaries:** `strMap`, `intMap`, `longMap`, `dblMap`, `numMap`, `boolMap`, `listMap`, `objMap` → `Map<String, V>`
 
 ```kotlin
 // 1. Array of objects & mixed numeric arrays
-val activeIds = doc.objs("users").asSequence()
+val activeIds = doc.objList("users").asSequence()
     .filter { it.bool("active") == true }
     .mapNotNull { it.int("id") }
     .toList()
@@ -100,8 +100,8 @@ val rootList = Json.parseArray("""[{"id": 10, "name": "Ada"}, {"id": 20, "name":
 withJson {
     rootList.str("[0].name")     // "Ada"
     rootList.str("[-1].name")    // "Grace"
-    rootList.objs()              // [{id=10, ...}, {id=20, ...}]  (default path = "")
-    rootList.objs("[0..0]")      // [{id=10, ...}]
+    rootList.objList()           // [{id=10, ...}, {id=20, ...}]  (default path = "")
+    rootList.objList("[0..0]")   // [{id=10, ...}]
 }
 ```
 
@@ -116,7 +116,7 @@ Pre-compile complex quoted, wildcard, or slice paths once for reuse in tight loo
 val portPath = JsonPath.compile("""hosts."192.168.1.1".port""")
 val ports    = snapshots.mapNotNull { portPath.int(it) }
 
-// Works in reads, exists, putAt, removeAt, shape, and sumExact
+// Works in reads, exists, putAt, removeAt, buildJsonObject, and sumExact
 if (portPath.exists(doc)) doc.putAt(portPath, 8443)
 
 // Injection-safe dynamic path from runtime segments (zero alloc for simple keys)
@@ -126,7 +126,7 @@ val quotedKey   = JsonPath.quote(runtimeHostIp)
 
 ---
 
-## 6. Write Path Rules (`putAt`, `removeAt`, `shape`)
+## 6. Write Path Rules (`putAt`, `removeAt`, `buildJsonObject`)
 
 Write paths accept the same key and index syntax (including negative indices), with two rules:
 1. `JMMap` write paths must start with a map key; `MutableList<JMMap>` write paths must start with an index (`[0]`, `[-1]`).
@@ -139,36 +139,36 @@ Write paths accept the same key and index syntax (including negative indices), w
 <details>
 <summary><strong>Empty path (<code>""</code>) vs. quoted empty key (<code>"\"\""</code> / <code>"''"</code>)</strong></summary>
 
-Singular nullable readers (`pick("")`, `obj("")`, `list("")`, `str("")`..`bool("")`) always return `null` for `""`. Collection views treat `""` as the root container (`objs()` / `*List()` for a root `List`, `*Map()` for a root `Map`). Quote `""` (`"\"\""` or `"''"`) to address a literal empty-string map key.
+Singular nullable readers (`pick("")`, `obj("")`, `list("")`, `str("")`..`bool("")`) always return `null` for `""`. Collection views treat `""` as the root container (`*List()` for a root `List`, `*Map()` for a root `Map`). Quote `""` (`"\"\""` or `"''"`) to address a literal empty-string map key.
 
 | Call                                            | On `{"": ["a", {"id": 2}], "k": 1}` | On `[{"id": 1}, "x"]`             |
 |:------------------------------------------------|:------------------------------------|:----------------------------------|
 | `pick("")` / `obj("")` / `list("")` / `str("")` | `null`                              | `null`                            |
 | `containsPath("")`                              | `false`                             | `false`                           |
-| `objs()` / `objs("")`                           | `[]`                                | `[{"id": 1}]`                     |
+| `objList()` / `objList("")`                     | `[]`                                | `[{"id": 1}]`                     |
 | `strList()` / `strList("")`                     | `[]`                                | `["x"]`                           |
 | `objMap()` / `intMap()`                         | Filters root map                    | `{}`                              |
 | `pick("\"\"")` / `pick("''")`                   | `["a", {"id": 2}]`                  | `null`                            |
-| `objs("\"\"")` / `strList("\"\"")`              | `[{"id": 2}]` / `["a"]`             | `[]`                              |
+| `objList("\"\"")` / `strList("\"\"")`           | `[{"id": 2}]` / `["a"]`             | `[]`                              |
 | `putAt("", v)` / `removeAt("")`                 | Throws `IllegalArgumentException`   | Throws `IllegalArgumentException` |
 | `putAt("\"\"", v)` / `removeAt("\"\"")`         | Writes / removes literal `""` key   | Throws `IllegalArgumentException` |
 
 </details>
 
 <details>
-<summary><strong>Nested arrays (<code>pick</code> vs. <code>objs</code> — no silent flattening)</strong></summary>
+<summary><strong>Nested arrays (<code>pick</code> vs. <code>objList</code> — no silent flattening)</strong></summary>
 
-`objs(path)` filters direct elements of the resolved `List` for `JMap`s and never silently flattens `List<List<JMap>>`.
+`objList(path)` filters direct elements of the resolved `List` for `JMap`s and never silently flattens `List<List<JMap>>`.
 
 Given `{"depts": [{"employees": [{"id": 1}, {"id": 2}]}, {"employees": [{"id": 3}]}]}`:
 - `doc.pick("depts[*].employees")` → `[[{"id": 1}, {"id": 2}], [{"id": 3}]]` (elements are `List`s)
-- `doc.objs("depts[*].employees")` → `[]` (direct elements are `List`s, not `JMap`s)
+- `doc.objList("depts[*].employees")` → `[]` (direct elements are `List`s, not `JMap`s)
 
 Flatten nested arrays lazily with standard Kotlin `.flatMap`:
 
 ```kotlin
-val allEmployees = doc.objs("depts").asSequence()
-    .flatMap { it.objs("employees").asSequence() }
+val allEmployees = doc.objList("depts").asSequence()
+    .flatMap { it.objList("employees").asSequence() }
     .toList() // [{id=1}, {id=2}, {id=3}]
 ```
 

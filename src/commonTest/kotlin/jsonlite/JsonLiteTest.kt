@@ -147,20 +147,20 @@ class JsonLiteTest {
         val rootList = Json.parseAny("""[{"a.b": "hello", "tags": [1, 2]}]""")
         assertEquals("hello", withJson { rootList.str("[0].\"a.b\"") })
         assertEquals(listOf(1, 2), withJson { rootList.list("[0].tags") })
-        assertEquals(3, doc.objs("users").size)
+        assertEquals(3, doc.objList("users").size)
         assertEquals(listOf(8080, 443), doc.findAll("port"))
         assertNull(doc.pick("hosts..port"))
         assertNull(doc.pick("hosts.\"unterminated"))
     }
 
     @Test
-    fun mutateShapeAndDeepCopyIsolation() {
-        val config = shape {
-            "service" to "gateway"
-            """routes."/api/v1.0".timeoutMs""" to 3000
-            "routes['/api/v1.0'].methods[0]" to "GET"
-            "routes['/api/v1.0'].methods[1]" to "POST"
-            "tls.\"min.version\"" to "1.3"
+    fun mutateBuildJsonObjectAndDeepCopyIsolation() {
+        val config = buildJsonObject {
+            "service" set "gateway"
+            """routes."/api/v1.0".timeoutMs""" set 3000
+            "routes['/api/v1.0'].methods[0]" set "GET"
+            "routes['/api/v1.0'].methods[1]" set "POST"
+            "tls.\"min.version\"" set "1.3"
         }
 
         assertEquals(3000, config.pick("""routes."/api/v1.0".timeoutMs"""))
@@ -289,9 +289,9 @@ class JsonLiteTest {
         assertEquals(443, parsed.int(JsonPath.of("hosts", dynamicHost, "port")))
 
         // 4. Root-array putAt / removeAt on MutableList<JMMap>
-        val nodes = mutableListOf(shape { "id" to "n1"; "port" to 8080 })
+        val nodes = mutableListOf(Json.buildObject { "id" set "n1"; "port" set 8080 })
         nodes.putAt("[0].port", 8443)
-        nodes.putAt("[1]", shape { "id" to "n2"; "port" to 443 })
+        nodes.putAt("[1]", Json.buildObject { put("id", "n2"); put("port", 443) })
         nodes.removeAt("[0]")
         assertEquals(1, nodes.size)
         assertEquals("n2", nodes[0].str("id"))

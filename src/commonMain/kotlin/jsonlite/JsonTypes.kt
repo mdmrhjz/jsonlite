@@ -88,17 +88,17 @@ class JsonKey internal constructor(
 }
 
 /**
- * Namespace for universal JSON operations on arbitrary `Any?` values (objects, root arrays,
- * scalars, and mixed structures) without polluting global IDE autocompletion with `Any?` extensions.
+ * Entry point for parsing, building, serializing, streaming, copying, comparing, and diffing JSON.
  *
- * Common JSON-object and object-list operations are also available directly as extensions on
- * [JMap], [JMMap], `List<JMap>`, `MutableList<JMMap>`, and `Sequence<JMap>`.
+ * Provides universal operations on arbitrary `Any?` values (objects, root arrays, scalars, and
+ * mixed structures). Object- and list-focused operations are also available directly as extensions
+ * on [JMap], [JMMap], `List<JMap>`, `MutableList<JMMap>`, and `Sequence<JMap>`.
  */
 object Json {
     /**
      * Parses a JSON string whose top-level value must be a JSON object (`{ ... }`).
      *
-     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and uses hybrid shallow/iterative traversal.
+     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and handles deep nesting safely.
      *
      * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an object.
      */
@@ -179,7 +179,7 @@ object Json {
     /**
      * Parses a JSON string whose top-level value must be a JSON array (`[ ... ]`).
      *
-     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and uses hybrid shallow/iterative traversal.
+     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and handles deep nesting safely.
      *
      * @throws JsonParseException if the input is malformed, exceeds `maxDepth`, or is not an array.
      */
@@ -257,7 +257,7 @@ object Json {
     /**
      * Parses any valid RFC 8259 JSON value (object, array, string, number, boolean, or `null`).
      *
-     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and uses hybrid shallow/iterative traversal.
+     * Accepts an optional leading UTF-8 BOM (`\uFEFF`) and handles deep nesting safely.
      *
      * @throws JsonParseException if the input is malformed or exceeds `maxDepth`.
      */
@@ -483,7 +483,7 @@ object Json {
 
     /**
      * Serializes any JSON-compatible value (maps, lists, sets, sequences, arrays, primitives,
-     * [JsonNumber], or `null`) into a JSON string using a hybrid shallow/iterative, cycle-safe traversal.
+     * [JsonNumber], or `null`) into a JSON string with stack-safe and cycle-safe traversal.
      *
      * Unknown object types fall back to their [toString] representation as JSON strings.
      * Prefer [Double] or [JsonNumber] over [Float] for consistent text across JVM, Native, and JS.
@@ -503,8 +503,7 @@ object Json {
     ): String = serializeJson(value, pretty, indent, sortKeys)
 
     /**
-     * Serializes any JSON-compatible value directly into UTF-8 JSON bytes without building an
-     * intermediate [String], eliminating JVM UTF-16 inflation on non-ASCII payloads.
+     * Serializes any JSON-compatible value directly into UTF-8 JSON bytes.
      *
      * Produces output byte-for-byte identical to `Json.stringify(value, pretty, indent, sortKeys).encodeToByteArray()`.
      *
@@ -548,8 +547,7 @@ object Json {
     }
 
     /**
-     * Streams any JSON-compatible value directly into [out] without allocating an intermediate
-     * JSON [String], using a hybrid shallow/iterative, cycle-safe traversal.
+     * Streams any JSON-compatible value directly into [out] without buffering a full JSON [String].
      *
      * When targeting a [StringBuilder] for large payloads, pass an initial capacity when
      * constructing the builder to avoid buffer reallocations.
@@ -635,6 +633,37 @@ object Json {
         out: (bytes: ByteArray, offset: Int, length: Int) -> Unit
     ) {
         writeJsonLinesToUtf8Sink(values.iterator(), sortKeys, out)
+    }
+
+    /**
+     * Builds a mutable JSON object ([JMMap]) using path-based assignments.
+     *
+     * Nested objects and arrays are created automatically from path segments. Entries can be added
+     * with `put` / `putIfNotNull` or the infix shorthands `set` / `setIfNotNull`, using either
+     * `String` paths or compiled [JsonPath] instances. [JsonObjectBuilder] also implements
+     * [JsonScope] for querying untyped JSON values directly inside [block].
+     *
+     * ```kotlin
+     * val config = Json.buildObject {
+     *     "service" set "gateway"
+     *     "tls.minVersion" set "1.3"
+     *     putIfNotNull("region", region)
+     * }
+     * ```
+     *
+     * Also available as top-level [buildJsonObject].
+     *
+     * @param deepCopy When `true`, deeply copies every assigned value via [Json.copy] so nested
+     * containers never share state with existing documents. Defaults to `false`.
+     * @return A newly constructed mutable JSON object preserving insertion order.
+     */
+    inline fun buildObject(
+        deepCopy: Boolean = false,
+        block: JsonObjectBuilder.() -> Unit
+    ): JMMap {
+        val builder = JsonObjectBuilder(deepCopy)
+        builder.block()
+        return builder.build()
     }
 
     /**

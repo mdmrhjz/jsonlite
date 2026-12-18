@@ -393,13 +393,13 @@ class JsonSerializerTest {
         )
 
         // Direct wire round-trip: JMap -> toJsonBytes() -> Json.parseObject(bytes)
-        val wireDoc: JMap = shape {
-            "user.name" to "Ada Lovelace 🚀"
-            "user.locale" to "ar-KW / العربية"
-            "metrics.counts" to listOf<Any>(0, -1, 42, 9_007_199_254_740_993L)
-            "flags.active" to true
-            "flags.deleted" to false
-            "flags.note" to null
+        val wireDoc: JMap = buildJsonObject {
+            "user.name" set "Ada Lovelace 🚀"
+            "user.locale" set "ar-KW / العربية"
+            "metrics.counts" set listOf<Any>(0, -1, 42, 9_007_199_254_740_993L)
+            "flags.active" set true
+            "flags.deleted" set false
+            "flags.note" set null
         }
         val wireBytes = wireDoc.toJsonBytes(sortKeys = true)
         assertEquals(wireDoc, Json.parseObject(wireBytes))

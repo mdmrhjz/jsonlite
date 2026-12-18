@@ -474,17 +474,16 @@ private fun deepCopyIterative(
 }
 
 /**
- * Atomically writes [value] at the given [path], automatically creating missing intermediate
- * maps and padding lists with `null` for positive out-of-range indices (up to [MAX_LIST_PADDING]).
+ * Atomically writes [value] at [path], creating missing intermediate maps and padding lists with
+ * `null` for positive out-of-range indices (up to [MAX_LIST_PADDING]).
  *
- * The entire path is validated before any container is mutated: if a type conflict, negative
- * index underflow, or padding-limit violation occurs, the document remains completely unchanged.
- * Nested read-only `List`/`Map` containers (such as `listOf(...)` or `mapOf(...)` placed via
- * `shape(deepCopy = false)`) are transparently promoted to mutable copies on write.
+ * The entire path is validated before any container is mutated: if a conflict, negative-index
+ * underflow, or padding-limit error occurs, the document remains unchanged. Nested read-only
+ * `List` and `Map` containers are promoted to mutable copies on write.
  *
- * @throws IllegalArgumentException if [path] is invalid or list padding exceeds the safety limit.
- * @throws IllegalStateException if an intermediate non-null value conflicts with the required container type
- * or if the receiver map itself is read-only.
+ * @throws IllegalArgumentException if [path] is invalid or list padding exceeds [MAX_LIST_PADDING].
+ * @throws IllegalStateException if an intermediate non-null value conflicts with the required
+ * container type, or if this map is read-only.
  * @throws IndexOutOfBoundsException if a negative list index underflows below `0`.
  */
 fun JMMap.putAt(path: String, value: Any?) {
@@ -504,16 +503,15 @@ fun JMMap.putAt(path: String, value: Any?) {
 }
 
 /**
- * Atomically writes [value] at the pre-compiled [path] without re-lexing the path string.
+ * Atomically writes [value] at the pre-compiled [path].
  *
- * Mirrors `JMMap.putAt(String, Any?)` semantics identically: rejects read-only wildcard, slice,
- * and multi-index paths, requires a leading map key, validates the full path upfront, and
- * transparently promotes nested read-only containers on write.
+ * Follows the same rules as `JMMap.putAt(String, Any?)`, validating the full path before mutating
+ * and promoting nested read-only containers on write.
  *
- * @throws IllegalArgumentException if [path] contains wildcards/slices/multi-indices, does not
- * start with a map key, or list padding exceeds the safety limit.
+ * @throws IllegalArgumentException if [path] contains wildcards, slices, or multi-indices, does not
+ * start with a map key, or list padding exceeds [MAX_LIST_PADDING].
  * @throws IllegalStateException if an intermediate non-null value conflicts with the required
- * container type or if the receiver map itself is read-only.
+ * container type, or if this map is read-only.
  * @throws IndexOutOfBoundsException if a negative list index underflows below `0`.
  */
 fun JMMap.putAt(path: JsonPath, value: Any?) {
@@ -565,9 +563,9 @@ fun MutableList<JMMap>.putAt(path: String, value: Any?) {
 }
 
 /**
- * Atomically writes [value] at the pre-compiled root-array [path] without re-lexing the path string.
+ * Atomically writes [value] at the pre-compiled root-array [path].
  *
- * Mirrors `MutableList<JMMap>.putAt(String, Any?)` semantics identically.
+ * Follows the same rules as `MutableList<JMMap>.putAt(String, Any?)`.
  *
  * @throws IllegalArgumentException if [path] contains wildcards/slices/multi-indices or does not
  * start with an index.
@@ -836,8 +834,8 @@ fun JMMap.removeAt(path: String) {
 }
 
 /**
- * Removes the key or list element at the pre-compiled [path] if it exists without re-lexing;
- * otherwise does nothing. Mirrors `JMMap.removeAt(String)` semantics identically.
+ * Removes the key or list element at the pre-compiled [path] if it exists; otherwise does nothing.
+ * Follows the same rules as `JMMap.removeAt(String)`.
  *
  * @throws IllegalArgumentException if [path] contains wildcards/slices/multi-indices or does not
  * start with a map key.
@@ -877,8 +875,8 @@ fun MutableList<JMMap>.removeAt(path: String) {
 }
 
 /**
- * Removes the element or nested field at the pre-compiled root-array [path] if it exists without
- * re-lexing; otherwise does nothing. Mirrors `MutableList<JMMap>.removeAt(String)` semantics identically.
+ * Removes the element or nested field at the pre-compiled root-array [path] if it exists;
+ * otherwise does nothing. Follows the same rules as `MutableList<JMMap>.removeAt(String)`.
  *
  * @throws IllegalArgumentException if [path] contains wildcards/slices/multi-indices or does not
  * start with an index.
@@ -1026,25 +1024,20 @@ private class MergeFrame(
 )
 
 /**
- * Performs a deep override merge of [override] onto this map using hybrid shallow recursion (`< 64`)
- * with heap-stack fallback, cycle detection, and [MAX_TRAVERSAL_DEPTH] enforcement.
- *
- * This is a deep override merge (not RFC 7396 JSON Merge Patch): when [ignoreNulls] is `false`,
- * `null` entries in [override] write explicit `null` values rather than deleting keys.
+ * Performs a stack-safe, cycle-safe deep override merge of [override] onto this map.
  *
  * - Nested maps present in both maps are merged recursively.
- * - All other values (primitives, lists, and explicit `null`s when [ignoreNulls] is `false`)
- *   from [override] replace values in this map.
- * - Neither the receiver nor [override] is ever mutated.
+ * - Lists, scalars, and explicit `null` values (when [ignoreNulls] is `false`) from [override]
+ *   replace existing values in this map rather than deleting keys (not RFC 7396 JSON Merge Patch).
+ * - Neither this map nor [override] is mutated.
  *
  * @param override Patch map whose entries take precedence over this map.
- * @param ignoreNulls When `true`, skips every `null` map entry in [override] at every map nesting
- * depth (preserving existing keys in this map and omitting `null` fields from newly introduced
- * nested maps), while leaving `null` elements inside lists untouched. Defaults to `false`.
- * @param deepCopy When `true` (default, unlike [shape], because merging combines two existing
- * documents), all containers from both maps are deeply copied so mutating the result never aliases
- * either input. When `false`, only the root map and merged/filtered map branches are shallow-cloned
- * so untouched subtrees and non-map values are shared by reference.
+ * @param ignoreNulls When `true`, skips `null` map entries in [override] at every nesting depth
+ * (preserving existing keys and omitting `null` fields from newly added nested maps), while
+ * keeping `null` elements inside lists intact. Defaults to `false`.
+ * @param deepCopy When `true` (default), deeply copies all containers from both maps so mutating
+ * the result never aliases either input. When `false`, shallow-clones only the root and merged or
+ * filtered map branches, sharing untouched subtrees by reference.
  * @throws IllegalArgumentException if a circular reference or [MAX_TRAVERSAL_DEPTH] is exceeded.
  */
 fun JMap.mergeWith(

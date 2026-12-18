@@ -8,11 +8,11 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * Contract test suite for `shape`, atomic `putAt`/`removeAt`, `deepCopy`/`Json.copy`, and `mergeWith`:
+ * Contract test suite for `buildJsonObject`/`Json.buildObject`, atomic `putAt`/`removeAt`, `deepCopy`/`Json.copy`, and `mergeWith`:
  * - Pre-validated atomic `putAt`/`removeAt` on `JMMap` & `MutableList<JMMap>` (`String` and compiled `JsonPath`)
  * - Container conflict guards, list-padding caps, negative indices, and nested read-only container promotion
  * - Isolated `deepCopy` / `Json.copy` across arrays, sets, shared siblings, and depth-64 handoffs
- * - Hybrid `mergeWith` (`ignoreNulls`, `deepCopy`, cycle & depth protection) and `shape` DSL
+ * - Hybrid `mergeWith` (`ignoreNulls`, `deepCopy`, cycle & depth protection) and `JsonObjectBuilder` DSL (`put`/`set`)
  */
 @Suppress("UNCHECKED_CAST")
 class JsonMutateAndBuilderTest {
@@ -116,9 +116,9 @@ class JsonMutateAndBuilderTest {
     @Test
     fun putAtAndRemoveAtHandleReadOnlyNestedContainersAtomically() {
         val readOnlyNested = mapOf("m" to mapOf("items" to listOf("x")))
-        val doc = shape {
-            "tags" to listOf("a")
-            "nested" to readOnlyNested
+        val doc = buildJsonObject {
+            "tags" set listOf("a")
+            "nested" set readOnlyNested
         }
 
         // Failed writes against read-only containers must still fail atomically before any mutation
@@ -149,35 +149,35 @@ class JsonMutateAndBuilderTest {
         assertFailsWith<IllegalStateException> { readOnlyRootMap.removeAt("a") }
 
         val readOnlyRootList: MutableList<JMMap> = object : AbstractMutableList<JMMap>() {
-            private val backing = listOf(shape { "id" to "n1" })
+            private val backing = listOf(buildJsonObject { "id" set "n1" })
             override val size: Int get() = backing.size
             override fun get(index: Int): JMMap = backing[index]
             override fun add(index: Int, element: JMMap) = throw UnsupportedOperationException("read-only")
             override fun removeAt(index: Int): JMMap = throw UnsupportedOperationException("read-only")
             override fun set(index: Int, element: JMMap): JMMap = throw UnsupportedOperationException("read-only")
         }
-        assertFailsWith<IllegalStateException> { readOnlyRootList.putAt("[0]", shape { "id" to "n2" }) }
-        assertFailsWith<IllegalStateException> { readOnlyRootList.putAt("[1]", shape { "id" to "n2" }) }
+        assertFailsWith<IllegalStateException> { readOnlyRootList.putAt("[0]", buildJsonObject { "id" set "n2" }) }
+        assertFailsWith<IllegalStateException> { readOnlyRootList.putAt("[1]", buildJsonObject { "id" set "n2" }) }
         assertFailsWith<IllegalStateException> { readOnlyRootList.removeAt("[0]") }
 
         // Mutable Kotlin AbstractMutableList<JMMap> subclass appends via add(value) without hitting add(null) NPE
         val customMutableRootList: MutableList<JMMap> = object : AbstractMutableList<JMMap>() {
-            private val backing = mutableListOf(shape { "id" to "n1" })
+            private val backing = mutableListOf(buildJsonObject { "id" set "n1" })
             override val size: Int get() = backing.size
             override fun get(index: Int): JMMap = backing[index]
             override fun add(index: Int, element: JMMap) = backing.add(index, element)
             override fun removeAt(index: Int): JMMap = backing.removeAt(index)
             override fun set(index: Int, element: JMMap): JMMap = backing.set(index, element)
         }
-        customMutableRootList.putAt("[1]", shape { "id" to "n2" })
+        customMutableRootList.putAt("[1]", buildJsonObject { "id" set "n2" })
         assertEquals(listOf("n1", "n2"), customMutableRootList.map { it.str("id") })
     }
 
     @Test
     fun mutableObjectListPutAtAndRemoveAtEnforceStrictRootGuards() {
         val nodes: MutableList<JMMap> = mutableListOf(
-            shape { "id" to "n1"; "port" to 8080; "tags" to mutableListOf("a", "b") },
-            shape { "id" to "n2"; "port" to 8080 }
+            buildJsonObject { "id" set "n1"; "port" set 8080; "tags" set mutableListOf("a", "b") },
+            buildJsonObject { "id" set "n2"; "port" set 8080 }
         )
 
         // Nested updates, negative root index, nested list auto-padding, and depth-0 append/replace
@@ -198,7 +198,7 @@ class JsonMutateAndBuilderTest {
         assertFailsWith<IllegalStateException> { nodes.putAt("[0]", "not-an-object") }
         assertFailsWith<IllegalStateException> { nodes.putAt("[0]", null) }
         assertFailsWith<IllegalStateException> { nodes.putAt("[3]", 123) }
-        assertFailsWith<IndexOutOfBoundsException> { nodes.putAt("[5]", shape { "id" to "gap" }) }
+        assertFailsWith<IndexOutOfBoundsException> { nodes.putAt("[5]", buildJsonObject { "id" set "gap" }) }
         assertFailsWith<IndexOutOfBoundsException> { nodes.putAt("[3].port", 80) }
         assertFailsWith<IndexOutOfBoundsException> { nodes.putAt("[-5].port", 80) }
         assertFailsWith<IllegalArgumentException> { nodes.putAt("key", 1) }
@@ -207,7 +207,7 @@ class JsonMutateAndBuilderTest {
         assertEquals(snap, nodes.toJsonString())
 
         // Depth-0 negative index replacement & nested/missing removeAt no-op
-        nodes.putAt("[-1]", shape { "id" to "n3-replaced"; "port" to 8443 })
+        nodes.putAt("[-1]", buildJsonObject { "id" set "n3-replaced"; "port" set 8443 })
         assertEquals("n3-replaced", nodes[2].str("id"))
         nodes.removeAt("[0].missing") // missing nested key is a safe no-op
         assertEquals(8443, nodes[0].int("port"))
@@ -220,7 +220,7 @@ class JsonMutateAndBuilderTest {
     }
 
     @Test
-    fun compiledJsonPathWorksInPutAtRemoveAtAndShape() {
+    fun compiledJsonPathWorksInPutAtRemoveAtAndBuildJsonObject() {
         val hostPort = JsonPath.compile("""hosts."192.168.1.1".port""")
         val firstTag = JsonPath.compile("tags[0]")
         val lastTag = JsonPath.compile("tags[-1]")
@@ -229,20 +229,24 @@ class JsonMutateAndBuilderTest {
         val rootIdx = JsonPath.compile("[0].port")
         val rootElem = JsonPath.compile("[1]")
 
-        // 1. shape { } with compiled JsonPath
+        // 1. buildJsonObject { } with compiled JsonPath (infix set/setIfNotNull + regular put/putIfNotNull)
         val sharedList = mutableListOf("a", "b")
-        val doc = shape(deepCopy = true) {
-            simpleKey to "gateway"
-            hostPort to 8080
-            firstTag to "edge"
-            JsonPath.compile("optional") toIfNotNull null
-            JsonPath.compile("copied") to sharedList
+        val doc = buildJsonObject(deepCopy = true) {
+            simpleKey set "gateway"
+            hostPort set 8080
+            firstTag set "edge"
+            JsonPath.compile("optional") setIfNotNull null
+            putIfNotNull(JsonPath.compile("optionalPut"), null)
+            put(JsonPath.compile("copied"), sharedList)
+            putIfNotNull(JsonPath.compile("kept"), "yes")
         }
         sharedList.add("mutated")
         assertEquals("gateway", doc.str("service"))
         assertEquals(8080, hostPort.int(doc))
         assertEquals(listOf("edge"), doc.strList("tags"))
         assertFalse(doc.containsPath("optional"))
+        assertFalse(doc.containsPath("optionalPut"))
+        assertEquals("yes", doc.str("kept"))
         assertEquals(listOf("a", "b"), doc.strList("copied"))
 
         // 2. JMMap.putAt & removeAt with compiled JsonPath
@@ -265,15 +269,15 @@ class JsonMutateAndBuilderTest {
         assertFailsWith<IllegalArgumentException> { doc.removeAt(rootIdx) }
 
         // 3. MutableList<JMMap>.putAt & removeAt with compiled JsonPath
-        val nodes = mutableListOf(shape { "id" to "n1"; "port" to 8080 })
+        val nodes = mutableListOf(buildJsonObject { "id" set "n1"; "port" set 8080 })
         nodes.putAt(rootIdx, 9443)
-        nodes.putAt(rootElem, shape { "id" to "n2"; "port" to 443 })
+        nodes.putAt(rootElem, buildJsonObject { "id" set "n2"; "port" set 443 })
         assertEquals(9443, nodes[0].int("port"))
         assertEquals("n2", nodes[1].str("id"))
 
         // Rejects non-map root write, null-padding gap, and key-leading paths on MutableList<JMMap>
         assertFailsWith<IllegalStateException> { nodes.putAt(rootElem, "not-a-map") }
-        assertFailsWith<IndexOutOfBoundsException> { nodes.putAt(JsonPath.compile("[5]"), shape { "id" to "n5" }) }
+        assertFailsWith<IndexOutOfBoundsException> { nodes.putAt(JsonPath.compile("[5]"), buildJsonObject { "id" set "n5" }) }
         assertFailsWith<IllegalArgumentException> { nodes.putAt(simpleKey, "x") }
         assertFailsWith<IllegalArgumentException> { nodes.removeAt(simpleKey) }
         assertFailsWith<IllegalArgumentException> { nodes.removeAt(wildcard) }
@@ -285,7 +289,7 @@ class JsonMutateAndBuilderTest {
     }
 
     @Test
-    fun deepCopyIsolationAndShape() {
+    fun deepCopyIsolationAndBuildJsonObject() {
         val src = Json.parseObject("""{"m":{"k":[1,{"z":1}]},"l":[[1],[2]],"n":null}""")
         val c = src.deepCopy()
         assertEquals(src, c)
@@ -299,17 +303,17 @@ class JsonMutateAndBuilderTest {
         (fromImmutable["a"] as MutableList<Any?>).add(2)
         assertEquals(listOf(1, 2), fromImmutable["a"])
 
-        val s = shape {
-            "a.b" to 1
-            "a.c[1]" to 2
-            "a.b" to 3
-            "skip" toIfNotNull null
-            "keep" toIfNotNull 9
+        val s = buildJsonObject {
+            "a.b" set 1
+            "a.c[1]" set 2
+            "a.b" set 3
+            "skip" setIfNotNull null
+            "keep" setIfNotNull 9
         }
         assertEquals(Json.parseObject("""{"a":{"b":3,"c":[null,2]},"keep":9}"""), s)
 
-        val isolated = shape(deepCopy = true) {
-            "m" to src["m"]
+        val isolated = buildJsonObject(deepCopy = true) {
+            "m" set src["m"]
         }
         (isolated.pick("m.k") as MutableList<Any?>).add(777)
         assertEquals(listOf(1, mapOf("z" to 1)), src.pick("m.k"))
@@ -522,21 +526,21 @@ class JsonMutateAndBuilderTest {
         assertFailsWith<IllegalArgumentException> { emptyMap<String, Any?>().mergeWith(cycOver, ignoreNulls = true) }
 
         // 2. Lazy depth-0/1 -> depth-2 transition & unwind in ShallowDiffer / ShallowSerializer / deepCopy
-        val shallowDepth2Left = shape { "a.b" to 1 }
-        val shallowDepth2Right = shape { "a.b" to 2 }
+        val shallowDepth2Left = buildJsonObject { "a.b" set 1 }
+        val shallowDepth2Right = buildJsonObject { "a.b" set 2 }
         assertEquals(listOf(JsonDiff("a.b", DiffKind.CHANGED, 1, 2)), shallowDepth2Left.diff(shallowDepth2Right))
 
-        val mixedDepthLeft = shape {
-            "flat" to 1
-            "deep.a.b" to 10
-            "afterDeep" to 2
-            "arr" to listOf(shape { "x" to 1 })
+        val mixedDepthLeft = buildJsonObject {
+            "flat" set 1
+            "deep.a.b" set 10
+            "afterDeep" set 2
+            "arr" set listOf(buildJsonObject { "x" set 1 })
         }
-        val mixedDepthRight = shape {
-            "flat" to 100
-            "deep.a.b" to 20
-            "afterDeep" to 200
-            "arr" to listOf(shape { "x" to 2 })
+        val mixedDepthRight = buildJsonObject {
+            "flat" set 100
+            "deep.a.b" set 20
+            "afterDeep" set 200
+            "arr" set listOf(buildJsonObject { "x" set 2 })
         }
         val diffs = mixedDepthLeft.diff(mixedDepthRight, ListDiffMode.INDEX)
         assertEquals(
@@ -570,8 +574,8 @@ class JsonMutateAndBuilderTest {
             assertEquals(expected, got)
         }
 
-        verifyIterator(doc.objs("raObjs").iterator(), listOf(mapOf("id" to 1), mapOf("id" to 2)))
-        verifyIterator(doc.objs("seqObjs").iterator(), listOf(mapOf("id" to 3)))
+        verifyIterator(doc.objList("raObjs").iterator(), listOf(mapOf("id" to 1), mapOf("id" to 2)))
+        verifyIterator(doc.objList("seqObjs").iterator(), listOf(mapOf("id" to 3)))
         verifyIterator(doc.intList("raInts").iterator(), listOf(10, 20))
         verifyIterator(doc.intList("seqInts").iterator(), listOf(30))
         verifyIterator(doc.intMap("dict").entries.iterator().let { eIt ->
@@ -583,16 +587,18 @@ class JsonMutateAndBuilderTest {
     }
 
     @Test
-    fun shapeSupportsDeepCopyAndImplicitJsonScope() {
+    fun buildJsonObjectAndJsonBuildObjectSupportPutSetDeepCopyJsonScopeAndPairs() {
         val untypedRoot: Any? = Json.parseAny(
             """{"meta":{"source":"webhook"},"tags":["a","b"],"items":[{"id":1,"hot":true},{"id":2,"hot":false}]}"""
         )
 
-        val built = shape(deepCopy = true) {
-            "source" to untypedRoot.str("meta.source")
-            "tags" to untypedRoot.list("tags")
-            "missing" toIfNotNull untypedRoot.str("nope")
-            "hotIds" to untypedRoot.objs("items").asSequence()
+        val built = buildJsonObject(deepCopy = true) {
+            "source" set untypedRoot.str("meta.source")
+            put("tags", untypedRoot.list("tags"))
+            "missing" setIfNotNull untypedRoot.str("nope")
+            putIfNotNull("missingPut", untypedRoot.str("nope"))
+            putIfNotNull("presentPut", "ok")
+            "hotIds" set untypedRoot.objList("items").asSequence()
                 .filter { it.bool("hot") == true }
                 .map { it.int("id") }
                 .toList()
@@ -601,7 +607,9 @@ class JsonMutateAndBuilderTest {
         assertEquals("webhook", built.str("source"))
         assertEquals(listOf("a", "b"), built.list("tags"))
         assertEquals(listOf(1), built.list("hotIds"))
+        assertEquals("ok", built.str("presentPut"))
         assertFalse(built.containsKey("missing"))
+        assertFalse(built.containsKey("missingPut"))
 
         // Mutating built["tags"] must not mutate untypedRoot["tags"]
         (built["tags"] as MutableList<Any?>).add("c")
@@ -609,7 +617,39 @@ class JsonMutateAndBuilderTest {
 
         // Default deepCopy = false keeps zero-overhead reference sharing when desired
         val sharedList = arrayListOf<Any?>("x")
-        val fast = shape { "list" to sharedList }
+        val fast = Json.buildObject { put("list", sharedList) }
         assertTrue(fast["list"] === sharedList)
+
+        // Standard kotlin.to (Pair) works naturally inside buildJsonObject / Json.buildObject
+        val withPairs = Json.buildObject {
+            val inlineMap = mapOf("a" to 1, "b" to 2)
+            val pairList: List<Pair<String, Int>> = listOf("x" to 10, "y" to 20)
+            "nestedMap" set inlineMap
+            put("pairCount", pairList.size)
+            put("firstPairKey", pairList[0].first)
+        }
+        assertEquals(setOf("nestedMap", "pairCount", "firstPairKey"), withPairs.keys)
+        assertFalse(withPairs.containsKey("a"))
+        assertFalse(withPairs.containsKey("x"))
+        assertEquals(1, withPairs.int("nestedMap.a"))
+        assertEquals(2, withPairs.int("nestedMap.b"))
+        assertEquals(2, withPairs.int("pairCount"))
+        assertEquals("x", withPairs.str("firstPairKey"))
+
+        // Non-local return works naturally because buildJsonObject / Json.buildObject are inline
+        fun maybeBuild(input: String?): JMMap? = buildJsonObject {
+            val nonNull = input ?: return null
+            "value" set nonNull
+        }
+        assertNull(maybeBuild(null))
+        assertEquals("ready", maybeBuild("ready")?.str("value"))
+
+        // Direct JsonObjectBuilder imperative usage
+        val direct = JsonObjectBuilder().apply {
+            put("service", "auth")
+            "ports[0]" set 443
+            putIfNotNull("note", null)
+        }.build()
+        assertEquals(Json.parseObject("""{"service":"auth","ports":[443]}"""), direct)
     }
 }

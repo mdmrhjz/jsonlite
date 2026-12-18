@@ -622,10 +622,10 @@ class JsonNumberTest {
     @Test
     fun exactSumsAreLosslessAndNullSafe() {
         val doc = companyFixture()
-        val totalPayroll = doc.objs("users").sumExact("salary")
+        val totalPayroll = doc.objList("users").sumExact("salary")
         assertTrue(totalPayroll.numericallyEquals(JsonNumber("695001.6")), "got ${totalPayroll.raw}")
 
-        val orderTotalSeq = doc.objs("orders").asSequence().sumExactOf { it.num("amount") }
+        val orderTotalSeq = doc.objList("orders").asSequence().sumExactOf { it.num("amount") }
         assertTrue(orderTotalSeq.numericallyEquals(JsonNumber("42.6")), "got ${orderTotalSeq.raw}")
 
         val tenths = List<JMap>(10) { mapOf("v" to 0.1) }

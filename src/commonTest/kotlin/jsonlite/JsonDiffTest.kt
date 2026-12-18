@@ -376,12 +376,12 @@ class JsonDiffTest {
     fun rootArrayAndArbitraryValueDiffAndApplyDiffRoundTrip() {
         // 1. Typed List<JMap>.diff + MutableList<JMMap>.applyDiff with JsonScope matchBy
         val beforeNodes: List<JMap> = listOf(
-            shape { "meta.id" to "n1"; "port" to 8080; "tags" to mutableListOf("a", "b") },
-            shape { "meta.id" to "n2"; "port" to 8080; "tags" to mutableListOf("c") }
+            buildJsonObject { "meta.id" set "n1"; "port" set 8080; "tags" set mutableListOf("a", "b") },
+            buildJsonObject { "meta.id" set "n2"; "port" set 8080; "tags" set mutableListOf("c") }
         )
         val afterNodes: List<JMap> = listOf(
-            shape { "meta.id" to "n0"; "port" to 80; "tags" to mutableListOf("edge") },
-            shape { "meta.id" to "n1"; "port" to 8443; "tags" to mutableListOf("a") }
+            buildJsonObject { "meta.id" set "n0"; "port" set 80; "tags" set mutableListOf("edge") },
+            buildJsonObject { "meta.id" set "n1"; "port" set 8443; "tags" set mutableListOf("a") }
         )
 
         val lcsDiffs = beforeNodes.diff(afterNodes, ListDiffMode.LCS) { it.str("meta.id") }
@@ -407,7 +407,7 @@ class JsonDiffTest {
             typedTarget.applyDiff(listOf(JsonDiff("[0]", DiffKind.CHANGED, null, 123)))
         }
         assertFailsWith<IndexOutOfBoundsException> {
-            typedTarget.applyDiff(listOf(JsonDiff("[5]", DiffKind.ADDED, null, shape { "meta.id" to "gap" })))
+            typedTarget.applyDiff(listOf(JsonDiff("[5]", DiffKind.ADDED, null, buildJsonObject { "meta.id" set "gap" })))
         }
         assertFailsWith<IndexOutOfBoundsException> {
             typedTarget.applyDiff(listOf(JsonDiff("[5].port", DiffKind.ADDED, null, 8080)))
@@ -514,7 +514,7 @@ class JsonDiffTest {
             listOf(
                 JsonDiff("items[2].extra", DiffKind.ADDED, null, true),
                 JsonDiff("items[1].v", DiffKind.CHANGED, "old", "new"),
-                JsonDiff("items[0]", DiffKind.INSERTED, null, shape { "id" to 0; "v" to "head" }),
+                JsonDiff("items[0]", DiffKind.INSERTED, null, buildJsonObject { "id" set 0; "v" set "head" }),
                 JsonDiff("items[2]", DiffKind.REMOVED, null, null)
             )
         )
@@ -723,16 +723,16 @@ class JsonDiffTest {
         assertEquals(499, withJson { reparsedSkewed.int("[500].id") })
 
         // 4. LCS diff equal-list fast path preserves exact diffs on equal vs modified nested lists
-        val before = shape {
-            "items" to listOf(
-                shape { "id" to 1; "tags" to listOf("a", "b"); "codes" to listOf(10, 20) },
-                shape { "id" to 2; "tags" to listOf("c", "d"); "codes" to listOf(30) }
+        val before = buildJsonObject {
+            "items" set listOf(
+                buildJsonObject { "id" set 1; "tags" set listOf("a", "b"); "codes" set listOf(10, 20) },
+                buildJsonObject { "id" set 2; "tags" set listOf("c", "d"); "codes" set listOf(30) }
             )
         }
-        val after = shape {
-            "items" to listOf(
-                shape { "id" to 1; "tags" to listOf("a", "b"); "codes" to listOf(10L, JsonNumber("20.0")) },
-                shape { "id" to 2; "tags" to listOf("c", "x", "d"); "codes" to listOf(30) }
+        val after = buildJsonObject {
+            "items" set listOf(
+                buildJsonObject { "id" set 1; "tags" set listOf("a", "b"); "codes" set listOf(10L, JsonNumber("20.0")) },
+                buildJsonObject { "id" set 2; "tags" set listOf("c", "x", "d"); "codes" set listOf(30) }
             )
         }
         val diffs = before.diff(after, ListDiffMode.LCS) { it["id"] }

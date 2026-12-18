@@ -64,7 +64,7 @@ val host: JMap?    = doc.obj("hosts['10.0.0.1']")            // nested object wi
 val tags: List<String> = doc.strList("tags")                 // ["edge", "prod"]
 val hostMap: Map<String, JMap> = doc.objMap("hosts")         // O(1) dictionary lookup
 
-val activeTotal = doc.objs("items").asSequence()
+val activeTotal = doc.objList("items").asSequence()
     .filter { it.bool("active") == true }
     .sumExact("price")                                       // JsonNumber("19.95")
 ```
@@ -75,26 +75,26 @@ For a **root array** or untyped **`Any?`**, wrap reads in `withJson { ... }`:
 val items = Json.parseArray("""[{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}]""")
 
 val firstName = withJson { items.str("[0].name") }           // "Ada"
-val allNames  = withJson { items.objs().mapNotNull { it.str("name") } }
+val allNames  = withJson { items.objList().mapNotNull { it.str("name") } }
 ```
 
 ---
 
 ## 3. Build, Mutate & Merge
 
-Use `shape { ... }` to construct nested JSON with flat paths, `putAt`/`removeAt` for atomic in-place edits, and `mergeWith` to layer configs safely.
+Use `buildJsonObject { ... }` (or `Json.buildObject { ... }`) to construct nested JSON with flat paths, `putAt`/`removeAt` for atomic in-place edits, and `mergeWith` to layer configs safely.
 
 ```kotlin
-val base = shape {
-    "service" to "gateway"
-    "tls.minVersion" to "1.2"
-    "routes['/api/v1'].timeoutMs" to 3000
-    "optionalTag" toIfNotNull null    // omitted automatically when null
+val base = buildJsonObject {
+    "service" set "gateway"
+    "tls.minVersion" set "1.2"
+    "routes['/api/v1'].timeoutMs" set 3000
+    "optionalTag" setIfNotNull null    // omitted automatically when null
 }
 
 // Deep override merge (isolated deepCopy = true by default; neither input is mutated)
 val prod = base.mergeWith(
-    override = shape { "tls.minVersion" to "1.3"; "tls.debug" to null },
+    override = buildJsonObject { "tls.minVersion" set "1.3"; "tls.debug" set null },
     ignoreNulls = true
 )
 
@@ -142,11 +142,11 @@ prod.writeJsonBytesTo(sortKeys = true) { chunk, offset, length ->
 | Stream NDJSON logs                         | `Json.parseObjectLines(lines)` / `toJsonLines()` / `writeJsonLinesBytesTo`          |
 | Read a single field                        | `doc.str("a.b[0]")`, `int`, `long`, `dbl`, `num`, `bool`, `obj`, `list`             |
 | Check missing vs. explicit `null`          | `doc.containsPath("a.b")` / `JsonPath.compile("a.b").exists(doc)`                   |
-| Iterate array of objects or scalars        | `doc.objs("items")`, `doc.strList("tags")`, `doc.numList("prices")`                 |
+| Iterate array of objects or scalars        | `doc.objList("items")`, `doc.strList("tags")`, `doc.numList("prices")`              |
 | Iterate keyed dictionary objects           | `doc.objMap("services")`, `doc.strMap("env")`, `doc.numMap("costs")`                |
 | Build path from untrusted/dynamic key      | `JsonPath.of("hosts", ip, "port")` / `JsonPath.quote(key)`                          |
 | Reuse a complex path in a loop             | `JsonPath.compile("""hosts."10.0.0.1".port""")`                                     |
-| Build or reshape an object                 | `shape(deepCopy = true) { "a.b" to value }`                                         |
+| Build or reshape an object                 | `buildJsonObject(deepCopy = true) { "a.b" set value }`                              |
 | Edit or merge safely                       | `putAt`, `removeAt`, `deepCopy()`, `mergeWith(override, ignoreNulls)`               |
 | Diff & patch lists with moves/inserts      | `before.diff(after, ListDiffMode.LCS) { it["id"] }` + `applyDiff(diffs)`            |
 | Join two JSON arrays                       | `leftSeq.innerJoin(rightSeq, "cid", "id", asKey = "cust")` (`leftJoin` for outer)   |

@@ -6,7 +6,7 @@ package jsonlite
 // -----------------------------------------------------------------------------
 
 /**
- * Serializes this JSON object into a JSON string using a hybrid shallow/iterative, cycle-safe traversal.
+ * Serializes this JSON object into a JSON string with stack-safe and cycle-safe traversal.
  *
  * Unknown object types fall back to their [toString] representation as JSON strings.
  * Prefer [Double] or [JsonNumber] over [Float] for identical text across JVM, Native, and JS.

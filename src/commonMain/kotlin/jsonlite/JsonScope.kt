@@ -1,14 +1,12 @@
 package jsonlite
 
 /**
- * Opt-in read-only scope providing path navigation, typed accessors, collection views, and lazy
- * tree walking on nullable `Any?` values (such as [Json.parseAny] or [Json.parseArray] results)
- * without polluting global IDE autocompletion.
+ * Opt-in read-only scope providing path navigation, typed readers, collection views, and lazy
+ * tree walking on nullable `Any?` values (such as [Json.parseAny] or [Json.parseArray] results).
  *
- * JSON-object extensions on [JMap] are available directly at top level; [ShapeBuilder], join key
+ * Extensions on [JMap] are available directly at top level; [JsonObjectBuilder], join key
  * extractors, and [diff] `matchBy` lambdas inherit [JsonScope] automatically.
  *
- * Example:
  * ```kotlin
  * val root = Json.parseArray("""[{"user": {"name": "Ada"}}]""")
  * val name = withJson { root.str("[0].user.name") } // "Ada"
@@ -73,7 +71,7 @@ interface JsonScope {
      * Returns a live read-only [List] view of all JSON object maps in the list at [path],
      * skipping non-map elements. Defaults to `""` (this root list).
      */
-    fun Any?.objs(path: String = ""): List<JMap> = evalObjs(this, path)
+    fun Any?.objList(path: String = ""): List<JMap> = evalObjList(this, path)
 
     /** Returns a live read-only [List] view of all [String] elements at [path] (defaults to `""`). */
     fun Any?.strList(path: String = ""): List<String> = evalStrList(this, path)

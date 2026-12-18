@@ -11,7 +11,7 @@ import kotlin.test.assertTrue
 /**
  * Contract test suite for path evaluation, compiled `JsonPath`, typed readers, views, and tree walking:
  * - `pick`, `containsPath`, `JsonPath.compile`/`exists`/`quote`/`of`, control-char escaping, and fast-path parity
- * - Strict non-wrapping readers (`str`..`obj`, `Json.str`..`Json.bool`), `objs`, `*List`, and `*Map` views
+ * - Strict non-wrapping readers (`str`..`obj`, `Json.str`..`Json.bool`), `*List`, and `*Map` views
  * - Wildcards, slices, multi-indices, non-`RandomAccess` lists, lazy `walk()`, `findAll`/`findAllSeq`, and `withJson`
  */
 @Suppress("UNCHECKED_CAST")
@@ -347,10 +347,10 @@ class JsonPathAndQueryTest {
             assertEquals(8080, (doc as Any?).obj("hosts['192.168.1.1']")?.int("port"))
         }
 
-        // Works seamlessly inside shape { } (which implements JsonScope)
-        val reshaped = shape {
-            "hostPort" to doc.obj("hosts['192.168.1.1']")?.int("port")
-            "firstUser" to rootArr.obj("[0]")?.int("y")
+        // Works seamlessly inside buildJsonObject { } (which implements JsonScope)
+        val reshaped = buildJsonObject {
+            "hostPort" set doc.obj("hosts['192.168.1.1']")?.int("port")
+            "firstUser" set rootArr.obj("[0]")?.int("y")
         }
         assertEquals(8080, reshaped.int("hostPort"))
         assertEquals(2, reshaped.int("firstUser"))
@@ -563,7 +563,7 @@ class JsonPathAndQueryTest {
         assertEquals(mapOf<String, Any?>("on" to true, "off" to false), doc.boolMap("bools").deepCopy())
         assertTrue(doc.boolMap("bools").diff(mapOf("on" to true, "off" to false)).isEmpty())
 
-        // JsonScope (withJson + root array + null receiver + shape)
+        // JsonScope (withJson + root array + null receiver + buildJsonObject)
         val rootArr: Any? = Json.parseAny("""[{"a": 1, "b": "x"}, {"k": "v"}]""")
         val nullRoot: Any? = null
         withJson {
@@ -575,9 +575,9 @@ class JsonPathAndQueryTest {
             assertEquals(emptyMap<String, JMap>(), nullRoot.objMap("a"))
         }
 
-        val reshaped = shape {
-            "firstCount" to rootArr.intMap("[0]")["a"]
-            "flagKeys" to doc.boolMap("bools").keys.toList()
+        val reshaped = buildJsonObject {
+            "firstCount" set rootArr.intMap("[0]")["a"]
+            "flagKeys" set doc.boolMap("bools").keys.toList()
         }
         assertEquals(1, reshaped.int("firstCount"))
         assertEquals(listOf("on", "off"), reshaped.list("flagKeys"))
@@ -619,14 +619,14 @@ class JsonPathAndQueryTest {
         // Lazy streaming short-circuits without materializing
         assertEquals(listOf("a"), exactDoc.strList("tags").asSequence().take(1).toList())
 
-        // JsonScope parity: default path "" on root arrays (including objs() default)
+        // JsonScope parity: default path "" on root arrays (including objList() default)
         val rootNums = Json.parseArray("""[10, 19.95, "skip", 0.05]""", EXACT_OPTIONS)
         val rootObjs = Json.parseArray("""[{"id": 1}, "skip", {"id": 2}]""")
         withJson {
             assertTrue(rootNums.numList().sum().numericallyEquals(JsonNumber("30")))
             assertEquals(listOf(10), rootNums.intList())
             assertEquals(listOf("skip"), rootNums.strList())
-            assertEquals(listOf(1, 2), rootObjs.objs().map { it.int("id") })
+            assertEquals(listOf(1, 2), rootObjs.objList().map { it.int("id") })
         }
 
         // Json.* scalar converters on loose Any? values
@@ -672,7 +672,7 @@ class JsonPathAndQueryTest {
         assertEquals(true, pHost.obj(doc)?.bool("tls"))
         assertEquals(listOf("a", "b"), pTags.strList(doc))
         assertTrue(pNums.numList(doc).sum().numericallyEquals(JsonNumber("3.5")))
-        assertEquals(listOf(1, 2), pItems.objs(doc).map { it.int("id") })
+        assertEquals(listOf(1, 2), pItems.objList(doc).map { it.int("id") })
         assertEquals(mapOf("A" to "1"), pEnv.strMap(doc))
         assertEquals(mapOf("B" to 2), pEnv.intMap(doc))
 
@@ -707,7 +707,7 @@ class JsonPathAndQueryTest {
         assertEquals(mapOf("xs" to listOf<Any?>(1, 2)), JsonPath.compile("maps.lists").listMap(rich))
         assertEquals(1, JsonPath.compile("maps.objs").objMap(rich)["n1"]?.int("id"))
         val rootArr = Json.parseArray("""[{"id":10},"skip",{"id":20}]""")
-        assertEquals(listOf(10, 20), JsonPath.compile("[*]").objs(rootArr).map { it.int("id") })
+        assertEquals(listOf(10, 20), JsonPath.compile("[*]").objList(rootArr).map { it.int("id") })
 
         assertEquals(pPort, JsonPath.compile("""hosts."192.168.1.1".port"""))
         assertEquals(pPort.hashCode(), JsonPath.compile("""hosts."192.168.1.1".port""").hashCode())
@@ -781,7 +781,7 @@ class JsonPathAndQueryTest {
 
         val seqList = SequentialOnlyList<Any?>(listOf(mapOf("id" to 1), "skip", mapOf("id" to 2)))
         val doc: JMap = mapOf("items" to seqList)
-        assertEquals(listOf(1, 2), doc.objs("items").asSequence().map { it.int("id") }.toList())
+        assertEquals(listOf(1, 2), doc.objList("items").asSequence().map { it.int("id") }.toList())
         assertEquals("""{"items":[{"id":1},"skip",{"id":2}]}""", doc.toJsonString())
         assertTrue(Json.equals(doc, doc.deepCopy()))
         assertEquals(Json.key(doc), Json.key(doc.deepCopy()))
@@ -1008,12 +1008,12 @@ class JsonPathAndQueryTest {
         )
 
         // Strict pick parity: depts[*].employees[*] resolves to List<List<JMap>>, so direct elements are Lists, not JMaps
-        assertEquals(emptyList(), doc.objs("depts[*].employees[*]"))
+        assertEquals(emptyList(), doc.objList("depts[*].employees[*]"))
 
         // Flatten across nested arrays lazily using standard Kotlin flatMap
         var visited = 0
-        val leads = doc.objs("depts").asSequence()
-            .flatMap { it.objs("employees").asSequence() }
+        val leads = doc.objList("depts").asSequence()
+            .flatMap { it.objList("employees").asSequence() }
             .filter {
                 visited++
                 it.bool("lead") == true
@@ -1026,7 +1026,7 @@ class JsonPathAndQueryTest {
         assertEquals(3, visited) // Employee 4 was never touched!
 
         // FilteredObjList indexed & sequential parity on mixed arrays
-        val mixedObjs = doc.objs("mixed")
+        val mixedObjs = doc.objList("mixed")
         assertFalse(mixedObjs.isEmpty())
         assertEquals(2, mixedObjs.size)
         assertEquals(1, mixedObjs[0].int("id"))
@@ -1034,24 +1034,24 @@ class JsonPathAndQueryTest {
         assertEquals(listOf(1, 2), mixedObjs.asSequence().map { it.int("id") }.toList())
         assertFailsWith<IndexOutOfBoundsException> { mixedObjs[-1] }
         assertFailsWith<IndexOutOfBoundsException> { mixedObjs[2] }
-        assertFailsWith<IndexOutOfBoundsException> { doc.objs("depts")[-1] }
-        assertFailsWith<IndexOutOfBoundsException> { doc.objs("depts")[2] }
+        assertFailsWith<IndexOutOfBoundsException> { doc.objList("depts")[-1] }
+        assertFailsWith<IndexOutOfBoundsException> { doc.objList("depts")[2] }
 
         val nonMapOnly = mapOf<String, Any?>("onlyScalars" to listOf(1, "two", null, true))
-        assertTrue(nonMapOnly.objs("onlyScalars").isEmpty())
-        assertEquals(0, nonMapOnly.objs("onlyScalars").size)
+        assertTrue(nonMapOnly.objList("onlyScalars").isEmpty())
+        assertEquals(0, nonMapOnly.objList("onlyScalars").size)
 
         // Root list "" / "[*]" / slices and simple wildcard "depts[*]" fast paths
         val rootList = Json.parseAny("""[{"id":10},{"id":20}]""")
         withJson {
-            assertEquals(listOf(10, 20), rootList.objs("").map { it.int("id") })
-            assertEquals(listOf(10, 20), rootList.objs("").asSequence().map { it.int("id") }.toList())
-            assertEquals(listOf(10, 20), rootList.objs("[*]").map { it.int("id") })
-            assertEquals(listOf(10), rootList.objs("[0..0]").map { it.int("id") })
-            assertEquals(listOf(20, 10), rootList.objs("[1, 0]").map { it.int("id") })
+            assertEquals(listOf(10, 20), rootList.objList("").map { it.int("id") })
+            assertEquals(listOf(10, 20), rootList.objList("").asSequence().map { it.int("id") }.toList())
+            assertEquals(listOf(10, 20), rootList.objList("[*]").map { it.int("id") })
+            assertEquals(listOf(10), rootList.objList("[0..0]").map { it.int("id") })
+            assertEquals(listOf(20, 10), rootList.objList("[1, 0]").map { it.int("id") })
         }
-        assertEquals(2, doc.objs("depts[*]").size)
-        assertEquals(emptyList(), doc.objs(""))
+        assertEquals(2, doc.objList("depts[*]").size)
+        assertEquals(emptyList(), doc.objList(""))
     }
 
     @Test

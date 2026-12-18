@@ -1,62 +1,92 @@
 package jsonlite
 
 /**
- * Builds a mutable JSON object using a concise path-based DSL.
+ * Builds a mutable JSON object ([JMMap]) using path-based assignments.
  *
- * [ShapeBuilder] implements [JsonScope], so untyped `Any?` accessors (`pick`, `str`, `int`,
- * `list`, `objs`, `walk`, etc.) work directly inside `shape { ... }` without wrapping in [withJson].
+ * Nested objects and arrays are created automatically from path segments (for example,
+ * `"tls.minVersion"` or `"routes[0].timeoutMs"`). Entries can be added with [JsonObjectBuilder.put]
+ * and [JsonObjectBuilder.putIfNotNull], or with the infix shorthands [JsonObjectBuilder.set] and
+ * [JsonObjectBuilder.setIfNotNull], using either `String` paths or compiled [JsonPath] instances.
  *
- * Example:
+ * [JsonObjectBuilder] implements [JsonScope], allowing direct use of `Any?` readers (`str`, `int`,
+ * `list`, `objList`, etc.) inside [block].
+ *
  * ```kotlin
- * val user = shape {
- *     "id" to 1
- *     "profile.name" to rawAny.str("user.name")
- *     "roles[0]" to "admin"
- *     "hosts[\"192.168.1.1\"].port" to 8080
+ * val user = buildJsonObject {
+ *     "id" set 1
+ *     "profile.name" set "Ada"
+ *     "roles[0]" set "admin"
+ *     "optionalTag" setIfNotNull tag
+ *     put("active", true)
  * }
  * ```
  *
- * **Note on `to` shadowing:** [ShapeBuilder.to] shadows `kotlin.to` (`Pair`) inside `shape { ... }`.
- * Writing `listOf("a" to 1)` invokes [ShapeBuilder.to], which writes `"a": 1` onto the root object
- * and yields `List<Unit>`. Use `Pair("a", 1)` explicitly if you need a [Pair] inside a `shape` block.
+ * This is a top-level shorthand for [Json.buildObject].
  *
- * @param deepCopy When `true`, every assigned value is deeply copied via [Json.copy] so reshaping
- * existing documents never aliases nested lists or maps. Defaults to `false` for zero overhead
- * when constructing fresh objects.
+ * @param deepCopy When `true`, deeply copies every assigned value via [Json.copy] so nested
+ * containers never share state with existing documents. Defaults to `false`.
+ * @return A newly constructed mutable JSON object preserving insertion order.
  */
-fun shape(deepCopy: Boolean = false, block: ShapeBuilder.() -> Unit): JMMap =
-    ShapeBuilder(deepCopy).apply(block).build()
+inline fun buildJsonObject(
+    deepCopy: Boolean = false,
+    block: JsonObjectBuilder.() -> Unit
+): JMMap = Json.buildObject(deepCopy, block)
 
 /**
- * Receiver scope for [shape] that delegates path assignments to [putAt] and inherits [JsonScope].
+ * Mutable builder for constructing a JSON object ([JMMap]) via path assignments.
+ *
+ * Typically used through [buildJsonObject] or [Json.buildObject]. All write operations delegate
+ * to [putAt], validating each path before modifying the object. Implements [JsonScope] so untyped
+ * JSON values can be queried directly inside the builder.
+ *
+ * @param deepCopy When `true`, deeply copies every assigned value via [Json.copy]. Defaults to `false`.
  */
-class ShapeBuilder(private val deepCopy: Boolean = false) : JsonScope {
+class JsonObjectBuilder(private val deepCopy: Boolean = false) : JsonScope {
     private val root: JMMap = LinkedHashMap()
 
-    /** Assigns [value] at the path represented by this string. */
-    infix fun String.to(value: Any?) {
-        root.putAt(this, if (deepCopy) deepCopyBounded(value, MAX_TRAVERSAL_DEPTH) else value)
+    /** Assigns [value] at [path], creating missing intermediate objects and arrays as needed. */
+    fun put(path: String, value: Any?) {
+        root.putAt(path, prepareValue(value))
     }
 
-    /** Conditionally assigns [value] at this path only if [value] is non-null. */
-    infix fun String.toIfNotNull(value: Any?) {
-        if (value != null) {
-            root.putAt(this, if (deepCopy) deepCopyBounded(value, MAX_TRAVERSAL_DEPTH) else value)
-        }
+    /** Assigns [value] at the compiled [path], creating missing intermediate objects and arrays as needed. */
+    fun put(path: JsonPath, value: Any?) {
+        root.putAt(path, prepareValue(value))
     }
 
-    /** Assigns [value] at this pre-compiled [JsonPath] without re-lexing the path string. */
-    infix fun JsonPath.to(value: Any?) {
-        root.putAt(this, if (deepCopy) deepCopyBounded(value, MAX_TRAVERSAL_DEPTH) else value)
+    /** Assigns [value] at [path] only when [value] is non-null. */
+    fun putIfNotNull(path: String, value: Any?) {
+        if (value != null) put(path, value)
     }
 
-    /** Conditionally assigns [value] at this pre-compiled [JsonPath] only if [value] is non-null. */
-    infix fun JsonPath.toIfNotNull(value: Any?) {
-        if (value != null) {
-            root.putAt(this, if (deepCopy) deepCopyBounded(value, MAX_TRAVERSAL_DEPTH) else value)
-        }
+    /** Assigns [value] at the compiled [path] only when [value] is non-null. */
+    fun putIfNotNull(path: JsonPath, value: Any?) {
+        if (value != null) put(path, value)
     }
 
-    /** Returns the constructed mutable map. */
+    /** Infix shorthand for [put]: assigns [value] at this path. */
+    infix fun String.set(value: Any?) {
+        put(this, value)
+    }
+
+    /** Infix shorthand for [put]: assigns [value] at this compiled [JsonPath]. */
+    infix fun JsonPath.set(value: Any?) {
+        put(this, value)
+    }
+
+    /** Infix shorthand for [putIfNotNull]: assigns [value] at this path when [value] is non-null. */
+    infix fun String.setIfNotNull(value: Any?) {
+        putIfNotNull(this, value)
+    }
+
+    /** Infix shorthand for [putIfNotNull]: assigns [value] at this compiled [JsonPath] when [value] is non-null. */
+    infix fun JsonPath.setIfNotNull(value: Any?) {
+        putIfNotNull(this, value)
+    }
+
+    /** Returns the constructed mutable JSON object. */
     fun build(): JMMap = root
+
+    private fun prepareValue(value: Any?): Any? =
+        if (deepCopy) deepCopyBounded(value, MAX_TRAVERSAL_DEPTH) else value
 }

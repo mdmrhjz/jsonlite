@@ -87,8 +87,8 @@ private sealed interface DiffFrame {
 }
 
 /**
- * Computes a structural diff between this map and [other], guarding against circular references
- * and excessive nesting depth via hybrid shallow recursion (`< 64`) with heap-stack fallback.
+ * Computes a structural diff between this map and [other] with stack-safe, cycle-safe traversal
+ * up to [MAX_TRAVERSAL_DEPTH].
  *
  * - Keys present with `null` values are distinguished from absent keys.
  * - Numbers are compared by mathematical value (`1 == 1L == 1.0 == JsonNumber("1.00")`).
