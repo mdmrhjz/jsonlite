@@ -36,14 +36,14 @@ val bytes   = updated.toJsonBytes(JsonSerializeOptions(sortKeys = true))
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("io.github.mdmrhjz:jsonlite:0.9.6")
+            implementation("io.github.mdmrhjz:jsonlite:0.11.1")
         }
     }
 }
 
 // JVM / Android
 dependencies {
-    implementation("io.github.mdmrhjz:jsonlite:0.9.6")
+    implementation("io.github.mdmrhjz:jsonlite:0.11.1")
 }
 ```
 
@@ -64,7 +64,7 @@ dependencyResolutionManagement {
 Then depend on:
 
 ```kotlin
-implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.9.6")
+implementation("com.github.mdmrhjz.jsonlite:jsonlite:v0.11.1")
 ```
 
 </details>
@@ -98,7 +98,7 @@ Both work cleanly side by side in the same project. See **[Recipes & Comparison]
 ## Conformance & Quality
 
 - **RFC 8259 / RFC 3629 Conformance:** Verified 100% against Nicolas Seriot's [`JSONTestSuite`](conformance/README.md) (`y_*`, `n_*`, `i_*`, and `test_transform/`) across both `String` and UTF-8 `ByteArray` parsers (`./gradlew :conformance:allTests`, with HTML reports via `./gradlew :conformance:generateReport`).
-- **Cross-Target Test Suite:** Tested on JVM, Native (`linuxX64`, `mingwX64`), Kotlin/JS (Node), and WasmJS (Node), including numeric power-of-10 sweeps and seeded fuzzers.
+- **Cross-Target Test Suite:** Tested in CI on JVM, Native (`linuxX64`, `mingwX64`, `macosArm64`, `iosSimulatorArm64`, plus `iosArm64` link check), Kotlin/JS (Node), and WasmJS (Node), including numeric power-of-10 sweeps and seeded fuzzers.
 
 ![jsonlite Conformance Report (Pruned)](conformance/assets/parsing-pruned.png)
 

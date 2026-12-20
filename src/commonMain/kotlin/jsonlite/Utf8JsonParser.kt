@@ -74,8 +74,7 @@ private val UTF8_POW10_DOUBLE = doubleArrayOf(
  *   with zero upfront full-payload decoding or UTF-16 contagion.
  * - Decodes pure-ASCII strings via `bytes.decodeToString(start, end, false)` in a single pass,
  *   and decodes non-ASCII or escaped strings inline using strict Unicode Table 3-7 / RFC 3629
- *   validation into a per-parser reusable `StringBuilder` (eliminating intermediate chunk `String`s
- *   and JVM `StringCoding.decodeUTF8_0` temporary `byte[len * 2]` buffers).
+ *   validation into a per-parser reusable `CharArray`.
  * - Defers the 128-slot key cache until `objectsSeen > 1` so single flat objects pay zero cache setup.
  * - Parses normal nesting depths (`< 64`) recursively and hands off seamlessly to an explicit heap
  *   stack at depth `>= 64` up to [effectiveMaxDepth].
@@ -95,8 +94,9 @@ private class Utf8JsonParser(
     private var objectsSeen = 0
     private var keyCache: Array<String?>? = null
 
-    // Reusable per-parser buffer for non-ASCII and escaped strings (lazy; null for pure ASCII).
-    private var strBuf: StringBuilder? = null
+    // Reusable per-parser char buffer for non-ASCII and escaped strings (lazy; null for pure ASCII).
+    private var charBuf: CharArray? = null
+    private var charLen: Int = 0
 
     fun parseRoot(): Any? {
         if (options.maxDepth < 0) fail("maxDepth must be non-negative: ${options.maxDepth}")
@@ -398,7 +398,7 @@ private class Utf8JsonParser(
     /**
      * Fast-path UTF-8 string scanner: plain ASCII strings decode in one bulk slice via
      * `bytes.decodeToString(start, pos, false)`, while non-ASCII or escaped strings spill
-     * to [parseStringSlow] for single-pass RFC 3629 inline decoding into [strBuf].
+     * to [parseStringSlow] for single-pass RFC 3629 inline decoding into [charBuf].
      */
     private fun parseString(): String {
         expect('"'.code.toByte(), '"')
@@ -425,20 +425,42 @@ private class Utf8JsonParser(
         fail("Unterminated JSON string")
     }
 
+    private fun ensureCharBuf(minCap: Int): CharArray {
+        val existing = charBuf
+        if (existing != null && existing.size >= minCap) return existing
+        val newCap = if (existing == null) {
+            maxOf(64, minCap)
+        } else {
+            val grown = existing.size + (existing.size ushr 1) + 16
+            if (grown < 0 || grown < minCap) minCap else grown
+        }
+        val resized = if (existing == null) CharArray(newCap) else existing.copyOf(newCap)
+        charBuf = resized
+        return resized
+    }
+
+    private fun appendChar(c: Char) {
+        val len = charLen
+        var buf = charBuf
+        if (buf == null || len >= buf.size) {
+            buf = ensureCharBuf(len + 1)
+        }
+        buf[len] = c
+        charLen = len + 1
+    }
+
     /**
      * Single-pass decoder for escaped or non-ASCII UTF-8 strings using a per-parser reusable
-     * `StringBuilder` ([strBuf]), avoiding intermediate chunk `String`s and `decodeUTF8_0`
-     * temporary `byte[len * 2]` buffers.
+     * `CharArray` ([charBuf]).
      */
     private fun parseStringSlow(asciiPrefixStart: Int): String {
-        val sb = strBuf?.also { it.setLength(0) } ?: StringBuilder(maxOf(64, (pos - asciiPrefixStart) + 32)).also {
-            strBuf = it
-        }
+        val prefixLen = pos - asciiPrefixStart
+        var buf = ensureCharBuf(prefixLen + 32)
+        var out = 0
         var i = asciiPrefixStart
         val prefixEnd = pos
         while (i < prefixEnd) {
-            sb.append(Char(bytes[i].toInt()))
-            i++
+            buf[out++] = Char(bytes[i++].toInt())
         }
 
         while (pos < end) {
@@ -446,14 +468,22 @@ private class Utf8JsonParser(
             when {
                 b == '"'.code -> {
                     pos++
-                    return sb.toString()
+                    return buf.concatToString(0, out)
                 }
                 b == '\\'.code -> {
                     pos++
-                    appendEscape(sb)
+                    charLen = out
+                    appendEscape()
+                    out = charLen
+                    buf = charBuf!!
                 }
                 b < 0 -> {
-                    pos = decodeUtf8Into(sb, pos)
+                    if (out + 2 > buf.size) {
+                        buf = ensureCharBuf(out + 32)
+                    }
+                    charLen = out
+                    pos = decodeUtf8Into(buf, pos)
+                    out = charLen
                 }
                 b < 0x20 -> {
                     fail(
@@ -462,7 +492,10 @@ private class Utf8JsonParser(
                     )
                 }
                 else -> {
-                    sb.append(Char(b))
+                    if (out >= buf.size) {
+                        buf = ensureCharBuf(out + 32)
+                    }
+                    buf[out++] = Char(b)
                     pos++
                 }
             }
@@ -472,21 +505,22 @@ private class Utf8JsonParser(
 
     /**
      * Strict RFC 3629 / Unicode Table 3-7 UTF-8 multi-byte validator and inline UTF-16 decoder
-     * starting at [start] (where `bytes[start] < 0`), appending the decoded `Char` (or surrogate
-     * pair) directly into [sb] and returning the byte index immediately after the sequence.
+     * starting at [start] (where `bytes[start] < 0`), writing the decoded `Char` (or surrogate
+     * pair) directly into [buf] at [charLen] (caller ensures at least 2 free slots) and returning
+     * the byte index immediately after the sequence.
      *
      * Rejects overlong encodings (`0xC0`, `0xC1`, `0xE0 0x80..0x9F`, `0xF0 0x80..0x8F`),
      * UTF-16 surrogates (`0xED 0xA0..0xBF`), code points > `U+10FFFF` (`0xF4 0x90..0xBF`, `0xF5..0xFF`),
      * stray continuation bytes (`0x80..0xBF`), and truncated sequences.
      */
-    private fun decodeUtf8Into(sb: StringBuilder, start: Int): Int {
+    private fun decodeUtf8Into(buf: CharArray, start: Int): Int {
         val b0 = bytes[start].toInt() and 0xFF
         return when {
             b0 in 0xC2..0xDF -> {
                 if (start + 1 >= end) fail("Truncated UTF-8 sequence", absPos = start)
                 val b1 = bytes[start + 1].toInt() and 0xFF
                 if ((b1 and 0xC0) != 0x80) fail("Invalid UTF-8 continuation byte", absPos = start + 1)
-                sb.append(Char(((b0 and 0x1F) shl 6) or (b1 and 0x3F)))
+                buf[charLen++] = Char(((b0 and 0x1F) shl 6) or (b1 and 0x3F))
                 start + 2
             }
             b0 == 0xE0 -> {
@@ -495,7 +529,7 @@ private class Utf8JsonParser(
                 val b2 = bytes[start + 2].toInt() and 0xFF
                 if (b1 !in 0xA0..0xBF) fail("Overlong or invalid UTF-8 byte", absPos = start + 1)
                 if ((b2 and 0xC0) != 0x80) fail("Invalid UTF-8 continuation byte", absPos = start + 2)
-                sb.append(Char(((b0 and 0x0F) shl 12) or ((b1 and 0x3F) shl 6) or (b2 and 0x3F)))
+                buf[charLen++] = Char(((b0 and 0x0F) shl 12) or ((b1 and 0x3F) shl 6) or (b2 and 0x3F))
                 start + 3
             }
             b0 in 0xE1..0xEC || b0 in 0xEE..0xEF -> {
@@ -504,7 +538,7 @@ private class Utf8JsonParser(
                 val b2 = bytes[start + 2].toInt() and 0xFF
                 if ((b1 and 0xC0) != 0x80) fail("Invalid UTF-8 continuation byte", absPos = start + 1)
                 if ((b2 and 0xC0) != 0x80) fail("Invalid UTF-8 continuation byte", absPos = start + 2)
-                sb.append(Char(((b0 and 0x0F) shl 12) or ((b1 and 0x3F) shl 6) or (b2 and 0x3F)))
+                buf[charLen++] = Char(((b0 and 0x0F) shl 12) or ((b1 and 0x3F) shl 6) or (b2 and 0x3F))
                 start + 3
             }
             b0 == 0xED -> {
@@ -513,7 +547,7 @@ private class Utf8JsonParser(
                 val b2 = bytes[start + 2].toInt() and 0xFF
                 if (b1 !in 0x80..0x9F) fail("Invalid UTF-8 surrogate byte", absPos = start + 1)
                 if ((b2 and 0xC0) != 0x80) fail("Invalid UTF-8 continuation byte", absPos = start + 2)
-                sb.append(Char(((b0 and 0x0F) shl 12) or ((b1 and 0x3F) shl 6) or (b2 and 0x3F)))
+                buf[charLen++] = Char(((b0 and 0x0F) shl 12) or ((b1 and 0x3F) shl 6) or (b2 and 0x3F))
                 start + 3
             }
             b0 == 0xF0 -> {
@@ -525,8 +559,10 @@ private class Utf8JsonParser(
                 if ((b2 and 0xC0) != 0x80) fail("Invalid UTF-8 continuation byte", absPos = start + 2)
                 if ((b3 and 0xC0) != 0x80) fail("Invalid UTF-8 continuation byte", absPos = start + 3)
                 val u = (((b0 and 0x07) shl 18) or ((b1 and 0x3F) shl 12) or ((b2 and 0x3F) shl 6) or (b3 and 0x3F)) - 0x10000
-                sb.append(Char(0xD800 + (u ushr 10)))
-                sb.append(Char(0xDC00 + (u and 0x3FF)))
+                val o = charLen
+                buf[o] = Char(0xD800 + (u ushr 10))
+                buf[o + 1] = Char(0xDC00 + (u and 0x3FF))
+                charLen = o + 2
                 start + 4
             }
             b0 in 0xF1..0xF3 -> {
@@ -538,8 +574,10 @@ private class Utf8JsonParser(
                 if ((b2 and 0xC0) != 0x80) fail("Invalid UTF-8 continuation byte", absPos = start + 2)
                 if ((b3 and 0xC0) != 0x80) fail("Invalid UTF-8 continuation byte", absPos = start + 3)
                 val u = (((b0 and 0x07) shl 18) or ((b1 and 0x3F) shl 12) or ((b2 and 0x3F) shl 6) or (b3 and 0x3F)) - 0x10000
-                sb.append(Char(0xD800 + (u ushr 10)))
-                sb.append(Char(0xDC00 + (u and 0x3FF)))
+                val o = charLen
+                buf[o] = Char(0xD800 + (u ushr 10))
+                buf[o + 1] = Char(0xDC00 + (u and 0x3FF))
+                charLen = o + 2
                 start + 4
             }
             b0 == 0xF4 -> {
@@ -551,27 +589,29 @@ private class Utf8JsonParser(
                 if ((b2 and 0xC0) != 0x80) fail("Invalid UTF-8 continuation byte", absPos = start + 2)
                 if ((b3 and 0xC0) != 0x80) fail("Invalid UTF-8 continuation byte", absPos = start + 3)
                 val u = (((b0 and 0x07) shl 18) or ((b1 and 0x3F) shl 12) or ((b2 and 0x3F) shl 6) or (b3 and 0x3F)) - 0x10000
-                sb.append(Char(0xD800 + (u ushr 10)))
-                sb.append(Char(0xDC00 + (u and 0x3FF)))
+                val o = charLen
+                buf[o] = Char(0xD800 + (u ushr 10))
+                buf[o + 1] = Char(0xDC00 + (u and 0x3FF))
+                charLen = o + 2
                 start + 4
             }
             else -> fail("Invalid UTF-8 lead byte ${formatByte(bytes[start])}", absPos = start)
         }
     }
 
-    private fun appendEscape(sb: StringBuilder) {
+    private fun appendEscape() {
         if (pos >= end) fail("Unterminated escape sequence")
         val escStart = pos - 1
         when (val esc = bytes[pos++].toInt()) {
-            '"'.code -> sb.append('"')
-            '\\'.code -> sb.append('\\')
-            '/'.code -> sb.append('/')
-            'b'.code -> sb.append('\b')
-            'f'.code -> sb.append('\u000C')
-            'n'.code -> sb.append('\n')
-            'r'.code -> sb.append('\r')
-            't'.code -> sb.append('\t')
-            'u'.code -> appendUnicodeEscape(sb, escStart)
+            '"'.code -> appendChar('"')
+            '\\'.code -> appendChar('\\')
+            '/'.code -> appendChar('/')
+            'b'.code -> appendChar('\b')
+            'f'.code -> appendChar('\u000C')
+            'n'.code -> appendChar('\n')
+            'r'.code -> appendChar('\r')
+            't'.code -> appendChar('\t')
+            'u'.code -> appendUnicodeEscape(escStart)
             else -> {
                 val u = esc and 0xFF
                 val label = if (u in 0x20..0x7E) "'\\${Char(u)}'" else "byte 0x${u.toString(16).uppercase().padStart(2, '0')}"
@@ -580,7 +620,7 @@ private class Utf8JsonParser(
         }
     }
 
-    private fun appendUnicodeEscape(sb: StringBuilder, escStart: Int) {
+    private fun appendUnicodeEscape(escStart: Int) {
         val unit = readHexCodeUnit()
 
         when {
@@ -590,8 +630,8 @@ private class Utf8JsonParser(
                     pos += 2
                     val low = readHexCodeUnit()
                     if (low in '\uDC00'..'\uDFFF') {
-                        sb.append(unit)
-                        sb.append(low)
+                        appendChar(unit)
+                        appendChar(low)
                         return
                     }
                     if (options.strictSurrogates) {
@@ -601,7 +641,7 @@ private class Utf8JsonParser(
                         )
                     }
                     pos = savedPos
-                    sb.append('\uFFFD')
+                    appendChar('\uFFFD')
                 } else {
                     if (options.strictSurrogates) {
                         fail(
@@ -609,7 +649,7 @@ private class Utf8JsonParser(
                             absPos = escStart
                         )
                     }
-                    sb.append('\uFFFD')
+                    appendChar('\uFFFD')
                 }
             }
             unit in '\uDC00'..'\uDFFF' -> {
@@ -619,9 +659,9 @@ private class Utf8JsonParser(
                         absPos = escStart
                     )
                 }
-                sb.append('\uFFFD')
+                appendChar('\uFFFD')
             }
-            else -> sb.append(unit)
+            else -> appendChar(unit)
         }
     }
 

@@ -109,12 +109,14 @@ class JsonSerializerTest {
         if (!TestConfig.RUN_STACK_STRESS) return
         val m = LinkedHashMap<String, Any?>()
         m["self"] = m
-        expectException("serialize cyclic map") { m.toJsonString() }
+        assertFailsWith<JsonSerializeException> { m.toJsonString() }
+        assertFailsWith<JsonSerializeException> { m.toJsonBytes() }
         expectException("deepCopy cyclic map") { m.deepCopy() }
 
         val l = ArrayList<Any?>()
         l.add(l)
-        expectException("serialize cyclic list") { Json.stringify(l) }
+        assertFailsWith<JsonSerializeException> { Json.stringify(l) }
+        assertFailsWith<JsonSerializeException> { Json.stringifyToBytes(l) }
         expectException("deepCopy cyclic list") { mapOf("l" to l).deepCopy() }
     }
 
@@ -333,12 +335,14 @@ class JsonSerializerTest {
         assertContentEquals("-0.0".encodeToByteArray(), Json.stringifyToBytes(-0.0f))
 
         // Non-finite Double/Float values must be rejected consistently with JsonSerializeException (: IllegalArgumentException)
-        val nonFiniteEx = assertFailsWith<JsonSerializeException> { Json.stringifyToBytes(Double.NaN) }
+        val nonFiniteEx: IllegalArgumentException = assertFailsWith<JsonSerializeException> { Json.stringifyToBytes(Double.NaN) }
         assertTrue(nonFiniteEx.message!!.contains("non-finite"))
         assertFailsWith<JsonSerializeException> { Json.stringifyToBytes(Double.POSITIVE_INFINITY) }
         assertFailsWith<JsonSerializeException> { Json.stringifyToBytes(Double.NEGATIVE_INFINITY) }
         assertFailsWith<JsonSerializeException> { Json.stringifyToBytes(Float.NaN) }
         assertFailsWith<JsonSerializeException> { Json.stringifyToBytes(Float.POSITIVE_INFINITY) }
+        assertFailsWith<JsonSerializeException> { Json.stringify(doubleArrayOf(1.0, Double.NaN)) }
+        assertFailsWith<JsonSerializeException> { Json.stringify(floatArrayOf(1.0f, Float.POSITIVE_INFINITY)) }
         assertFailsWith<JsonSerializeException> { Json.stringifyToBytes(doubleArrayOf(1.0, Double.NaN)) }
         assertFailsWith<JsonSerializeException> { Json.stringifyToBytes(floatArrayOf(1.0f, Float.NEGATIVE_INFINITY)) }
 
@@ -354,7 +358,7 @@ class JsonSerializerTest {
     }
 
     @Test
-    fun containersArraysPrettySortKeysDeepNestingAndCycles() {
+    fun containersArraysPrettySortKeysAndDeepNesting() {
         // Non-RandomAccess list (Iterable-backed) + Set + Sequence + Object/Primitive arrays
         val doc: JMMap = linkedMapOf(
             "z" to 1,
@@ -414,30 +418,38 @@ class JsonSerializerTest {
         val wireBytes = wireDoc.toJsonBytes(JsonSerializeOptions(sortKeys = true))
         assertEquals(wireDoc, Json.parseObject(wireBytes))
 
-        // Deep nesting (>= 70 levels, crossing UTF8_SHALLOW_SERIALIZE_DEPTH = 64 into writeJsonUtf8Iterative)
+        // Deep nesting (>= 70 levels, crossing shallow/iterative depth-64 handoff with primitive arrays & long indent)
         var deep: JMMap = linkedMapOf(
             "z" to intArrayOf(1, 2, 3),
+            "dbls" to doubleArrayOf(-0.0, 2.5),
+            "chars" to charArrayOf('X', '\n'),
+            "empty" to longArrayOf(),
             "a" to "leaf-日本語-🚀"
         )
         repeat(70) {
             deep = linkedMapOf("z" to deep, "a" to it)
         }
         val deepCompactBytes = assertUtf8Parity(deep, sortKeys = true, label = "deep compact sorted")
-        assertTrue(deepCompactBytes.decodeToString().startsWith("""{"a":69,"z":{"a":68,"z":"""))
+        val deepCompactStr = deepCompactBytes.decodeToString()
+        assertTrue(deepCompactStr.startsWith("""{"a":69,"z":{"a":68,"z":"""))
+        assertTrue(deepCompactStr.contains("\"dbls\":[-0.0,2.5]"))
+        assertTrue(deepCompactStr.contains("\"chars\":[\"X\",\"\\n\"]"))
+        assertTrue(deepCompactStr.contains("\"empty\":[]"))
         assertUtf8Parity(deep, pretty = true, indent = "  ", sortKeys = true, label = "deep pretty sorted")
         assertUtf8Parity(deep, pretty = true, indent = "→", label = "deep pretty utf8 indent")
+        assertUtf8Parity(deep, pretty = true, indent = " ".repeat(20), label = "deep pretty long indent")
         assertEquals(deep["a"], Json.parseObject(deepCompactBytes)["a"])
 
-        // Cycle detection (shallow and deep)
-        val cyclicMap: JMMap = linkedMapOf("a" to 1)
-        cyclicMap["self"] = cyclicMap
-        assertFailsWith<JsonSerializeException> { cyclicMap.toJsonBytes() }
-        assertFailsWith<JsonSerializeException> { cyclicMap.toJsonString() }
-
-        val cyclicList = mutableListOf<Any?>()
-        cyclicList.add(cyclicList)
-        assertFailsWith<JsonSerializeException> { Json.stringifyToBytes(cyclicList) }
-        assertFailsWith<JsonSerializeException> { Json.stringify(cyclicList) }
+        // Skewed array (huge first element, tiny remaining elements) serializes & round-trips accurately
+        val skewed = ArrayList<JMap>(501).apply {
+            add(linkedMapOf<String, Any?>("blob" to "x".repeat(20_000)))
+            repeat(500) { i -> add(linkedMapOf<String, Any?>("id" to i)) }
+        }
+        val skewedJson = skewed.toJsonString()
+        val reparsedSkewed = Json.parseArray(skewedJson)
+        assertEquals(501, reparsedSkewed.size)
+        assertEquals(20_000, withJson { reparsedSkewed.str("[0].blob")?.length })
+        assertEquals(499, withJson { reparsedSkewed.int("[500].id") })
 
         // Nested Sequence<*> inside JMap & List (shallow and deep >= 70) across String, Appendable, ByteArray, and sink
         val nestedSeqDoc: JMap = linkedMapOf(
@@ -735,17 +747,52 @@ class JsonSerializerTest {
     }
 
     @Test
-    fun byteArrayMaxDepthConvenienceOverloadsMatchStringOverloads() {
-        val nestedObj = """{"a":{"b":{"c":1}}}""".encodeToByteArray()
-        val nestedArr = "[[[1]]]".encodeToByteArray()
+    fun midStreamErrorsAfter4KbFlushThrowJsonSerializeExceptionCleanly() {
+        // 9 KB guarantees multiple 4 KB streaming flushes (Utf8ByteBuffer flushes at 4090 bytes)
+        val bigPad = "x".repeat(9_000)
 
-        assertEquals(1, Json.parseObject(nestedObj, maxDepth = 3).int("a.b.c"))
-        assertFailsWith<JsonParseException> { Json.parseObject(nestedObj, maxDepth = 2) }
+        val badNaN: JMap = linkedMapOf("pad" to bigPad, "bad" to Double.NaN)
+        val badCyclic: JMMap = linkedMapOf("pad" to bigPad)
+        badCyclic["self"] = badCyclic
+        val badStrict: JMap = linkedMapOf("pad" to bigPad, "bad" to SampleUser(7))
 
-        assertEquals(1, withJson { Json.parseArray(nestedArr, maxDepth = 3).int("[0][0][0]") })
-        assertFailsWith<JsonParseException> { Json.parseArray(nestedArr, maxDepth = 2) }
+        val cases: List<Pair<JMap, JsonSerializeOptions>> = listOf(
+            badNaN to JsonSerializeOptions.DEFAULT,
+            badCyclic to JsonSerializeOptions.DEFAULT,
+            badStrict to JsonSerializeOptions(strictTypes = true)
+        )
 
-        assertEquals(1, withJson { Json.parseAny(nestedArr, maxDepth = 3).int("[0][0][0]") })
-        assertFailsWith<JsonParseException> { Json.parseAny(nestedArr, maxDepth = 2) }
+        for ((doc, opts) in cases) {
+            // 1. Appendable streaming (writeJsonTo) flushes >4 KB chunk, then throws cleanly
+            val appendOut = CountingAppendable()
+            assertFailsWith<JsonSerializeException> { doc.writeJsonTo(appendOut, opts) }
+            assertTrue(appendOut.sb.length >= 4096, "Expected >=4 KB flushed before mid-stream failure")
+
+            // 2. Fixed 4 KB UTF-8 sink (writeJsonBytesTo) emits >=1 chunk, then throws cleanly
+            var byteFlushes = 0
+            var bytesEmitted = 0
+            assertFailsWith<JsonSerializeException> {
+                doc.writeJsonBytesTo(opts) { _, _, len ->
+                    byteFlushes++
+                    bytesEmitted += len
+                }
+            }
+            assertTrue(byteFlushes >= 1 && bytesEmitted >= 4096, "Expected >=4 KB UTF-8 flushed before mid-stream failure")
+        }
+
+        // 3. NDJSON streaming (writeJsonLinesTo / writeJsonLinesBytesTo): valid >4 KB record 1, failing record 2
+        val records: List<JMap> = listOf(
+            linkedMapOf("pad" to bigPad),
+            linkedMapOf("bad" to Double.POSITIVE_INFINITY)
+        )
+        val linesOut = CountingAppendable()
+        assertFailsWith<JsonSerializeException> { records.writeJsonLinesTo(linesOut) }
+        assertTrue(linesOut.sb.length >= 4096)
+
+        var ndjsonBytes = 0
+        assertFailsWith<JsonSerializeException> {
+            records.writeJsonLinesBytesTo { _, _, len -> ndjsonBytes += len }
+        }
+        assertTrue(ndjsonBytes >= 4096)
     }
 }

@@ -499,8 +499,8 @@ class JsonMutateAndBuilderTest {
     }
 
     @Test
-    fun hybridMergeWithDepth64HandoffAndDirectViewIteratorContracts() {
-        // 1. Hybrid mergeWith across exact depth 0, 1, 2, 63, 64, 65, 128 boundaries (both deepCopy & ignoreNulls modes)
+    fun hybridMergeWithDepth64HandoffAndCrossBoundaryCycles() {
+        // Hybrid mergeWith across exact depth 1, 2, 3, 63, 64, 65, 128 boundaries (both deepCopy & ignoreNulls modes)
         for (d in listOf(1, 2, 3, 63, 64, 65, 128)) {
             val base = deepMap(d, 1)
             val over = deepMap(d, 2)
@@ -524,66 +524,6 @@ class JsonMutateAndBuilderTest {
         assertFailsWith<IllegalArgumentException> { baseDeep.mergeWith(cycOver, deepCopy = true) }
         assertFailsWith<IllegalArgumentException> { baseDeep.mergeWith(cycOver, deepCopy = false) }
         assertFailsWith<IllegalArgumentException> { emptyMap<String, Any?>().mergeWith(cycOver, ignoreNulls = true) }
-
-        // 2. Lazy depth-0/1 -> depth-2 transition & unwind in ShallowDiffer / ShallowSerializer / deepCopy
-        val shallowDepth2Left = buildJsonObject { "a.b" set 1 }
-        val shallowDepth2Right = buildJsonObject { "a.b" set 2 }
-        assertEquals(listOf(JsonDiff("a.b", DiffKind.CHANGED, 1, 2)), shallowDepth2Left.diff(shallowDepth2Right))
-
-        val mixedDepthLeft = buildJsonObject {
-            "flat" set 1
-            "deep.a.b" set 10
-            "afterDeep" set 2
-            "arr" set listOf(buildJsonObject { "x" set 1 })
-        }
-        val mixedDepthRight = buildJsonObject {
-            "flat" set 100
-            "deep.a.b" set 20
-            "afterDeep" set 200
-            "arr" set listOf(buildJsonObject { "x" set 2 })
-        }
-        val diffs = mixedDepthLeft.diff(mixedDepthRight, ListDiffMode.INDEX)
-        assertEquals(
-            setOf("flat", "deep.a.b", "afterDeep", "arr[0].x"),
-            diffs.map { it.path }.toSet()
-        )
-        assertEquals(mixedDepthRight, mixedDepthLeft.deepCopy().applyDiff(diffs))
-        assertEquals(mixedDepthRight, Json.parseObject(mixedDepthRight.toJsonString()))
-
-        // 3. Direct view Iterator contracts (next without hasNext, repeated hasNext, NoSuchElementException)
-        val doc: JMap = linkedMapOf(
-            "raObjs" to listOf(null, mapOf("id" to 1), "skip", mapOf("id" to 2)),
-            "seqObjs" to SequentialOnlyList<Any?>(listOf("skip", mapOf("id" to 3))),
-            "raInts" to listOf(null, 10, "x", 20),
-            "seqInts" to SequentialOnlyList<Any?>(listOf("x", 30)),
-            "dict" to linkedMapOf("a" to 1, "bad" to "no", "b" to 2)
-        )
-
-        fun <T> verifyIterator(it: Iterator<T>, expected: List<T>) {
-            val got = ArrayList<T>()
-            if (expected.isNotEmpty()) {
-                // Calling next() without calling hasNext() first must work
-                got += it.next()
-            }
-            while (it.hasNext()) {
-                assertTrue(it.hasNext()) // repeated hasNext() must be idempotent
-                got += it.next()
-            }
-            assertFalse(it.hasNext())
-            assertFailsWith<NoSuchElementException> { it.next() }
-            assertEquals(expected, got)
-        }
-
-        verifyIterator(doc.objList("raObjs").iterator(), listOf(mapOf("id" to 1), mapOf("id" to 2)))
-        verifyIterator(doc.objList("seqObjs").iterator(), listOf(mapOf("id" to 3)))
-        verifyIterator(doc.intList("raInts").iterator(), listOf(10, 20))
-        verifyIterator(doc.intList("seqInts").iterator(), listOf(30))
-        verifyIterator(doc.intMap("dict").entries.iterator().let { eIt ->
-            object : Iterator<Pair<String, Int>> {
-                override fun hasNext() = eIt.hasNext()
-                override fun next() = eIt.next().let { it.key to it.value }
-            }
-        }, listOf("a" to 1, "b" to 2))
     }
 
     @Test

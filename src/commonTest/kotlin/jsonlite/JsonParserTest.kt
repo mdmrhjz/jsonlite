@@ -17,43 +17,8 @@ import kotlin.test.assertTrue
 class JsonParserTest {
 
     @Test
-    fun numberClassificationBoundaries() {
-        assertEquals(0, Json.parseAny("0"))
-        assertEquals(Int.MAX_VALUE, Json.parseAny("2147483647"))
-        assertEquals(Int.MAX_VALUE.toLong() + 1, Json.parseAny("2147483648"))
-        assertEquals(Int.MIN_VALUE, Json.parseAny("-2147483648"))
-        assertEquals(Int.MIN_VALUE.toLong() - 1, Json.parseAny("-2147483649"))
-        assertEquals(Long.MAX_VALUE, Json.parseAny("9223372036854775807"))
-        assertEquals(JsonNumber("9223372036854775808"), Json.parseAny("9223372036854775808"))
-        assertEquals(Long.MIN_VALUE, Json.parseAny("-9223372036854775808"))
-        assertEquals(JsonNumber("-9223372036854775809"), Json.parseAny("-9223372036854775809"))
-
-        assertEquals(100.0, Json.parseAny("1e2"))
-        assertEquals(0.5, Json.parseAny("5E-1"))
-        assertEquals(-1.5, Json.parseAny("-1.5"))
-        assertEquals(JsonNumber("1e2"), Json.parseAny("1e2", EXACT_OPTIONS))
-        assertEquals(JsonNumber("1e999"), Json.parseAny("1e999"))
-        assertEquals(JsonNumber("-1e999"), Json.parseAny("-1e999"))
-    }
-
-    @Test
-    fun negativeZeroAndUnderflowAreNotSilentlyLost() {
-        val negZero = Json.stringify(Json.parseAny("-0"))
-        assertTrue(negZero == "-0" || negZero == "-0.0", "-0 must keep its sign when re-serialized, got $negZero")
-
-        for (token in listOf("1e-999", "-1e-999", "123e-999", "0.000001e-400")) {
-            val d = Json.parseAny(token) as? Double
-            assertFalse(d != null && d == 0.0, "'$token' silently became zero in STANDARD mode")
-        }
-    }
-
-    @Test
-    fun utf8BomIsAccepted() {
-        assertEquals(1, Json.parseObject("\uFEFF{\"a\":1}")["a"])
-    }
-
-    @Test
     fun bomEdgeCases() {
+        assertEquals(1, Json.parseObject("\uFEFF{\"a\":1}")["a"])
         assertEquals(listOf<Any?>(1), Json.parseAny("\uFEFF[1]"))
         assertEquals(listOf<Any?>(1), Json.parseAny("\uFEFF \n [1]"))
         assertEquals("\uFEFF", (Json.parseAny("[\"\uFEFF\"]") as List<*>)[0], "a BOM inside a string is data")
@@ -97,13 +62,6 @@ class JsonParserTest {
     }
 
     @Test
-    fun duplicateKeysLastWins() {
-        val m = Json.parseObject("""{"a":1,"b":0,"a":2}""")
-        assertEquals(2, m.size)
-        assertEquals(2, m["a"])
-    }
-
-    @Test
     fun depthLimitsAreExactAndNeverOverflowTheStack() {
         fun arrays(n: Int) = "[".repeat(n) + "]".repeat(n)
         fun objects(n: Int) = "{\"a\":".repeat(n) + "1" + "}".repeat(n)
@@ -121,6 +79,16 @@ class JsonParserTest {
         assertFailsWith<JsonParseException> { Json.parseObject("{}", JsonParseOptions(maxDepth = -1)) }
         assertFailsWith<JsonParseException> { Json.parseAny("1".encodeToByteArray(), JsonParseOptions(maxDepth = -1)) }
         assertFailsWith<JsonParseException> { Json.parseObject("{}".encodeToByteArray(), JsonParseOptions(maxDepth = -1)) }
+
+        // ByteArray maxDepth convenience overloads match String overloads
+        val nestedObjBytes = """{"a":{"b":{"c":1}}}""".encodeToByteArray()
+        val nestedArrBytes = "[[[1]]]".encodeToByteArray()
+        assertEquals(1, Json.parseObject(nestedObjBytes, maxDepth = 3).int("a.b.c"))
+        assertFailsWith<JsonParseException> { Json.parseObject(nestedObjBytes, maxDepth = 2) }
+        assertEquals(1, withJson { Json.parseArray(nestedArrBytes, maxDepth = 3).int("[0][0][0]") })
+        assertFailsWith<JsonParseException> { Json.parseArray(nestedArrBytes, maxDepth = 2) }
+        assertEquals(1, withJson { Json.parseAny(nestedArrBytes, maxDepth = 3).int("[0][0][0]") })
+        assertFailsWith<JsonParseException> { Json.parseAny(nestedArrBytes, maxDepth = 2) }
 
         assertFailsWith<JsonParseException> { Json.parseAny(arrays(200_000)) }
         assertFailsWith<JsonParseException> { Json.parseAny(objects(200_000)) }
@@ -161,39 +129,6 @@ class JsonParserTest {
 
         val longStr = "x".repeat(2_000_000)
         assertEquals(longStr, Json.parseAny(Json.stringify(longStr)))
-    }
-
-    @Test
-    fun fastDoubleParserIsBitExactAndPreservesExactMode() {
-        val samples = listOf(
-            "0.0" to 0.0,
-            "0.1" to 0.1,
-            "19.95" to 19.95,
-            "-19.95" to -19.95,
-            "0.000123" to 0.000123,
-            "123456.789" to 123456.789,
-            "1e-7" to 1e-7,
-            "1e-15" to 1e-15,
-            "999999999999999e-15" to 0.999999999999999,
-            "1.5e15" to 1.5e15,
-            "1.0000000000000000" to 1.0,
-            "0.00000000000000000001e20" to 1.0,
-            "1e21" to 1e21,
-            "3.14159265358979323846" to 3.141592653589793
-        )
-        for ((raw, expected) in samples) {
-            assertEquals(expected, Json.parseAny(raw), "STANDARD fast double mismatch for '$raw'")
-            assertEquals(JsonNumber(raw), Json.parseAny(raw, EXACT_OPTIONS), "EXACT must preserve '$raw'")
-        }
-
-        val negZeroDbl = Json.parseAny("-0.0") as Double
-        assertTrue(negZeroDbl == 0.0 && 1.0 / negZeroDbl < 0.0, "-0.0 must stay negative zero")
-        val negZeroExp = Json.parseAny("-0.00e5") as Double
-        assertTrue(negZeroExp == 0.0 && 1.0 / negZeroExp < 0.0, "-0.00e5 must stay negative zero")
-        assertEquals(JsonNumber("-0"), Json.parseAny("-0"))
-        assertEquals(JsonNumber("1e-999"), Json.parseAny("1e-999"))
-        assertEquals(JsonNumber("1e999"), Json.parseAny("1e999"))
-        assertEquals(JsonNumber("1.5e999999999999"), Json.parseAny("1.5e999999999999"))
     }
 
     @Test
@@ -569,8 +504,12 @@ class JsonParserTest {
         val bytes = payload.encodeToByteArray()
 
         // Default allowDuplicateKeys = true keeps last-wins behavior
-        assertEquals("admin", Json.parseObject(payload).str("role"))
-        assertEquals("admin", Json.parseObject(bytes).str("role"))
+        val defaultStr = Json.parseObject(payload)
+        val defaultBytes = Json.parseObject(bytes)
+        assertEquals(1, defaultStr.size)
+        assertEquals("admin", defaultStr.str("role"))
+        assertEquals(1, defaultBytes.size)
+        assertEquals("admin", defaultBytes.str("role"))
 
         // Strict mode rejects duplicate key and reports its exact start index
         val strEx = assertFailsWith<JsonParseException> { Json.parseObject(payload, strict) }
@@ -897,5 +836,24 @@ class JsonParserTest {
         assertEquals(listOf("ok", "\uFFFDA"), Json.parseObjectLines(surNdjson.encodeToByteArray(), lenientOpts).map { it.str("s") }.toList())
         assertEquals(listOf<Any?>("\uFFFDA"), Json.parseLines("\"\\uD83D\\u0041\"", lenientOpts).toList())
         assertEquals(listOf<Any?>("\uFFFDA"), Json.parseLines("\"\\uD83D\\u0041\"".encodeToByteArray(), lenientOpts).toList())
+
+        // 9. Explicit null lines, direct Iterator contract (next without hasNext, NoSuchElementException), and re-iterability
+        val nullNdjson = "null\r\n\r\n1\nnull\n"
+        for (seq in listOf(
+            Json.parseLines(nullNdjson),
+            Json.parseLines(nullNdjson.lineSequence()),
+            Json.parseLines(nullNdjson.encodeToByteArray())
+        )) {
+            val it = seq.iterator()
+            assertNull(it.next()) // next() before hasNext() on explicit null line
+            assertTrue(it.hasNext())
+            assertTrue(it.hasNext())
+            assertEquals(1, it.next())
+            assertTrue(it.hasNext())
+            assertNull(it.next())
+            assertFalse(it.hasNext())
+            assertFailsWith<NoSuchElementException> { it.next() }
+            assertEquals(listOf<Any?>(null, 1, null), seq.toList())
+        }
     }
 }

@@ -38,7 +38,8 @@ fun Sequence<JMap>.toJsonString(
  * Streams this JSON object directly into [out] without allocating an intermediate JSON [String].
  *
  * When targeting a [StringBuilder] for large payloads, pass an initial capacity when constructing
- * the builder to avoid buffer reallocations.
+ * the builder to avoid buffer reallocations. Output is flushed incrementally; a mid-stream
+ * [JsonSerializeException] may leave partial output written (use [toJsonString] for atomic output).
  *
  * @throws JsonSerializeException on non-finite floats, cycles, depth overflow, or strict-type violations.
  */
@@ -397,6 +398,8 @@ private class ShallowSerializer(
     private val sortKeys: Boolean,
     private val strictTypes: Boolean
 ) {
+    private val compactDirect: Boolean = !pretty && flushTarget == null
+
     // Track depths 0 and 1 in scalar fields; allocate the 64-slot ancestor array lazily at depth == 2
     // so flat and shallow objects pay zero ancestor-array allocation.
     private var anc0: Any? = null
@@ -504,8 +507,12 @@ private class ShallowSerializer(
             return
         }
         when (value) {
-            is Map<*, *> -> if (sortKeys && value.size > 1) writeMapSorted(value, depth) else writeMap(value, depth)
-            is List<*> -> writeList(value, depth)
+            is Map<*, *> -> when {
+                sortKeys && value.size > 1 -> writeMapSorted(value, depth)
+                compactDirect -> writeMapCompact(value, depth)
+                else -> writeMap(value, depth)
+            }
+            is List<*> -> if (compactDirect) writeListCompact(value, depth) else writeList(value, depth)
             is Sequence<*> -> writeIterableLike(value, value.iterator(), depth)
             is Iterable<*> -> writeIterableLike(value, value.iterator(), depth)
             is Array<*> -> writeObjectArray(value, depth)
@@ -530,6 +537,28 @@ private class ShallowSerializer(
                 writeString(value.toString())
             }
         }
+    }
+
+    private fun writeMapCompact(map: Map<*, *>, depth: Int) {
+        checkCycle(map, depth)
+        pushAncestor(map, depth)
+        var count = 0
+        val childDepth = depth + 1
+        val out = sb
+        val strict = strictTypes
+
+        for (entry in map.entries) {
+            val rawKey = entry.key
+            val keyStr = if (rawKey is String) rawKey else resolveNonStringMapKey(rawKey, strict) ?: continue
+            out.append(if (count == 0) '{' else ',')
+            count++
+            appendEscapedString(keyStr, out)
+            out.append(':')
+            val v = entry.value
+            if (!tryAppendScalarFast(v, out, strict)) writeContainer(v!!, childDepth)
+        }
+        popAncestor(depth)
+        if (count == 0) out.append("{}") else out.append('}')
     }
 
     private fun writeMap(map: Map<*, *>, depth: Int) {
@@ -580,21 +609,35 @@ private class ShallowSerializer(
 
         var i = 0
         val n = sorted.size
-        while (i < n) {
-            val entry = sorted[i++]
-            val rawKey = entry.key ?: continue
-            if (count == 0) out.append('{') else out.append(',')
-            count++
-            if (isPretty) appendNewlineIndent(childDepth)
-            val keyStr = if (rawKey is String) rawKey else rawKey.toString()
-            if (!hasFlush) appendEscapedString(keyStr, out) else appendEscapedStringStreaming(keyStr, out, flushTarget!!)
-            if (isPretty) out.append(": ") else out.append(':')
-            val v = entry.value
-            if (!hasFlush) {
+        if (compactDirect) {
+            while (i < n) {
+                val entry = sorted[i++]
+                val rawKey = entry.key ?: continue
+                out.append(if (count == 0) '{' else ',')
+                count++
+                val keyStr = if (rawKey is String) rawKey else rawKey.toString()
+                appendEscapedString(keyStr, out)
+                out.append(':')
+                val v = entry.value
                 if (!tryAppendScalarFast(v, out, strict)) writeContainer(v!!, childDepth)
-            } else {
-                if (!tryAppendScalar(v, out, flushTarget!!, strict)) writeContainer(v!!, childDepth)
-                flushIfNeeded()
+            }
+        } else {
+            while (i < n) {
+                val entry = sorted[i++]
+                val rawKey = entry.key ?: continue
+                if (count == 0) out.append('{') else out.append(',')
+                count++
+                if (isPretty) appendNewlineIndent(childDepth)
+                val keyStr = if (rawKey is String) rawKey else rawKey.toString()
+                if (!hasFlush) appendEscapedString(keyStr, out) else appendEscapedStringStreaming(keyStr, out, flushTarget!!)
+                if (isPretty) out.append(": ") else out.append(':')
+                val v = entry.value
+                if (!hasFlush) {
+                    if (!tryAppendScalarFast(v, out, strict)) writeContainer(v!!, childDepth)
+                } else {
+                    if (!tryAppendScalar(v, out, flushTarget!!, strict)) writeContainer(v!!, childDepth)
+                    flushIfNeeded()
+                }
             }
         }
         popAncestor(depth)
@@ -603,6 +646,51 @@ private class ShallowSerializer(
         } else {
             if (isPretty) appendNewlineIndent(depth)
             out.append('}')
+        }
+    }
+
+    private fun writeListCompact(list: List<*>, depth: Int) {
+        checkCycle(list, depth)
+        if (list is ArrayList<*>) {
+            val size = list.size
+            if (size == 0) {
+                sb.append("[]")
+                return
+            }
+            pushAncestor(list, depth)
+            val out = sb
+            val strict = strictTypes
+            val childDepth = depth + 1
+            out.append('[')
+            var i = 0
+            while (i < size) {
+                if (i > 0) out.append(',')
+                val v = list[i++]
+                if (!tryAppendScalarFast(v, out, strict)) writeContainer(v!!, childDepth)
+            }
+            popAncestor(depth)
+            out.append(']')
+        } else if (list is RandomAccess) {
+            val size = list.size
+            if (size == 0) {
+                sb.append("[]")
+                return
+            }
+            pushAncestor(list, depth)
+            val out = sb
+            val strict = strictTypes
+            val childDepth = depth + 1
+            out.append('[')
+            var i = 0
+            while (i < size) {
+                if (i > 0) out.append(',')
+                val v = list[i++]
+                if (!tryAppendScalarFast(v, out, strict)) writeContainer(v!!, childDepth)
+            }
+            popAncestor(depth)
+            out.append(']')
+        } else {
+            writeIterableLike(list, list.iterator(), depth)
         }
     }
 
@@ -802,7 +890,7 @@ private fun appendFiniteFloat(value: Float, sb: StringBuilder) {
  * `'e'`/`'E'` repairs every corrupted literal in place with zero allocation (`sb[idx] = '1'`).
  * Safe to remove once the minimum supported Kotlin toolchain fixes Wasm `Double.toString()`.
  */
-private fun fixMalformedWasmFloatInPlace(sb: StringBuilder, start: Int) {
+internal fun fixMalformedWasmFloatInPlace(sb: StringBuilder, start: Int) {
     val end = sb.length
     if (start + 1 >= end) return
     val first = sb[start]

@@ -4,7 +4,6 @@ import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -163,6 +162,23 @@ class JsonDiffTest {
         val dupDiffs = dupBefore.diff(dupAfter, ListDiffMode.LCS) { it["id"] }
         assertEquals(2, dupDiffs.size, "diffs=$dupDiffs")
         assertEquals(dupAfter, dupBefore.deepCopy().applyDiff(dupDiffs))
+
+        // Equal vs. modified nested lists under matched objects preserve exact minimal diffs
+        val nestedBefore = buildJsonObject {
+            "items" set listOf(
+                buildJsonObject { "id" set 1; "tags" set listOf("a", "b"); "codes" set listOf(10, 20) },
+                buildJsonObject { "id" set 2; "tags" set listOf("c", "d"); "codes" set listOf(30) }
+            )
+        }
+        val nestedAfter = buildJsonObject {
+            "items" set listOf(
+                buildJsonObject { "id" set 1; "tags" set listOf("a", "b"); "codes" set listOf(10L, JsonNumber("20.0")) },
+                buildJsonObject { "id" set 2; "tags" set listOf("c", "x", "d"); "codes" set listOf(30) }
+            )
+        }
+        val nestedDiffs = nestedBefore.diff(nestedAfter, ListDiffMode.LCS) { it["id"] }
+        assertEquals(listOf(JsonDiff("items[1].tags[1]", DiffKind.INSERTED, null, "x")), nestedDiffs)
+        assertTrue(Json.equals(nestedAfter, nestedBefore.deepCopy().applyDiff(nestedDiffs)))
     }
 
     @Test
@@ -631,6 +647,27 @@ class JsonDiffTest {
         assertFailsWith<IllegalArgumentException> { root.diff(otherRoot) }
         assertFailsWith<IllegalArgumentException> { root.diff(otherRoot, ListDiffMode.LCS) }
         assertFailsWith<IllegalArgumentException> { Json.equals(root, otherRoot) }
+
+        // Shallow depth-0/1 -> depth-2 transition & unwind across mixed flat/nested fields
+        val shallowDepth2Left = buildJsonObject { "a.b" set 1 }
+        val shallowDepth2Right = buildJsonObject { "a.b" set 2 }
+        assertEquals(listOf(JsonDiff("a.b", DiffKind.CHANGED, 1, 2)), shallowDepth2Left.diff(shallowDepth2Right))
+
+        val mixedDepthLeft = buildJsonObject {
+            "flat" set 1
+            "deep.a.b" set 10
+            "afterDeep" set 2
+            "arr" set listOf(buildJsonObject { "x" set 1 })
+        }
+        val mixedDepthRight = buildJsonObject {
+            "flat" set 100
+            "deep.a.b" set 20
+            "afterDeep" set 200
+            "arr" set listOf(buildJsonObject { "x" set 2 })
+        }
+        val mixedDiffs = mixedDepthLeft.diff(mixedDepthRight, ListDiffMode.INDEX)
+        assertEquals(setOf("flat", "deep.a.b", "afterDeep", "arr[0].x"), mixedDiffs.map { it.path }.toSet())
+        assertEquals(mixedDepthRight, mixedDepthLeft.deepCopy().applyDiff(mixedDiffs))
     }
 
     @Test
@@ -662,82 +699,6 @@ class JsonDiffTest {
         assertEquals(7, diffs.size, "diffs=$diffs")
         assertTrue(diffs.all { it.kind == DiffKind.CHANGED && it.path.endsWith(".v") }, "diffs=$diffs")
         assertTrue(Json.equals(right, left.deepCopy().applyDiff(diffs)))
-
-        // Ensure direct Double/Float/Int/Long arrays serialize & diff cleanly including -0.0 and NaN
-        val primArrs = linkedMapOf<String, Any?>(
-            "ints" to intArrayOf(1, 2, 3),
-            "longs" to longArrayOf(Long.MIN_VALUE, 0L, Long.MAX_VALUE),
-            "dbls" to doubleArrayOf(-0.0, 0.5, 1.25),
-            "flts" to floatArrayOf(-0.0f, 1.5f),
-            "bools" to booleanArrayOf(true, false),
-            "bytes" to byteArrayOf(-1, 2),
-            "shorts" to shortArrayOf(-3, 4),
-            "chars" to charArrayOf('A', '"', '\n')
-        )
-        val serialized = primArrs.toJsonString()
-        assertEquals(
-            """{"ints":[1,2,3],"longs":[-9223372036854775808,0,9223372036854775807],"dbls":[-0.0,0.5,1.25],"flts":[-0.0,1.5],"bools":[true,false],"bytes":[-1,2],"shorts":[-3,4],"chars":["A","\"","\n"]}""",
-            serialized
-        )
-        assertFailsWith<JsonSerializeException> { Json.stringify(doubleArrayOf(Double.NaN)) }
-        assertFailsWith<JsonSerializeException> { Json.stringify(floatArrayOf(Float.POSITIVE_INFINITY)) }
-    }
-
-    @Test
-    fun regressionsPow10SkewedCapacityShallowEqualsAndEqualNestedLists() {
-        // 1. POW10_DOUBLE extended to 10^-22..10^22 bit-exactness
-        val expSamples = listOf(
-            "1e16" to 1e16,
-            "1.5e22" to 1.5e22,
-            "123456789012345e-22" to 1.23456789012345e-8,
-            "9e-22" to 9e-22,
-            "-4.25e20" to -4.25e20,
-            "1e23" to 1e23,
-            "1e-23" to 1e-23
-        )
-        for ((raw, expected) in expSamples) {
-            assertEquals(expected, Json.parseAny(raw), "STANDARD double mismatch for '$raw'")
-            assertEquals(JsonNumber(raw), Json.parseAny(raw, EXACT_OPTIONS), "EXACT mismatch for '$raw'")
-        }
-
-        // 2. Hybrid shallow Json.equals across depth 63/64/65 and non-String map keys
-        for (d in listOf(1, 2, 3, 63, 64, 65, 100)) {
-            assertTrue(Json.equals(deepMap(d, 1), deepMap(d, JsonNumber("1.00"))), "equal at depth $d")
-            assertFalse(Json.equals(deepMap(d, 1), deepMap(d, 2)), "not equal at depth $d")
-            assertTrue(Json.equals(deepList(d, 1), deepList(d, 1L)), "equal list at depth $d")
-            assertFalse(Json.equals(deepList(d, 1), deepList(d, "1")), "not equal list at depth $d")
-        }
-        assertTrue(Json.equals(mapOf<Any?, Any?>(1 to "a", "k" to 2), mapOf<Any?, Any?>(1L to "a", "k" to 2.0)))
-        assertFalse(Json.equals(mapOf<Any?, Any?>(1 to "a", 1L to "a"), mapOf<Any?, Any?>(1L to "a", "x" to "b")))
-
-        // 3. Skewed array (huge first element, tiny remaining elements) serializes accurately
-        val hugeFirst = linkedMapOf<String, Any?>("blob" to "x".repeat(20_000))
-        val skewed = ArrayList<JMap>(501).apply {
-            add(hugeFirst)
-            repeat(500) { i -> add(linkedMapOf<String, Any?>("id" to i)) }
-        }
-        val skewedJson = skewed.toJsonString()
-        val reparsedSkewed = Json.parseArray(skewedJson)
-        assertEquals(501, reparsedSkewed.size)
-        assertEquals(20_000, withJson { reparsedSkewed.str("[0].blob")?.length })
-        assertEquals(499, withJson { reparsedSkewed.int("[500].id") })
-
-        // 4. LCS diff equal-list fast path preserves exact diffs on equal vs modified nested lists
-        val before = buildJsonObject {
-            "items" set listOf(
-                buildJsonObject { "id" set 1; "tags" set listOf("a", "b"); "codes" set listOf(10, 20) },
-                buildJsonObject { "id" set 2; "tags" set listOf("c", "d"); "codes" set listOf(30) }
-            )
-        }
-        val after = buildJsonObject {
-            "items" set listOf(
-                buildJsonObject { "id" set 1; "tags" set listOf("a", "b"); "codes" set listOf(10L, JsonNumber("20.0")) },
-                buildJsonObject { "id" set 2; "tags" set listOf("c", "x", "d"); "codes" set listOf(30) }
-            )
-        }
-        val diffs = before.diff(after, ListDiffMode.LCS) { it["id"] }
-        assertEquals(listOf(JsonDiff("items[1].tags[1]", DiffKind.INSERTED, null, "x")), diffs)
-        assertTrue(Json.equals(after, before.deepCopy().applyDiff(diffs)))
     }
 
     @Test

@@ -790,7 +790,7 @@ class JsonPathAndQueryTest {
     }
 
     @Test
-    fun numViewsCanConvertPredicateAndPrettyIndentCacheAndDeepPrimitiveArrays() {
+    fun numViewsMatchEvalNumAndDirectViewIteratorContracts() {
         // 1. numMap / numList membership & size checks match evalNum exactly (including NaN/Inf and huge Number)
         class HugeCustomNumber(private val text: String) : Number() {
             override fun toByte(): Byte = 0
@@ -838,28 +838,39 @@ class JsonPathAndQueryTest {
         assertFalse(doc.numList("goodList").isEmpty())
         assertEquals(2, doc.numList("goodList").size)
 
-        // 2. Pretty-print indent cache with short indent, long (>16 chars) indent, and deep (>=64) primitive arrays
-        val deepPrimRoot = linkedMapOf<String, Any?>()
-        var cur = deepPrimRoot
-        repeat(68) {
-            val next = linkedMapOf<String, Any?>()
-            cur["n"] = next
-            cur = next
-        }
-        cur["ints"] = intArrayOf(1, 2, 3)
-        cur["dbls"] = doubleArrayOf(-0.0, 2.5)
-        cur["chars"] = charArrayOf('X', '\n')
-        cur["empty"] = longArrayOf()
+        // 2. Direct view Iterator contracts (next without hasNext, repeated hasNext, NoSuchElementException)
+        val viewDoc: JMap = linkedMapOf(
+            "raObjs" to listOf(null, mapOf("id" to 1), "skip", mapOf("id" to 2)),
+            "seqObjs" to SequentialOnlyList<Any?>(listOf("skip", mapOf("id" to 3))),
+            "raInts" to listOf(null, 10, "x", 20),
+            "seqInts" to SequentialOnlyList<Any?>(listOf("x", 30)),
+            "dict" to linkedMapOf("a" to 1, "bad" to "no", "b" to 2)
+        )
 
-        val compactDeep = deepPrimRoot.toJsonString()
-        val prettyDeep = deepPrimRoot.toJsonString(JsonSerializeOptions(pretty = true, indent = "  "))
-        val prettyLongIndent = deepPrimRoot.toJsonString(JsonSerializeOptions(pretty = true, indent = "                    ")) // 20 spaces
-        assertEquals(Json.parseObject(compactDeep), Json.parseObject(prettyDeep))
-        assertEquals(Json.parseObject(compactDeep), Json.parseObject(prettyLongIndent))
-        assertTrue(compactDeep.contains("\"ints\":[1,2,3]"))
-        assertTrue(compactDeep.contains("\"dbls\":[-0.0,2.5]"))
-        assertTrue(compactDeep.contains("\"chars\":[\"X\",\"\\n\"]"))
-        assertTrue(compactDeep.contains("\"empty\":[]"))
+        fun <T> verifyIterator(it: Iterator<T>, expected: List<T>) {
+            val got = ArrayList<T>()
+            if (expected.isNotEmpty()) {
+                got += it.next()
+            }
+            while (it.hasNext()) {
+                assertTrue(it.hasNext())
+                got += it.next()
+            }
+            assertFalse(it.hasNext())
+            assertFailsWith<NoSuchElementException> { it.next() }
+            assertEquals(expected, got)
+        }
+
+        verifyIterator(viewDoc.objList("raObjs").iterator(), listOf(mapOf("id" to 1), mapOf("id" to 2)))
+        verifyIterator(viewDoc.objList("seqObjs").iterator(), listOf(mapOf("id" to 3)))
+        verifyIterator(viewDoc.intList("raInts").iterator(), listOf(10, 20))
+        verifyIterator(viewDoc.intList("seqInts").iterator(), listOf(30))
+        verifyIterator(viewDoc.intMap("dict").entries.iterator().let { eIt ->
+            object : Iterator<Pair<String, Int>> {
+                override fun hasNext() = eIt.hasNext()
+                override fun next() = eIt.next().let { it.key to it.value }
+            }
+        }, listOf("a" to 1, "b" to 2))
     }
 
     @Test
@@ -1052,6 +1063,7 @@ class JsonPathAndQueryTest {
         }
         assertEquals(2, doc.objList("depts[*]").size)
         assertEquals(emptyList(), doc.objList(""))
+        assertEquals(emptyList(), doc.objList("missing"))
     }
 
     @Test
@@ -1074,5 +1086,39 @@ class JsonPathAndQueryTest {
         assertEquals("\"a.b\".logs[1].level", firstError?.path)
         assertEquals("error", doc.pick(firstError!!.path))
         assertEquals("boot", doc.findAllSeq("msg").firstOrNull())
+
+        // Direct Iterator contract + re-iterability + explicit null values in findAllSeq & findAll
+        val nullMatchDoc = Json.parseObject("""{"x":null,"items":[0,1,{"x":null},{"x":42}]}""")
+        val walkSeq = nullMatchDoc.walk()
+        val wIt = walkSeq.iterator()
+        val rootNode = wIt.next() // next() without calling hasNext() first
+        assertEquals(0, rootNode.depth)
+        assertNull(rootNode.index)
+        val rest = ArrayList<JsonNode>()
+        while (wIt.hasNext()) {
+            assertTrue(wIt.hasNext())
+            rest += wIt.next()
+        }
+        assertFalse(wIt.hasNext())
+        assertFailsWith<NoSuchElementException> { wIt.next() }
+        assertEquals(walkSeq.map { it.path }.toList(), (listOf(rootNode) + rest).map { it.path })
+
+        val findSeq = nullMatchDoc.findAllSeq("x")
+        val fIt = findSeq.iterator()
+        assertNull(fIt.next()) // explicit null via next() without hasNext()
+        assertTrue(fIt.hasNext())
+        assertNull(fIt.next())
+        assertTrue(fIt.hasNext())
+        assertEquals(42, fIt.next())
+        assertFalse(fIt.hasNext())
+        assertFailsWith<NoSuchElementException> { fIt.next() }
+        assertEquals(listOf<Any?>(null, null, 42), nullMatchDoc.findAll("x"))
+        assertEquals(listOf<Any?>(null, null, 42), findSeq.toList())
+
+        // Lazy walk().first() and findAllSeq().first() stop before descending into a cyclic child
+        val cyc = LinkedHashMap<String, Any?>()
+        cyc["self"] = cyc
+        assertEquals("", cyc.walk().first().path)
+        assertSame(cyc, cyc.findAllSeq("self").first())
     }
 }
