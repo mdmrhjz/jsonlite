@@ -31,7 +31,7 @@ conformance/build/reports/jsontestsuite/parsing.html
 
 ## Conformance Results
 
-All **340 fixtures** (`318` parsing + `22` transform) pass identically across JVM, Native (`mingwX64`, `linuxX64`), Kotlin/JS (Node), and Kotlin/WasmJS (Node):
+All **340 fixtures** (`318` parsing + `22` transform) pass identically across JVM, Native (`linuxX64`, `mingwX64`, `macosArm64`, `iosSimulatorArm64`, plus `iosArm64` link check), Kotlin/JS (Node), and Kotlin/WasmJS (Node):
 
 | Category             | Fixtures | Result                                   | Verified Contract                                                                                                                                                                                                                                        |
 |----------------------|:--------:|------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
